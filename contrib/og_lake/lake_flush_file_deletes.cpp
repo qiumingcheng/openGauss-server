@@ -35,9 +35,9 @@ static void LakePrepareFileDeleteFlushInternal(LakeFlushOperation* op,const char
 {
     LakeInlineBinding* binding=op->table->binding;Oid ns=binding->metadata_schema_oid;
     if(binding->file_count==0)return;
-    char* name=psprintf("ducklake_inlined_delete_%lld",(long long)LakePermanentTableId(binding));
-    if(!OidIsValid(get_relname_relid(name,ns)))return;
-    char* carrier=LakeMetadataRelation(ns,name);
+    char* carrier = LakeInlineDeleteSource(binding, LakeTxnBusinessSnapshot(op->table));
+    if (carrier == NULL)
+        return;
     int count=0;
     for(int i=0;i<binding->file_count;++i)if(binding->files[i].inline_delete_count>0)++count;
     /* Consolidate a bounded file prefix; markers for the rest remain visible
@@ -59,7 +59,7 @@ static void LakePrepareFileDeleteFlushInternal(LakeFlushOperation* op,const char
         LakeMergeDeleteInput input={(LakeMergeDeleteMark*)palloc(sizeof(LakeMergeDeleteMark)*(Size)maximum),0,maximum,op->cutoff};
         if(file->deletes)LakeFileVisitDeletes(file,handles,LakeMergeAddDelete,&input);
         Oid types[2]={INT8OID,INT8OID};Datum args[2]={Int64GetDatum(file->file_id),Int64GetDatum(op->cutoff)};
-        LakeMetaRows* rows=LakeMetadataQuery(psprintf("SELECT row_id,begin_snapshot FROM %s WHERE file_id=$1 "
+        LakeMetaRows* rows=LakeMetadataQuery(psprintf("SELECT row_id,begin_snapshot FROM %s marks WHERE file_id=$1 "
             "AND begin_snapshot<=$2 ORDER BY row_id,begin_snapshot LIMIT %d",carrier,LAKE_FILE_DELETE_POSITION_LIMIT+1),
             2,types,args,NULL,LakeTxnBusinessSnapshot(op->table),true,SPI_OK_SELECT,ns);
         LakeMetadataRequireCount(rows,(uint32)file->inline_delete_count,"flush inline deletion source");

@@ -223,11 +223,20 @@ static void LakeCountPendingRelation(Oid namespaceOid,Oid relationOid,Snapshot s
         TupleDesc desc=RelationGetDescr((Relation)relation);
         if(birth<=0||desc->attrs[birth-1].atttypid!=INT8OID)
             ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("native lake maintenance found an invalid version carrier")));
+        AttrNumber marker = LakeInlineDeleteAttribute((Relation)relation);
         scan=tableam_scan_begin((Relation)relation,snapshot,0,NULL);
         while(*count<limit) {
             CHECK_FOR_INTERRUPTS();Tuple tuple=tableam_scan_getnexttuple((TableScanDesc)scan,ForwardScanDirection);
             if(tuple==NULL)break;
-            bool absent=false;Datum value=tableam_tops_tuple_getattr(tuple,birth,desc,&absent);
+            AttrNumber birthAttribute = birth;
+            if (marker != InvalidAttrNumber) {
+                bool dataRow;
+                (void)tableam_tops_tuple_getattr(tuple, marker, desc, &dataRow);
+                if (!dataRow)
+                    birthAttribute = marker + 2;
+            }
+            bool absent=false;
+            Datum value=tableam_tops_tuple_getattr(tuple,birthAttribute,desc,&absent);
             if(absent||DatumGetInt64(value)<0)
                 ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("native lake maintenance found an invalid birth snapshot")));
             int64 born=DatumGetInt64(value);
@@ -253,7 +262,7 @@ static bool LakeMaintenanceDue(LakeTxnTable* table,Snapshot snapshot)
     for(int source=0;source<LakeInlineReadSourceCount(binding)&&count<threshold;++source)
         LakeCountPendingRelation(binding->metadata_schema_oid,LakeInlineReadSourceOid(binding,source),snapshot,
             "_ducklake_begin_snapshot",threshold,&count,&earliest);
-    char* markerName=psprintf("ducklake_inlined_delete_%lld",(long long)LakePermanentTableId(binding));
+    char* markerName=LakeLegacyDeleteName(binding);
     Oid marks=get_relname_relid(markerName,binding->metadata_schema_oid);
     LakeCountPendingRelation(binding->metadata_schema_oid,marks,snapshot,"begin_snapshot",threshold,&count,&earliest);
     if(count==0)return false;

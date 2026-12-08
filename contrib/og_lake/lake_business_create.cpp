@@ -90,7 +90,7 @@ static void LakeCheckCreateShape(Relation relation, CreateForeignTableStmt* stat
         ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("native lake business CREATE requires an ordinary persistent foreign table without extra DDL features")));
     if(GetDatabaseEncoding()!=PG_UTF8)
         ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("native lake business CREATE requires UTF8")));
-    if(RelationGetDescr(relation)->natts<1 || RelationGetDescr(relation)->natts>MaxHeapAttributeNumber-3)
+    if(RelationGetDescr(relation)->natts<1 || RelationGetDescr(relation)->natts>MaxHeapAttributeNumber-(LakeUnifiedInlineVersionEnabled()?6:3))
         ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("native lake CREATE has an unsupported column count")));
     bool defaults=LakeCreateLiteralDefaultVersionEnabled();
     ListCell* cell=NULL;
@@ -124,7 +124,7 @@ static void LakeCheckCreateShape(Relation relation, CreateForeignTableStmt* stat
     }
 }
 
-static void LakeCheckCarrierEventTriggers(void)
+void LakeCheckCarrierEventTriggers(void)
 {
     /* Freeze the enabled set through our outer commit. Standard event-trigger
      * CREATE/ALTER/DROP takes RX; an old business MVCC snapshot is unsuitable. */
@@ -139,7 +139,13 @@ static void LakeCheckCarrierEventTriggers(void)
     systable_endscan(scan);heap_close(triggers,NoLock);
 }
 
-Oid LakeCreatePrivateCarrier(LakeInlineBinding* binding, const char* name, Oid owner, bool fileDeletes)
+char* LakeInlineDeleteIndexSql(const char* carrier)
+{
+    return psprintf("CREATE INDEX ON %s (" LAKE_DELETE_COLUMNS ") WHERE "
+        LAKE_DELETE_FILE_COLUMN " IS NOT NULL", carrier);
+}
+
+Oid LakeCreatePrivateCarrier(LakeInlineBinding* binding, const char* name, Oid owner, bool fileDeletes, bool unified)
 {
     LakeCheckCarrierEventTriggers();
     LakeValidatePrivateNamespace(binding->metadata_schema_oid,owner);
@@ -154,6 +160,9 @@ Oid LakeCreatePrivateCarrier(LakeInlineBinding* binding, const char* name, Oid o
         for(int i=0;i<binding->column_count;++i)
             appendStringInfo(&sql,",%s %s",quote_identifier(binding->columns[i].name),LakeCreateTypeName(binding->columns[i].type,binding->columns[i].typmod));
     }
+    if (unified)
+        appendStringInfoString(&sql, "," LAKE_DELETE_FILE_COLUMN " pg_catalog.int8,"
+            LAKE_DELETE_POSITION_COLUMN " pg_catalog.int8," LAKE_DELETE_SNAPSHOT_COLUMN " pg_catalog.int8");
     appendStringInfoChar(&sql,')');
     Oid savedUser;int savedSecurity;GetUserIdAndSecContext(&savedUser,&savedSecurity);
     MemoryContext caller=CurrentMemoryContext;
@@ -170,8 +179,12 @@ Oid LakeCreatePrivateCarrier(LakeInlineBinding* binding, const char* name, Oid o
         if(SPI_connect()!=SPI_OK_CONNECT) ereport(ERROR,(errcode(ERRCODE_INTERNAL_ERROR),errmsg("native lake carrier DDL SPI connect failed")));
         connected=true;
         int status=SPI_execute(sql.data,false,0);
-        SetUserIdAndSecContext(savedUser,savedSecurity);
         if(status!=SPI_OK_UTILITY) ereport(ERROR,(errcode(ERRCODE_INTERNAL_ERROR),errmsg("native lake carrier DDL returned %d",status)));
+        if (unified &&
+            SPI_execute(LakeInlineDeleteIndexSql(quote_qualified_identifier(binding->metadata_schema, name)),
+                false, 0) != SPI_OK_UTILITY)
+            ereport(ERROR,(errcode(ERRCODE_INTERNAL_ERROR),errmsg("native lake delete index DDL failed")));
+        SetUserIdAndSecContext(savedUser,savedSecurity);
         int finish=SPI_finish();connected=false;
         if(finish!=SPI_OK_FINISH) ereport(ERROR,(errcode(ERRCODE_INTERNAL_ERROR),errmsg("native lake carrier DDL SPI finish failed")));
         PopOverrideSearchPath();pathPushed=false;AtEOXact_GUC(false,gucNest);gucNest=0;
@@ -196,7 +209,7 @@ Oid LakeCreatePrivateCarrier(LakeInlineBinding* binding, const char* name, Oid o
 
 static Oid LakeCreateCarrier(LakeInlineBinding* binding, const char* name, Oid owner)
 {
-    Oid oid=LakeCreatePrivateCarrier(binding,name,owner,false);
+    Oid oid=LakeCreatePrivateCarrier(binding,name,owner,false,LakeUnifiedInlineVersionEnabled());
     ObjectAddress carrier,host;
     ObjectAddressSet(carrier,RelationRelationId,oid);
     ObjectAddressSet(host,RelationRelationId,binding->relation_oid);

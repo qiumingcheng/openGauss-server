@@ -28,6 +28,9 @@
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "catalog/pg_am.h"
+#include "catalog/pg_database.h"
+#include "fmgr.h"
+#include "storage/procarray.h"
 #include "catalog/pg_type.h"
 #include "executor/spi.h"
 #include "lib/stringinfo.h"
@@ -245,8 +248,7 @@ void LakeValidateInlineWriteTarget(LakeTxnTable* table, Relation hostRelation, S
         const LakeInlineSource* descriptor=binding->inline_sources_loaded?&binding->inline_sources[source]:NULL;
         Relation inlined = heap_open(sourceOid,AccessShareLock);
         LakeRequireNoUserActions(inlined);
-        if (RelationGetDescr(inlined)->natts != (descriptor?descriptor->column_count:binding->column_count)+3)
-            ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("native lake inline write layout is not supported")));
+        (void)LakeValidateInlineCarrierShape(inlined, descriptor?descriptor->column_count:binding->column_count);
         LakeRequireColumn(inlined,"_ducklake_row_id",INT8OID);
         LakeRequireColumn(inlined,"_ducklake_begin_snapshot",INT8OID);
         LakeRequireColumn(inlined,"_ducklake_end_snapshot",INT8OID);
@@ -779,7 +781,10 @@ static void LakePublishEnsureInlineCarrier(LakeInlineBinding* binding,Snapshot s
         psprintf("ducklake_inlined_%s",compact);
     if(strlen(name)>=NAMEDATALEN)
         ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("native lake current inline carrier name exceeds identifier limit")));
-    Oid oid=LakeCreatePrivateCarrier(binding,name,LakeMetadataOwner(),false);
+    bool unified = binding->column_evolution && LakeUnifiedInlineVersionEnabled() &&
+        binding->inline_source_count == 0 &&
+        !OidIsValid(get_relname_relid(LakeLegacyDeleteName(binding), binding->metadata_schema_oid));
+    Oid oid=LakeCreatePrivateCarrier(binding,name,LakeMetadataOwner(),false,unified);
     LakeAdvancePublicationCid(snapshot);
     static const LakeWriteColumn shape[]={{"table_id",INT8OID},{"table_name",TEXTOID},{"schema_version",INT8OID}};
     char* registrations=LakeWriteRelation(binding,"ducklake_inlined_data_tables",shape,lengthof(shape));
@@ -814,10 +819,154 @@ static void LakePublishEnsureInlineCarrier(LakeInlineBinding* binding,Snapshot s
     LakeAdvancePublicationCid(snapshot);
 }
 
+struct LakeDeleteTarget {
+    const char* relation;
+    const char* columns;
+    const char* file;
+    const char* position;
+    const char* snapshot;
+};
+
+static LakeDeleteTarget LakeResolveDeleteTarget(LakeInlineBinding* binding, Snapshot snapshot, bool create)
+{
+    Oid ns = binding->metadata_schema_oid;
+    char* legacy = LakeLegacyDeleteName(binding);
+    if (!OidIsValid(get_relname_relid(legacy, ns)) && LakeUnifiedInlineVersionEnabled()) {
+        Oid oid = LakeFirstInlineCarrier(binding, snapshot);
+        if (!OidIsValid(oid) && create && binding->column_evolution) {
+            LakePublishEnsureInlineCarrier(binding, snapshot);
+            oid = binding->inline_oid;
+        }
+        if (OidIsValid(oid)) {
+            Relation relation = heap_open(oid, AccessShareLock);
+            AttrNumber marker = LakeInlineDeleteAttribute(relation);
+            heap_close(relation, NoLock);
+            if (marker != InvalidAttrNumber)
+                return {LakeMetadataRelation(ns, get_rel_name(oid)), LAKE_DELETE_COLUMNS,
+                    LAKE_DELETE_FILE_COLUMN, LAKE_DELETE_POSITION_COLUMN, LAKE_DELETE_SNAPSHOT_COLUMN};
+        }
+    }
+
+    if (create) {
+        if (!OidIsValid(get_relname_relid(legacy, ns))) {
+            (void)LakeCreatePrivateCarrier(binding, legacy, LakeMetadataOwner(), true);
+            LakeAdvancePublicationCid(snapshot);
+        }
+        static const LakeWriteColumn shape[] = {
+            {"file_id", INT8OID}, {"row_id", INT8OID}, {"begin_snapshot", INT8OID}};
+        (void)LakeWriteRelation(binding, legacy, shape, lengthof(shape));
+    }
+    return {LakeMetadataRelation(ns, legacy), "file_id,row_id,begin_snapshot",
+        "file_id", "row_id", "begin_snapshot"};
+}
+
+extern "C" Datum og_lake_migrate_inline_deletes(PG_FUNCTION_ARGS);
+PG_FUNCTION_INFO_V1(og_lake_migrate_inline_deletes);
+
+static void LakeExecuteInlineMigrationDdl(const char* sql, Snapshot snapshot)
+{
+    if (SPI_connect() != SPI_OK_CONNECT)
+        ereport(ERROR,(errcode(ERRCODE_INTERNAL_ERROR),errmsg("native lake inline migration SPI connect failed")));
+    if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
+        ereport(ERROR,(errcode(ERRCODE_INTERNAL_ERROR),errmsg("native lake inline migration DDL failed")));
+    if (SPI_finish() != SPI_OK_FINISH)
+        ereport(ERROR,(errcode(ERRCODE_INTERNAL_ERROR),errmsg("native lake inline migration SPI finish failed")));
+    LakeAdvancePublicationCid(snapshot);
+}
+
+Datum og_lake_migrate_inline_deletes(PG_FUNCTION_ARGS)
+{
+    LakeInlineRequireAdministrator();
+    if (!LakeUnifiedInlineVersionEnabled() || IsTransactionBlock() || IsSubTransaction() ||
+        u_sess->utils_cxt.XactIsoLevel != XACT_READ_COMMITTED)
+        ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("native lake inline migration requires SQL 0.75 and a standalone READ COMMITTED statement")));
+
+    /* Share the backend-startup interlock used by database DDL. No old host
+     * snapshot may cross the atomic move between two physical relations. */
+    Oid database = u_sess->proc_cxt.MyDatabaseId;
+    LockSharedObject(DatabaseRelationId, database, 0, AccessExclusiveLock);
+    int sessions = 0;
+    int prepared = 0;
+    if (CountOtherDBBackends(database, &sessions, &prepared))
+        ereport(ERROR,(errcode(ERRCODE_OBJECT_IN_USE),
+            errmsg("native lake inline migration requires an exclusively connected database"),
+            errdetail("Other backends: %d. Prepared transactions: %d.", sessions, prepared)));
+
+    Oid host = PG_GETARG_OID(0);
+    LockRelationOid(host, AccessExclusiveLock);
+    LakeTxnRejectBindingDdl();
+    LakeLockCatalogRegistration();
+    LakeCheckCarrierEventTriggers();
+    Snapshot snapshot = LakeCreatePushOwnWriteSnapshot(GetLatestSnapshot());
+    LakeInlineBinding* binding = LakeLoadCommittedInlineBinding(host, snapshot);
+    if (!binding->column_evolution || binding->read_only)
+        ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("native lake inline migration requires a writable ordinary native CREATE table")));
+
+    Oid ns = binding->metadata_schema_oid;
+    char* legacy = LakeLegacyDeleteName(binding);
+    Oid legacyOid = get_relname_relid(legacy, ns);
+    Oid oid = LakeFirstInlineCarrier(binding, snapshot);
+    if (!OidIsValid(oid)) {
+        LakePublishEnsureInlineCarrier(binding, snapshot);
+        oid = binding->inline_oid;
+    }
+    const char* carrier = LakeMetadataRelation(ns, get_rel_name(oid));
+    Relation rel = heap_open(oid, AccessExclusiveLock);
+    LakeValidatePrivateRelation(rel, LakeMetadataOwner(), false);
+    AttrNumber marker = LakeInlineDeleteAttribute(rel);
+    if (marker == InvalidAttrNumber) {
+        TupleDesc desc = RelationGetDescr(rel);
+        if (desc->natts > MaxHeapAttributeNumber - 3)
+            ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                errmsg("native lake inline carrier has no room for delete columns")));
+        for (int i = 0; i < desc->natts; ++i)
+            if (desc->attrs[i].attnotnull)
+                ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                    errmsg("native lake inline migration requires nullable physical carrier columns")));
+    }
+    heap_close(rel, NoLock);
+    if (marker == InvalidAttrNumber) {
+        LakeExecuteInlineMigrationDdl(psprintf("ALTER TABLE %s ADD COLUMN " LAKE_DELETE_FILE_COLUMN
+            " pg_catalog.int8, ADD COLUMN " LAKE_DELETE_POSITION_COLUMN " pg_catalog.int8, ADD COLUMN "
+            LAKE_DELETE_SNAPSHOT_COLUMN " pg_catalog.int8", carrier), snapshot);
+        LakeExecuteInlineMigrationDdl(LakeInlineDeleteIndexSql(carrier), snapshot);
+    }
+
+    if (OidIsValid(legacyOid)) {
+        LockRelationOid(legacyOid, AccessExclusiveLock);
+        static const LakeWriteColumn shape[] = {
+            {"file_id", INT8OID}, {"row_id", INT8OID}, {"begin_snapshot", INT8OID}};
+        const char* source = LakeWriteRelation(binding, legacy, shape, lengthof(shape));
+        LakeMetaRows* counts = LakeMetadataQuery(psprintf(
+            "SELECT count(*), count(CASE WHEN file_id>=0 AND row_id>=0 AND begin_snapshot>=0 THEN 1 END) FROM %s", source),
+            0, NULL, NULL, NULL, snapshot, true, SPI_OK_SELECT, ns);
+        LakeMetadataRequireCount(counts, 1, "legacy inline delete population");
+        int64 count = DatumGetInt64(LakeMetadataValue(counts, 0, 1, INT8OID));
+        if (count != DatumGetInt64(LakeMetadataValue(counts, 0, 2, INT8OID)) || count > PG_UINT32_MAX)
+            ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid legacy inline deletion population")));
+        LakeMetaRows* copied = LakeMetadataQuery(psprintf("INSERT INTO %s(" LAKE_DELETE_COLUMNS
+            ") SELECT file_id,row_id,begin_snapshot FROM %s", carrier, source),
+            0, NULL, NULL, NULL, snapshot, false, SPI_OK_INSERT, ns);
+        LakeMetadataRequireCount(copied, (uint32)count, "migrated inline position deletes");
+        LakeAdvancePublicationCid(snapshot);
+        Oid type = OIDOID;
+        Datum argument = ObjectIdGetDatum(legacyOid);
+        LakeMetaRows* unregistered = LakeMetadataQuery(
+            "DELETE FROM og_lake_internal.metadata_relation WHERE relation_oid=$1",
+            1, &type, &argument, NULL, snapshot, false, SPI_OK_DELETE);
+        LakeMetadataRequireCount(unregistered, 1, "retired legacy inline delete carrier");
+        LakeExecuteInlineMigrationDdl(psprintf("DROP TABLE %s", source), snapshot);
+    }
+    PopActiveSnapshot();
+    LakeInvalidateRelationSafe(host);
+    PG_RETURN_VOID();
+}
+
 static void LakePublishFileDeletion(LakeInlineBinding* binding,const LakeRowLocator* origin,
     Snapshot snapshot,int64 commitSnapshot)
 {
-    static const LakeWriteColumn shape[]={{"file_id",INT8OID},{"row_id",INT8OID},{"begin_snapshot",INT8OID}};
     Oid types[3]={INT8OID,INT8OID,INT8OID};
     Datum fileArgs[3]={Int64GetDatum(LakePermanentTableId(binding)),Int64GetDatum((int64)origin->file_id),Int64GetDatum(commitSnapshot-1)};
     char* data=LakeMetadataRelation(binding->metadata_schema_oid,"ducklake_data_file");
@@ -829,19 +978,15 @@ static void LakePublishFileDeletion(LakeInlineBinding* binding,const LakeRowLoca
     int64 count=DatumGetInt64(LakeMetadataValue(live,0,1,INT8OID));
     if(count<0||origin->file_row_position>=(uint64)count||origin->begin_snapshot>=(uint64)commitSnapshot)
         ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("native lake source file version is outside its physical range")));
-    char* name=psprintf("ducklake_inlined_delete_%lld",(long long)LakePermanentTableId(binding));
-    if(!OidIsValid(get_relname_relid(name,binding->metadata_schema_oid))) {
-        (void)LakeCreatePrivateCarrier(binding,name,LakeMetadataOwner(),true);
-        LakeAdvancePublicationCid(snapshot);
-    }
-    char* deletes=LakeWriteRelation(binding,name,shape,lengthof(shape));
+    LakeDeleteTarget deletes = LakeResolveDeleteTarget(binding, snapshot, true);
     Datum args[3]={Int64GetDatum((int64)origin->file_id),Int64GetDatum((int64)origin->file_row_position),Int64GetDatum(commitSnapshot)};
-    LakeMetaRows* existing=LakeMetadataQuery(psprintf("SELECT EXISTS(SELECT 1 FROM %s WHERE file_id=$1 AND row_id=$2 AND begin_snapshot<$3)",deletes),
+    LakeMetaRows* existing=LakeMetadataQuery(psprintf("SELECT EXISTS(SELECT 1 FROM %s WHERE %s=$1 AND %s=$2 AND %s<$3)",
+        deletes.relation,deletes.file,deletes.position,deletes.snapshot),
         3,types,args,NULL,snapshot,true,SPI_OK_SELECT,binding->metadata_schema_oid);
     LakeMetadataRequireCount(existing,1,"existing file position deletion");
     if(DatumGetBool(LakeMetadataValue(existing,0,1,BOOLOID)))
         ereport(ERROR,(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),errmsg("native lake file position was concurrently deleted")));
-    LakeMetaRows* written=LakeMetadataQuery(psprintf("INSERT INTO %s(file_id,row_id,begin_snapshot) VALUES($1,$2,$3)",deletes),
+    LakeMetaRows* written=LakeMetadataQuery(psprintf("INSERT INTO %s(%s) VALUES($1,$2,$3)",deletes.relation,deletes.columns),
         3,types,args,NULL,snapshot,false,SPI_OK_INSERT,binding->metadata_schema_oid);
     LakeMetadataRequireCount(written,1,"file position deletion");LakeAdvancePublicationCid(snapshot);
 }
@@ -2143,21 +2288,15 @@ static void LakeWriteLateFlushEnds(LakeFlushOperation* op,Snapshot snapshot,
     if(late<0||late>count||(!noEnd&&DatumGetInt64(maximum)>current))
         ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("native flush source end exceeds committed publication state")));
     if(late==0)return;
-    char* name=psprintf("ducklake_inlined_delete_%lld",(long long)LakePermanentTableId(binding));
-    if(!OidIsValid(get_relname_relid(name,ns))) {
-        (void)LakeCreatePrivateCarrier(binding,name,LakeMetadataOwner(),true);
-        LakeAdvancePublicationCid(snapshot);
-    }
-    static const LakeWriteColumn shape[]={{"file_id",INT8OID},{"row_id",INT8OID},{"begin_snapshot",INT8OID}};
-    char* deletes=LakeWriteRelation(binding,name,shape,lengthof(shape));
+    LakeDeleteTarget deletes = LakeResolveDeleteTarget(binding, snapshot, true);
     /* Number the complete prepared interval before filtering late ends.
      * Both keys match the native sort which wrote the immutable Parquet.
      * Preserve the actual deletion snapshot, including intermediate history. */
-    LakeMetaRows* written=LakeMetadataQuery(psprintf("INSERT INTO %s(file_id,row_id,begin_snapshot) "
+    LakeMetaRows* written=LakeMetadataQuery(psprintf("INSERT INTO %s(%s) "
         "SELECT $4,physical_position,_ducklake_end_snapshot FROM "
         "(SELECT _ducklake_end_snapshot,pg_catalog.row_number() OVER "
         "(ORDER BY _ducklake_row_id,_ducklake_begin_snapshot)-1 AS physical_position "
-        "FROM %s WHERE %s) AS prepared WHERE _ducklake_end_snapshot>$5",deletes,carrier,prefix),
+        "FROM %s WHERE %s) AS prepared WHERE _ducklake_end_snapshot>$5",deletes.relation,deletes.columns,carrier,prefix),
         5,types,args,NULL,snapshot,false,SPI_OK_INSERT,ns);
     LakeMetadataRequireCount(written,(uint32)late,"late flush position deletions");
 }
@@ -2227,7 +2366,7 @@ static void LakeWriteFlushedFileDeletes(LakeFlushOperation* op,Snapshot snapshot
     LakeInlineBinding* binding=op->table->binding;Oid ns=binding->metadata_schema_oid;
     char* deleted=LakeMetadataRelation(ns,"ducklake_delete_file");
     char* scheduled=LakeMetadataRelation(ns,"ducklake_files_scheduled_for_deletion");
-    char* carrier=LakeMetadataRelation(ns,psprintf("ducklake_inlined_delete_%lld",(long long)LakePermanentTableId(binding)));
+    LakeDeleteTarget carrier = LakeResolveDeleteTarget(binding, snapshot, false);
     for(int i=0;i<op->file_deletion_count;++i){
         LakeFlushFileDeletion* file=&op->file_deletions[i];
         Oid types[8]={INT8OID,INT8OID,INT8OID,INT8OID,INT8OID,TEXTOID,INT8OID,INT8OID};
@@ -2258,7 +2397,7 @@ static void LakeWriteFlushedFileDeletes(LakeFlushOperation* op,Snapshot snapshot
             LakeMetadataRequireCount(wrote,1,"scheduled old deletion object");
         }
         Oid clearTypes[2]={INT8OID,INT8OID};Datum clearArgs[2]={args[4],Int64GetDatum(op->cutoff)};
-        wrote=LakeMetadataQuery(psprintf("DELETE FROM %s WHERE file_id=$1 AND begin_snapshot<=$2",carrier),
+        wrote=LakeMetadataQuery(psprintf("DELETE FROM %s WHERE %s=$1 AND %s<=$2",carrier.relation,carrier.file,carrier.snapshot),
             2,clearTypes,clearArgs,NULL,snapshot,false,SPI_OK_DELETE,ns);
         LakeMetadataRequireCount(wrote,(uint32)file->inline_rows,"exact flushed inline file-deletion rows");
     }
@@ -2330,18 +2469,13 @@ static void LakeWriteBucketLateEnds(LakeFlushOperation* op,Snapshot snapshot,int
 {
     if(count==0)return;
     LakeInlineBinding* b=op->table->binding;Oid ns=b->metadata_schema_oid;
-    char* name=psprintf("ducklake_inlined_delete_%lld",(long long)LakePermanentTableId(b));
-    if(!OidIsValid(get_relname_relid(name,ns))){
-        (void)LakeCreatePrivateCarrier(b,name,LakeMetadataOwner(),true);LakeAdvancePublicationCid(snapshot);
-    }
-    static const LakeWriteColumn shape[]={{"file_id",INT8OID},{"row_id",INT8OID},{"begin_snapshot",INT8OID}};
-    const char* deletes=LakeWriteRelation(b,name,shape,lengthof(shape));
+    LakeDeleteTarget deletes = LakeResolveDeleteTarget(b, snapshot, true);
     MemoryContext parent=CurrentMemoryContext;
     MemoryContext batch=AllocSetContextCreate(parent,"Lake bucket late end publication batch",ALLOCSET_DEFAULT_SIZES);
     for(int first=0;first<count;first+=256){
         CHECK_FOR_INTERRUPTS();MemoryContextReset(batch);MemoryContextSwitchTo(batch);
         int n=Min(256,count-first);Oid* types=(Oid*)palloc(sizeof(Oid)*3*n);Datum* args=(Datum*)palloc(sizeof(Datum)*3*n);
-        StringInfoData sql;initStringInfo(&sql);appendStringInfo(&sql,"INSERT INTO %s(file_id,row_id,begin_snapshot) VALUES",deletes);
+        StringInfoData sql;initStringInfo(&sql);appendStringInfo(&sql,"INSERT INTO %s(%s) VALUES",deletes.relation,deletes.columns);
         for(int i=0;i<n;++i){
             if(i)appendStringInfoChar(&sql,',');appendStringInfo(&sql,"($%d,$%d,$%d)",3*i+1,3*i+2,3*i+3);
             types[3*i]=types[3*i+1]=types[3*i+2]=INT8OID;
@@ -2479,17 +2613,12 @@ static void LakeWriteIdentityFlushOutputs(LakeFlushOperation* op,Snapshot snapsh
            (!noEnd&&DatumGetInt64(maximum)>current))
             ereport(ERROR,(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),errmsg("identity flush group changed before publication")));
         if(lateCount){
-            char* name=psprintf("ducklake_inlined_delete_%lld",(long long)LakePermanentTableId(b));
-            if(!OidIsValid(get_relname_relid(name,ns))){
-                (void)LakeCreatePrivateCarrier(b,name,LakeMetadataOwner(),true);LakeAdvancePublicationCid(snapshot);
-            }
-            static const LakeWriteColumn shape[]={{"file_id",INT8OID},{"row_id",INT8OID},{"begin_snapshot",INT8OID}};
-            const char* deletes=LakeWriteRelation(b,name,shape,lengthof(shape));
-            wrote=LakeMetadataQuery(psprintf("INSERT INTO %s(file_id,row_id,begin_snapshot) "
+            LakeDeleteTarget deletes = LakeResolveDeleteTarget(b, snapshot, true);
+            wrote=LakeMetadataQuery(psprintf("INSERT INTO %s(%s) "
                 "SELECT $4,physical_position,_ducklake_end_snapshot FROM "
                 "(SELECT _ducklake_end_snapshot,pg_catalog.row_number() OVER "
                 "(ORDER BY _ducklake_row_id,_ducklake_begin_snapshot)-1 AS physical_position FROM %s WHERE %s) "
-                "AS prepared WHERE _ducklake_end_snapshot>$%d",deletes,carrier,groupPrefix.data,cutoffParam),
+                "AS prepared WHERE _ducklake_end_snapshot>$%d",deletes.relation,deletes.columns,carrier,groupPrefix.data,cutoffParam),
                 lateParams,lt,la,ln,snapshot,false,SPI_OK_INSERT,ns);
             LakeMetadataRequireCount(wrote,(uint32)lateCount,"identity flush group-local late-end positions");
         }
@@ -2607,7 +2736,8 @@ void LakePublishInlineFlush(LakeTxnState* state)
                 const char* carrier=LakeMetadataRelation(ns,inlineName);
                 Oid ct[1]={INT8OID};Datum ca[1]={Int64GetDatum(op->round.birth_cutoff)};
                 LakeMetaRows* remain=LakeMetadataQuery(psprintf("SELECT 1 FROM %s WHERE "
-                    "_ducklake_begin_snapshot IS NULL OR _ducklake_begin_snapshot<=$1 LIMIT 1",carrier),
+                    "%s AND (_ducklake_begin_snapshot IS NULL OR _ducklake_begin_snapshot<=$1) LIMIT 1",
+                    carrier,LakeInlineDataPredicate(first->inline_oid)),
                     1,ct,ca,NULL,fresh,true,SPI_OK_SELECT,ns);
                 if(remain->count!=0)
                     ereport(ERROR,(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),

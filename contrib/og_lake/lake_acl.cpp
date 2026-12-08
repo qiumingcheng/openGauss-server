@@ -9,6 +9,7 @@
 #include "lake_index_private.h"
 #include "lake_row_lock.h"
 #include "lake_partition.h"
+#include "lake_version.h"
 #include "access/heapam.h"
 #include "access/genam.h"
 #include "access/og_lake.h"
@@ -323,6 +324,8 @@ void LakeCheckIndexControlShape(Relation relation,int kind)
             LakeBadConstraint();
 }
 
+static bool LakeIndexNotNull(Node* expression, AttrNumber column, Oid type);
+
 bool LakeIndexValidPartialPredicate(Oid indexOid,Node* predicate)
 {
     /* pg_index stores explicit Expr; relcache callers may use implicit AND.
@@ -335,7 +338,19 @@ bool LakeIndexValidPartialPredicate(Oid indexOid,Node* predicate)
     }
     HeapTuple tuple=SearchSysCache1(INDEXRELID,ObjectIdGetDatum(indexOid));
     if(!HeapTupleIsValid(tuple)) return false;
-    Oid parent=((Form_pg_index)GETSTRUCT(tuple))->indrelid;ReleaseSysCache(tuple);
+    Form_pg_index definition = (Form_pg_index)GETSTRUCT(tuple);
+    Oid parent = definition->indrelid;
+    AttrNumber marker = get_attnum(parent, LAKE_DELETE_FILE_COLUMN);
+    bool deleteIndex = marker != InvalidAttrNumber && definition->indnatts == 3 &&
+        definition->indkey.values[0] == marker && definition->indkey.values[1] == marker + 1 &&
+        definition->indkey.values[2] == marker + 2 && !definition->indisunique;
+    ReleaseSysCache(tuple);
+    if (deleteIndex && LakeUnifiedInlineVersionEnabled() &&
+        get_atttype(parent, marker) == INT8OID &&
+        get_attnum(parent, LAKE_DELETE_POSITION_COLUMN) == marker + 1 &&
+        get_attnum(parent, LAKE_DELETE_SNAPSHOT_COLUMN) == marker + 2 &&
+        get_atttype(parent, marker + 1) == INT8OID && get_atttype(parent, marker + 2) == INT8OID)
+        return LakeIndexNotNull(expression, marker, INT8OID);
     if(get_rel_namespace(parent)!=get_namespace_oid("og_lake_internal",false) ||
        getExtensionOfObject(RelationRelationId,parent)!=get_extension_oid("og_lake",false)) return false;
     char* name=get_rel_name(parent);

@@ -872,6 +872,7 @@ char* LakeHostStateJson(void)
     appendStringInfo(&buffer,
         "{\"host_abi\":1,\"module_version\":\"" OG_LAKE_MODULE_VERSION "\",\"provider\":\"single-opengauss\","
         "\"data_scan\":false,\"writes\":false,\"sdk\":false,\"physical_gc\":false,"
+        "\"unified_inline_sql_version\":\"" OG_LAKE_UNIFIED_INLINE_SQL_VERSION "\","
         "\"native_partition_expanded\":true,\"native_partition_expanded_sql_version\":\"0.74\","
         "\"vector_smp\":true,\"vector_smp_sql_version\":\"0.72\","
         "\"json_format_io\":true,\"json_format_sql_version\":\"0.71\","

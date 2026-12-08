@@ -138,6 +138,7 @@ static bool LakeCumulativeContract(const char* version, int firstMinor)
         LakeCanonicalSqlLabel(OG_LAKE_VECTOR_SMP_SQL_VERSION, 72),
         LakeCanonicalSqlLabel(OG_LAKE_TRUNCATE_PARTITION_SQL_VERSION, 73),
         LakeCanonicalSqlLabel(OG_LAKE_NATIVE_PARTITION_EXPANDED_SQL_VERSION, 74),
+        LakeCanonicalSqlLabel(OG_LAKE_UNIFIED_INLINE_SQL_VERSION, 75),
     };
     if (version == NULL || strlen(version) != 4 || version[0] != '0' || version[1] != '.' ||
         version[2] < '0' || version[2] > '9' || version[3] < '0' || version[3] > '9')
@@ -174,6 +175,10 @@ bool LakeNativePartitionExpandedVersionEnabled(void)
 {
     if(!OidIsValid(get_extension_oid("og_lake",true)))return false;
     return LakeInstalledContractEnabled(74);
+}
+bool LakeUnifiedInlineVersionEnabled(void)
+{
+    return LakeInstalledContractEnabled(75);
 }
 /* SQL73 (PGL-3): truncate(N) partition transform across INT2/INT4/INT8/TEXT/BYTEA. */
 bool LakeTruncatePartitionVersionEnabled(void)

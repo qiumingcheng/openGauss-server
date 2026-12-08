@@ -5,9 +5,49 @@
 #include "lake_types.h"
 #include "utils/memutils.h"
 #include "catalog/pg_type.h"
+#include "access/heapam.h"
+#include "lake_version.h"
+#include "utils/lsyscache.h"
+#include "utils/rel.h"
 
 /* Installed SQL34/35 source evolution admission is owned by
  * lake_catalog.cpp. Retained SQL versions keep their single-source contract. */
+
+AttrNumber LakeInlineDeleteAttribute(Relation relation)
+{
+    Oid oid = RelationGetRelid(relation);
+    AttrNumber file = get_attnum(oid, LAKE_DELETE_FILE_COLUMN);
+    AttrNumber position = get_attnum(oid, LAKE_DELETE_POSITION_COLUMN);
+    AttrNumber snapshot = get_attnum(oid, LAKE_DELETE_SNAPSHOT_COLUMN);
+    if (file == InvalidAttrNumber && position == InvalidAttrNumber && snapshot == InvalidAttrNumber)
+        return InvalidAttrNumber;
+
+    TupleDesc desc = RelationGetDescr(relation);
+    if (!LakeUnifiedInlineVersionEnabled() || file < 4 || position != file + 1 ||
+        snapshot != file + 2 || snapshot != desc->natts ||
+        desc->attrs[file-1].atttypid != INT8OID || desc->attrs[position-1].atttypid != INT8OID ||
+        desc->attrs[snapshot-1].atttypid != INT8OID ||
+        desc->attrs[file-1].attisdropped || desc->attrs[position-1].attisdropped ||
+        desc->attrs[snapshot-1].attisdropped)
+        ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid native lake unified inline carrier shape")));
+    return file;
+}
+
+AttrNumber LakeValidateInlineCarrierShape(Relation relation, int businessColumns)
+{
+    AttrNumber marker = LakeInlineDeleteAttribute(relation);
+    if (RelationGetDescr(relation)->natts != businessColumns + (marker == InvalidAttrNumber ? 3 : 6))
+        ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("unsupported native lake inline carrier shape")));
+    return marker;
+}
+
+const char* LakeInlineDataPredicate(Oid relationOid)
+{
+    Relation relation = heap_open(relationOid, AccessShareLock);
+    AttrNumber marker = LakeInlineDeleteAttribute(relation);
+    heap_close(relation, NoLock);
+    return marker == InvalidAttrNumber ? "true" : LAKE_DELETE_FILE_COLUMN " IS NULL";
+}
 
 bool LakeBindingHasBinary(const LakeInlineBinding* binding)
 {

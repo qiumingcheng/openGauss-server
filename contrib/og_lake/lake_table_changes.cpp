@@ -781,9 +781,8 @@ static void LakeCdcScanInlineCarriers(LakeInlineBinding* binding, Snapshot snaps
             MemoryContextSwitchTo(carrierCtx);
             rel = heap_open(carrierOid, AccessShareLock);
             TupleDesc desc = RelationGetDescr((Relation)rel);
-            if (desc->natts != (source ? source->column_count : binding->column_count) + 3)
-                ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                    errmsg("native lake inline schema requires an unsupported projection adapter")));
+            AttrNumber marker = LakeValidateInlineCarrierShape((Relation)rel,
+                source ? source->column_count : binding->column_count);
             AttrNumber rowIdAtt = LakeCdcCarrierAttribute((Relation)rel, "_ducklake_row_id", INT8OID);
             AttrNumber beginAtt = LakeCdcCarrierAttribute((Relation)rel, "_ducklake_begin_snapshot", INT8OID);
             AttrNumber endAtt = LakeCdcCarrierAttribute((Relation)rel, "_ducklake_end_snapshot", INT8OID);
@@ -841,6 +840,8 @@ static void LakeCdcScanInlineCarriers(LakeInlineBinding* binding, Snapshot snaps
                 if (tuple == NULL)
                     break;
                 tableam_tops_deform_tuple(tuple, desc, rawValues, rawNulls);
+                if (marker != InvalidAttrNumber && !rawNulls[marker - 1])
+                    continue;
                 int rIdx = rowIdAtt - 1;
                 int bIdx = beginAtt - 1;
                 int eIdx = endAtt - 1;
@@ -998,7 +999,7 @@ static LakeCdcPosSnap* LakeCdcLoadSameSnapDeletes(LakeInlineBinding* binding, Sn
         Oid inlTypes[3] = {INT8OID, INT8OID, INT8OID};
         Datum inlArgs[3] = {Int64GetDatum(dataFile->file_id), Int64GetDatum(minBirth), Int64GetDatum(maxBirth)};
         LakeMetaRows* inlRows = LakeMetadataQuery(psprintf(
-            "SELECT row_id,begin_snapshot FROM %s WHERE file_id=$1 AND begin_snapshot>=$2 AND begin_snapshot<=$3 "
+            "SELECT row_id,begin_snapshot FROM %s marks WHERE file_id=$1 AND begin_snapshot>=$2 AND begin_snapshot<=$3 "
             "ORDER BY row_id,begin_snapshot LIMIT %d", inlinedDelRel, LAKE_FILE_DELETE_POSITION_LIMIT + 1),
             3, inlTypes, inlArgs, NULL, snapshot, true, SPI_OK_SELECT, binding->metadata_schema_oid);
         if (inlRows->count > (uint32)LAKE_FILE_DELETE_POSITION_LIMIT)
@@ -1022,8 +1023,8 @@ static LakeCdcPosSnap* LakeCdcLoadSameSnapDeletes(LakeInlineBinding* binding, Sn
 static void LakeCdcValidateInlinedDeleteTable(LakeInlineBinding* binding, Snapshot snapshot,
     int64 endSnap, bool* existsOut, char** relOut)
 {
-    char* name = psprintf("ducklake_inlined_delete_%lld", (long long)LakePermanentTableId(binding));
-    if (!OidIsValid(get_relname_relid(name, binding->metadata_schema_oid))) {
+    char* carrier = LakeInlineDeleteSource(binding, snapshot);
+    if (carrier == NULL) {
         *existsOut = false;
         *relOut = NULL;
         return;
@@ -1031,11 +1032,10 @@ static void LakeCdcValidateInlinedDeleteTable(LakeInlineBinding* binding, Snapsh
     if (!LakeFileVersionedReadsEnabled())
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
             errmsg("native lake inline file delete visibility requires extension 0.9")));
-    char* carrier = LakeMetadataRelation(binding->metadata_schema_oid, name);
     Oid type = INT8OID;
     Datum arg = Int64GetDatum(endSnap);
     LakeMetaRows* invalid = LakeMetadataQuery(psprintf(
-        "SELECT EXISTS(SELECT 1 FROM %s WHERE (begin_snapshot<=$1 OR begin_snapshot IS NULL) "
+        "SELECT EXISTS(SELECT 1 FROM %s marks WHERE (begin_snapshot<=$1 OR begin_snapshot IS NULL) "
         "AND (file_id IS NULL OR file_id<0 OR row_id IS NULL OR row_id<0 OR begin_snapshot IS NULL OR begin_snapshot<0))",
         carrier), 1, &type, &arg, NULL, snapshot, true, SPI_OK_SELECT, binding->metadata_schema_oid);
     LakeMetadataRequireCount(invalid, 1, "CDC inline file deletion validity check");
@@ -1270,7 +1270,7 @@ static void LakeCdcScanFileDeletions(LakeInlineBinding* binding, Snapshot snapsh
                 Oid inlTypes[2] = {INT8OID, INT8OID};
                 Datum inlArgs[2] = {Int64GetDatum(dataFile.file_id), Int64GetDatum(endSnap)};
                 LakeMetaRows* inlRows = LakeMetadataQuery(psprintf(
-                    "SELECT row_id,begin_snapshot FROM %s WHERE file_id=$1 AND begin_snapshot<=$2 "
+                    "SELECT row_id,begin_snapshot FROM %s marks WHERE file_id=$1 AND begin_snapshot<=$2 "
                     "ORDER BY begin_snapshot ASC, row_id ASC LIMIT %d",
                     inlinedDelRel, LAKE_FILE_DELETE_POSITION_LIMIT + 1),
                     2, inlTypes, inlArgs, NULL, snapshot, true, SPI_OK_SELECT, binding->metadata_schema_oid);

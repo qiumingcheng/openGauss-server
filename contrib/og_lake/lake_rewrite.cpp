@@ -186,9 +186,8 @@ void LakeRewriteCheckSources(LakeRewriteOperation* op,Snapshot snapshot,bool cap
     LakeMetadataRequireCount(policy,1,"rewrite partition/sort policy");
     if(!op->partitioned&&DatumGetBool(LakeMetadataValue(policy,0,1,BOOLOID)))
         ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("native rewrite does not support partition or sort specifications")));
-    const char* inlineName=psprintf("ducklake_inlined_delete_%lld",(long long)LakePermanentTableId(b));
-    bool inlineExists=OidIsValid(get_relname_relid(inlineName,ns));
-    char* marks=inlineExists?LakeMetadataRelation(ns,inlineName):NULL;
+    const char* marks = LakeInlineDeleteSource(b, snapshot);
+    bool inlineExists = marks != NULL;
     for(int f=0;f<op->source_count;++f){
         args[3]=Int64GetDatum(op->source_ids[f]);
         LakeMetaRows* source=LakeMetadataQuery(psprintf("SELECT "
@@ -217,7 +216,7 @@ void LakeRewriteCheckSources(LakeRewriteOperation* op,Snapshot snapshot,bool cap
         LakeMetadataRequireCount(changes,1,"rewrite file-delete conflicts");
         if(DatumGetBool(LakeMetadataValue(changes,0,1,BOOLOID)))LakeRewriteConflict("selected delete file added or replaced");
         if(marks){
-            changes=LakeMetadataQuery(psprintf("SELECT EXISTS(SELECT 1 FROM %s WHERE file_id=$4 AND begin_snapshot>$2)",marks),
+            changes=LakeMetadataQuery(psprintf("SELECT EXISTS(SELECT 1 FROM %s marks WHERE file_id=$4 AND begin_snapshot>$2)",marks),
                 4,types,args,NULL,snapshot,true,SPI_OK_SELECT,ns);
             LakeMetadataRequireCount(changes,1,"rewrite inline file-delete conflicts");
             if(DatumGetBool(LakeMetadataValue(changes,0,1,BOOLOID)))LakeRewriteConflict("selected file updated/deleted");
@@ -610,11 +609,9 @@ bool LakeTryStageMergeAdjacent(Oid relationOid, int maxFiles, int64 targetFileSi
                 /* Query ordered unencrypted unmapped small files without delete files or inline delete marks. */
                 const char* dataRel = LakeMetadataRelation(ns, "ducklake_data_file");
                 const char* delRel = LakeMetadataRelation(ns, "ducklake_delete_file");
-                const char* inlineName = psprintf("ducklake_inlined_delete_%lld", (long long)LakePermanentTableId(b));
-                bool inlineExists = OidIsValid(get_relname_relid(inlineName, ns));
-                const char* marksClause = inlineExists ?
-                    psprintf("AND NOT EXISTS (SELECT 1 FROM %s m WHERE m.file_id=df.data_file_id)",
-                        LakeMetadataRelation(ns, inlineName)) : "";
+                const char* marks = LakeInlineDeleteSource(b, snap);
+                const char* marksClause = marks != NULL ?
+                    psprintf("AND NOT EXISTS (SELECT 1 FROM %s m WHERE m.file_id=df.data_file_id)", marks) : "";
                 Oid qTypes[3] = {INT8OID, INT8OID, INT8OID};
                 Datum qArgs[3] = {
                     Int64GetDatum(LakePermanentTableId(b)),

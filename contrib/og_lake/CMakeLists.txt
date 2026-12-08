@@ -138,6 +138,7 @@ install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.1.sql ${CMAKE_CURRENT_SOURC
         ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.33.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.32--0.33.sql
         ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.34.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.33--0.34.sql
         ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.35.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.34--0.35.sql
+        ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.75.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.74--0.75.sql
         ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.74.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.73--0.74.sql
         ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.73.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.72--0.73.sql
         ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.72.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.71--0.72.sql

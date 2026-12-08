@@ -58,6 +58,7 @@ struct LakeInlineReader {
     AttrNumber row_id_attnum;
     AttrNumber begin_attnum;
     AttrNumber end_attnum;
+    AttrNumber marker_attnum;
     AttrNumber* column_attnums;
     Oid* source_types;
     int32* source_typmods;
@@ -160,9 +161,8 @@ static bool LakeReaderOpenCarrier(LakeInlineReader* reader,int index)
     {
         reader->relation=heap_open(oid,AccessShareLock);
         TupleDesc desc=RelationGetDescr(reader->relation);
-        if(desc->natts!=(source?source->column_count:binding->column_count)+3)
-            ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                errmsg("native lake inline schema requires an unsupported projection adapter")));
+        reader->marker_attnum = LakeValidateInlineCarrierShape(reader->relation,
+            source ? source->column_count : binding->column_count);
         reader->row_id_attnum=LakeReaderAttribute(reader->relation,"_ducklake_row_id",INT8OID);
         reader->begin_attnum=LakeReaderAttribute(reader->relation,"_ducklake_begin_snapshot",INT8OID);
         reader->end_attnum=LakeReaderAttribute(reader->relation,"_ducklake_end_snapshot",INT8OID);
@@ -384,6 +384,8 @@ bool LakeInlineReaderNext(LakeInlineReader* reader, Datum* values,
             reader->base_done=true;continue;
         }
         /* Copy output Datums below in the caller's own per-row context. */
+        if (reader->marker_attnum != InvalidAttrNumber && !reader->nulls[reader->marker_attnum - 1])
+            continue;
         int rowIndex = reader->row_id_attnum - 1;
         int beginIndex = reader->begin_attnum - 1;
         int endIndex = reader->end_attnum - 1;

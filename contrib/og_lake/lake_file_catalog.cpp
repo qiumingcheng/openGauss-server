@@ -5,26 +5,73 @@
 #include "lake_inline_private.h"
 #include "lake_file_sdk.h"
 #include "catalog/pg_type.h"
+#include "access/heapam.h"
+#include "utils/rel.h"
 #include "executor/spi.h"
 #include "lib/stringinfo.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
+
+char* LakeLegacyDeleteName(const LakeInlineBinding* binding)
+{
+    return psprintf("ducklake_inlined_delete_" INT64_FORMAT, LakePermanentTableId(binding));
+}
+
+Oid LakeFirstInlineCarrier(const LakeInlineBinding* binding, Snapshot snapshot)
+{
+    Oid type = INT8OID;
+    Datum argument = Int64GetDatum(LakePermanentTableId(binding));
+    char* registry = LakeMetadataRelation(binding->metadata_schema_oid, "ducklake_inlined_data_tables");
+    LakeMetaRows* rows = LakeMetadataQuery(psprintf(
+        "SELECT table_name::text FROM %s WHERE table_id=$1 ORDER BY schema_version LIMIT 1", registry),
+        1, &type, &argument, NULL, snapshot, true, SPI_OK_SELECT, binding->metadata_schema_oid);
+    if (rows->count == 0)
+        return InvalidOid;
+    Oid oid = get_relname_relid(LakeMetadataText(rows, 0, 1), binding->metadata_schema_oid);
+    if (!OidIsValid(oid))
+        ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("native lake first inline carrier is missing")));
+    return oid;
+}
+
+/* A FROM item with standard position-delete column names in either layout. */
+char* LakeInlineDeleteSource(const LakeInlineBinding* binding, Snapshot snapshot)
+{
+    Oid ns = binding->metadata_schema_oid;
+    char* legacy = LakeLegacyDeleteName(binding);
+    if (OidIsValid(get_relname_relid(legacy, ns)))
+        return LakeMetadataRelation(ns, legacy);
+    if (!LakeUnifiedInlineVersionEnabled())
+        return NULL;
+
+    Oid oid = LakeFirstInlineCarrier(binding, snapshot);
+    if (!OidIsValid(oid))
+        return NULL;
+    Relation relation = heap_open(oid, AccessShareLock);
+    AttrNumber marker = LakeInlineDeleteAttribute(relation);
+    heap_close(relation, NoLock);
+    if (marker == InvalidAttrNumber)
+        return NULL;
+    return psprintf("(SELECT " LAKE_DELETE_FILE_COLUMN " AS file_id,"
+        LAKE_DELETE_POSITION_COLUMN " AS row_id," LAKE_DELETE_SNAPSHOT_COLUMN
+        " AS begin_snapshot FROM %s WHERE " LAKE_DELETE_FILE_COLUMN " IS NOT NULL)",
+        LakeMetadataRelation(ns, get_rel_name(oid)));
+}
 
 static void LakeRejectInlineFileDeletes(LakeInlineBinding* binding, Snapshot snapshot)
 {
     /* DuckLake creates this standard carrier lazily. File-position deletes can
      * exist here without any ducklake_delete_file row, including after UPDATE
      * has placed the replacement in the ordinary inline data carrier. */
-    char* name = psprintf("ducklake_inlined_delete_%lld", (long long)LakePermanentTableId(binding));
-    if (!OidIsValid(get_relname_relid(name, binding->metadata_schema_oid))) return;
-    char* relation = LakeMetadataRelation(binding->metadata_schema_oid, name);
+    char* relation = LakeInlineDeleteSource(binding, snapshot);
+    if (relation == NULL)
+        return;
     Oid type = INT8OID;
     Datum argument = Int64GetDatum(binding->snapshot_id);
     /* The trusted metadata path validates the actual owner/OID and executes
      * under the caller's fixed catalog snapshot. Future deletes are invisible.
      * Holding the SPI relation lock also protects this check from carrier DDL. */
     LakeMetaRows* rows = LakeMetadataQuery(psprintf(
-        "SELECT EXISTS(SELECT 1 FROM %s WHERE begin_snapshot IS NULL OR begin_snapshot <= $1)", relation),
+        "SELECT EXISTS(SELECT 1 FROM %s marks WHERE begin_snapshot IS NULL OR begin_snapshot <= $1)", relation),
         1, &type, &argument, NULL, snapshot, true, SPI_OK_SELECT, binding->metadata_schema_oid);
     LakeMetadataRequireCount(rows, 1, "inline file deletion capability check");
     if (DatumGetBool(LakeMetadataValue(rows, 0, 1, BOOLOID)))
@@ -130,11 +177,10 @@ static void LakeLoadFileDeletes(LakeInlineBinding* binding, Snapshot snapshot,
         total+=del->record_count;
         del->path=LakeResolveDataFile(binding->data_root,schemaPath,tablePath,LakeMetadataText(rows,i,6));
     }
-    char* name=psprintf("ducklake_inlined_delete_%lld",(long long)LakePermanentTableId(binding));
-    if(!OidIsValid(get_relname_relid(name,binding->metadata_schema_oid)))return;
-    char* carrier=LakeMetadataRelation(binding->metadata_schema_oid,name);
+    char* carrier=LakeInlineDeleteSource(binding,snapshot);
+    if(carrier==NULL)return;
     LakeMetaRows* invalid=LakeMetadataQuery(psprintf(
-        "SELECT EXISTS(SELECT 1 FROM %s WHERE (begin_snapshot<=$2 OR begin_snapshot IS NULL) "
+        "SELECT EXISTS(SELECT 1 FROM %s marks WHERE (begin_snapshot<=$2 OR begin_snapshot IS NULL) "
         "AND (file_id IS NULL OR file_id<0 OR row_id IS NULL OR row_id<0 OR begin_snapshot IS NULL OR begin_snapshot<0))",carrier),
         2,types,args,NULL,snapshot,true,SPI_OK_SELECT,binding->metadata_schema_oid);
     LakeMetadataRequireCount(invalid,1,"inline file deletion validity check");
@@ -242,7 +288,12 @@ static void LakeLoadDataFilesInternal(LakeInlineBinding* binding,Snapshot snapsh
            binding->has_dropped_columns||binding->retired_count>0||binding->future_count>0))
             LakeRejectIdentityPartitionIntersection(binding,"physical index construction");
     }
-    if(versioned&&!physicalIndex)LakeLoadFileDeletes(binding,snapshot,schema_path,table_path);
+    /* An inline-only table cannot need unified position deletes. Preserve
+     * validation of existing split delete tables, including old catalogs. */
+    if (versioned && !physicalIndex &&
+        (binding->file_count != 0 || !LakeUnifiedInlineVersionEnabled() ||
+        OidIsValid(get_relname_relid(LakeLegacyDeleteName(binding), binding->metadata_schema_oid))))
+        LakeLoadFileDeletes(binding, snapshot, schema_path, table_path);
 }
 
 void LakeLoadDataFiles(LakeInlineBinding* binding,Snapshot snapshot)

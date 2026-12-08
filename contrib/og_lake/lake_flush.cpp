@@ -61,6 +61,7 @@ static void LakeFlushOrderInput(LakeFlushOperation* op,LakeFlushScan* input,Tupl
     const LakeInlineBinding* logical=op->table->binding;
     const LakeInlineSource* physical=logical->inline_sources_loaded?
         LakeFindInlineSource(logical,LakeFlushBinding(op)->inline_oid):NULL;
+    AttrNumber marker = LakeInlineDeleteAttribute(input->relation);
     input->scan=tableam_scan_begin(input->relation,LakeTxnBusinessSnapshot(op->table),0,NULL);
     for(;;){
         CHECK_FOR_INTERRUPTS();Tuple tuple=tableam_scan_getnexttuple(input->scan,ForwardScanDirection);
@@ -68,6 +69,8 @@ static void LakeFlushOrderInput(LakeFlushOperation* op,LakeFlushScan* input,Tupl
         ExecClearTuple(input->slot);
         tableam_tops_deform_tuple(tuple,desc,input->slot->tts_values,input->slot->tts_isnull);
         Datum* values=input->slot->tts_values;bool* absent=input->slot->tts_isnull;
+        if (marker != InvalidAttrNumber && !absent[marker - 1])
+            continue;
         if(absent[0]||absent[1])
             ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("NULL native flush version identity")));
         int64 id=DatumGetInt64(values[0]),birth=DatumGetInt64(values[1]);
@@ -286,7 +289,8 @@ static void LakeReadIdentityFlushRound(LakeFlushOperation* op)
                 const LakeInlineSource* candidate=&b->inline_sources[i];
                 const char* carrier=LakeMetadataRelation(b->metadata_schema_oid,candidate->table_name);
                 LakeMetaRows* eligible=LakeMetadataQuery(psprintf("SELECT EXISTS(SELECT 1 FROM %s "
-                    "WHERE _ducklake_begin_snapshot IS NULL OR _ducklake_begin_snapshot<=$1)",carrier),1,&type,&cutoff,NULL,
+                    "WHERE %s AND (_ducklake_begin_snapshot IS NULL OR _ducklake_begin_snapshot<=$1))",
+                    carrier,LakeInlineDataPredicate(candidate->relation_oid)),1,&type,&cutoff,NULL,
                     LakeTxnBusinessSnapshot(op->table),true,SPI_OK_SELECT,b->metadata_schema_oid);
                 LakeMetadataRequireCount(eligible,1,"historical carrier flush eligibility");
                 if(DatumGetBool(LakeMetadataValue(eligible,0,1,BOOLOID))){selected=candidate;break;}
@@ -371,7 +375,8 @@ static LakeFlushOperation* LakePrepareIdentityFlush(LakeFlushOperation* op,
     auto* input=(LakeFlushScan*)palloc0(sizeof(LakeFlushScan));
     PG_TRY();{
         input->relation=heap_open(b->inline_oid,AccessShareLock);TupleDesc desc=RelationGetDescr(input->relation);
-        if(desc->natts!=b->column_count+3||get_attnum(b->inline_oid,"_ducklake_row_id")!=1||
+        (void)LakeValidateInlineCarrierShape(input->relation, b->column_count);
+        if(get_attnum(b->inline_oid,"_ducklake_row_id")!=1||
            get_attnum(b->inline_oid,"_ducklake_begin_snapshot")!=2||get_attnum(b->inline_oid,"_ducklake_end_snapshot")!=3)
             ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("unsupported identity flush inline layout")));
         for(int i=0;i<3;++i)if(desc->attrs[i].atttypid!=INT8OID)
@@ -546,7 +551,8 @@ static LakeFlushOperation* LakePrepareInlineFlushInternal(LakeTxnTable* table,Me
     {
         resources->relation=heap_open(binding->inline_oid,AccessShareLock);
         TupleDesc desc=RelationGetDescr(resources->relation);
-        if(desc->natts!=binding->column_count+3||get_attnum(binding->inline_oid,"_ducklake_row_id")!=1||
+        (void)LakeValidateInlineCarrierShape(resources->relation, binding->column_count);
+        if(get_attnum(binding->inline_oid,"_ducklake_row_id")!=1||
             get_attnum(binding->inline_oid,"_ducklake_begin_snapshot")!=2||get_attnum(binding->inline_oid,"_ducklake_end_snapshot")!=3)
             ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("unsupported native flush inline layout")));
         for(int i=0;i<3;++i)if(desc->attrs[i].atttypid!=INT8OID)

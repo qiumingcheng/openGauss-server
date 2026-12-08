@@ -55,6 +55,7 @@ extern "C" Datum og_lake_cleanup_index_segments(PG_FUNCTION_ARGS);
 extern "C" Datum og_lake_backup_manifest(PG_FUNCTION_ARGS);
 extern "C" Datum og_lake_verify_catalog_integrity(PG_FUNCTION_ARGS);
 extern "C" Datum og_lake_retention_status(PG_FUNCTION_ARGS);
+extern "C" Datum og_lake_migrate_inline_deletes(PG_FUNCTION_ARGS);
 extern "C" Datum og_lake_set_table_option(PG_FUNCTION_ARGS);
 extern "C" Datum og_lake_set_catalog_option(PG_FUNCTION_ARGS);
 extern "C" Datum og_lake_host_status(PG_FUNCTION_ARGS);
@@ -214,6 +215,7 @@ PGFunction LakeLookupBuiltinFunction(const char* name)
         {"og_lake_backup_manifest", og_lake_backup_manifest},
         {"og_lake_verify_catalog_integrity", og_lake_verify_catalog_integrity},
         {"og_lake_retention_status", og_lake_retention_status},
+        {"og_lake_migrate_inline_deletes", og_lake_migrate_inline_deletes},
         {"og_lake_set_table_option", og_lake_set_table_option},
         {"og_lake_set_catalog_option", og_lake_set_catalog_option},
         {"og_lake_create_lake_index", og_lake_create_lake_index},

@@ -2,6 +2,8 @@
 #define OG_LAKE_VERSION_H
 #include "utils/snapshot.h"
 #define OG_LAKE_MODULE_VERSION "0.74"
+#define OG_LAKE_UNIFIED_INLINE_SQL_VERSION "0.75"
+extern bool LakeUnifiedInlineVersionEnabled(void);
 #define OG_LAKE_NATIVE_PARTITION_EXPANDED_SQL_VERSION "0.74"
 #define OG_LAKE_TRUNCATE_PARTITION_SQL_VERSION "0.73"
 #define OG_LAKE_VECTOR_SMP_SQL_VERSION "0.72"

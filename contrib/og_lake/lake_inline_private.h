@@ -220,7 +220,20 @@ extern bool LakeFileVersionedReadsEnabled(void);
 extern bool LakeFileModificationsEnabled(void);
 /* Fixed primitive DATA or FILE_DELETE carrier, without a host dependency.
  * Caller publishes any standard registration in the same SQL transaction. */
-extern Oid LakeCreatePrivateCarrier(LakeInlineBinding* binding, const char* name, Oid owner, bool fileDeletes);
+#define LAKE_DELETE_FILE_COLUMN "_ducklake_delete_file_id"
+#define LAKE_DELETE_POSITION_COLUMN "_ducklake_delete_position"
+#define LAKE_DELETE_SNAPSHOT_COLUMN "_ducklake_delete_snapshot"
+#define LAKE_DELETE_COLUMNS LAKE_DELETE_FILE_COLUMN "," LAKE_DELETE_POSITION_COLUMN "," LAKE_DELETE_SNAPSHOT_COLUMN
+extern void LakeCheckCarrierEventTriggers(void);
+extern char* LakeInlineDeleteIndexSql(const char* carrier);
+extern Oid LakeCreatePrivateCarrier(LakeInlineBinding* binding, const char* name, Oid owner,
+    bool fileDeletes, bool unified = false);
+extern AttrNumber LakeInlineDeleteAttribute(Relation relation);
+extern AttrNumber LakeValidateInlineCarrierShape(Relation relation, int businessColumns);
+extern const char* LakeInlineDataPredicate(Oid relationOid);
+extern char* LakeLegacyDeleteName(const LakeInlineBinding* binding);
+extern Oid LakeFirstInlineCarrier(const LakeInlineBinding* binding, Snapshot snapshot);
+extern char* LakeInlineDeleteSource(const LakeInlineBinding* binding, Snapshot snapshot);
 extern void LakeLoadDataFiles(LakeInlineBinding* binding, Snapshot snapshot);
 /* Bounded physical index input, not a business-scan binding. One visible
  * source at most; no delete marks or inline rows. Paths are lexically checked;
