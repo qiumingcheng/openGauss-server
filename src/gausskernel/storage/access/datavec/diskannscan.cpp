@@ -114,7 +114,7 @@ static Datum GetScanValue(IndexScanDesc scan)
 /* Query-local filtering uses one explicit beam search in phases 1/2.
  * Its navigation queue includes rejected nodes; its result queue does not.
  * All page data used by SQL callbacks is copied before releasing locks. */
-struct DiskAnnQueryNodeCopy {
+struct DiskAnnQueryGroup {
     BlockNumber id;
     ItemPointerData owner_tid;
     Datum key;
@@ -122,6 +122,9 @@ struct DiskAnnQueryNodeCopy {
     uint8 members;
     ItemPointerData roots[DISKANN_HEAPTIDS];
     ItemPointerData visible[DISKANN_HEAPTIDS];
+};
+
+struct DiskAnnQueryNodeCopy : DiskAnnQueryGroup {
     bool dead;
     uint16 edges;
     BlockNumber nexts[DISKANN_MAX_DEGREE];
@@ -132,7 +135,8 @@ struct DiskAnnQueryScanState {
     MemoryContext context;
     NeighborPriorityQueue navigation;
     blockhash_hash* visited;
-    DiskAnnQueryNodeCopy* results;
+    DiskAnnQueryGroup* groups; /* stable payload slots, reused on eviction */
+    DiskAnnQueryGroup** results;
     int result_count;
     int result_pos;
     int member_pos;
@@ -264,31 +268,39 @@ static void DiskAnnQueryAdmit(DiskAnnScanOpaque so, DiskAnnQueryNodeCopy* node)
     /* POST admits every retained navigation group. It does not trim or
      * rank that set again: the ordinary SQL Sort ranks snapshot-visible
      * heap vectors. Fresh keys/identities are still copied and checked. */
-    int pos = state->spec->mode == ANN_FILTER_POST ? state->result_count : 0;
-    int end = state->result_count;
-    while (pos < end) {
-        int mid = pos + (end - pos) / 2;
-        if (state->results[mid].distance < node->distance ||
-            (state->results[mid].distance == node->distance && state->results[mid].id < node->id))
-            pos = mid + 1;
-        else
-            end = mid;
-    }
-    if (admitted == 0 || pos >= capacity) {
+    if (admitted == 0) {
         if (node->key != (Datum)0)
             pfree(DatumGetPointer(node->key));
         return;
     }
+    int pos = state->spec->mode == ANN_FILTER_POST ? state->result_count : 0;
+    int end = state->result_count;
+    while (pos < end) {
+        int mid = pos + (end - pos) / 2;
+        const DiskAnnQueryGroup* other = state->results[mid];
+        if (other->distance < node->distance || (other->distance == node->distance && other->id < node->id))
+            pos = mid + 1;
+        else
+            end = mid;
+    }
+    if (pos >= capacity) {
+        pfree(DatumGetPointer(node->key));
+        return;
+    }
+    DiskAnnQueryGroup* slot;
     if (state->result_count == capacity) {
-        pfree(DatumGetPointer(state->results[capacity - 1].key));
-        state->result_count--;
+        slot = state->results[--state->result_count];
+        pfree(DatumGetPointer(slot->key));
+    } else {
+        slot = &state->groups[state->result_count];
     }
     if (state->result_count > pos) {
-        Size bytes = (state->result_count - pos) * sizeof(DiskAnnQueryNodeCopy);
+        Size bytes = (state->result_count - pos) * sizeof(*state->results);
         errno_t rc = memmove_s(&state->results[pos + 1], bytes, &state->results[pos], bytes);
         securec_check(rc, "", "");
     }
-    state->results[pos] = *node;
+    *slot = *node;
+    state->results[pos] = slot;
     state->result_count++;
 }
 
@@ -374,19 +386,19 @@ void diskann_set_query_filter(IndexScanDesc scan, const DiskAnnFilterSpec* filte
     so->queryScan = state;
     state->context = context;
     state->spec = filter;
-    if ((Size)filter->search_nodes > MaxAllocSize / sizeof(DiskAnnQueryNodeCopy))
+    if ((Size)filter->search_nodes > MaxAllocSize / sizeof(DiskAnnQueryGroup))
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
             errmsg("DiskANN search capacity exceeds the allocation limit")));
     Size requested = (Size)filter->search_nodes *
-        (sizeof(DiskAnnQueryNodeCopy) + sizeof(Neighbor));
+        (sizeof(DiskAnnQueryGroup) + sizeof(DiskAnnQueryGroup*) + sizeof(Neighbor));
     if (requested > filter->memory_limit)
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
             errmsg("DiskANN filtering exceeded diskann_filter_work_mem")));
     state->navigation._data = VectorList<Neighbor>();
     state->navigation.reserve(filter->search_nodes);
     state->visited = blockhash_create(context, 128, NULL);
-    state->results = (DiskAnnQueryNodeCopy*)palloc0(
-        (Size)filter->search_nodes * sizeof(DiskAnnQueryNodeCopy));
+    state->groups = (DiskAnnQueryGroup*)palloc((Size)filter->search_nodes * sizeof(*state->groups));
+    state->results = (DiskAnnQueryGroup**)palloc((Size)filter->search_nodes * sizeof(*state->results));
     DiskAnnQueryCheckMemory(so);
     MemoryContextSwitchTo(old);
 }
@@ -422,7 +434,7 @@ static bool DiskAnnQueryGetTuple(IndexScanDesc scan)
     if (!state->done)
         DiskAnnQuerySearch(so);
     while (state->result_pos < state->result_count) {
-        DiskAnnQueryNodeCopy* group = &state->results[state->result_pos];
+        DiskAnnQueryGroup* group = state->results[state->result_pos];
         if (state->member_pos == group->members) {
             state->result_pos++;
             state->member_pos = 0;

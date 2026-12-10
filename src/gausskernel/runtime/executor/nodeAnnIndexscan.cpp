@@ -69,12 +69,19 @@ struct DiskAnnQueryFilterState {
     bool prepared;
     bool sealed;
     bool in_probe;
+    BlockNumber known_heap_blocks;
     HTAB* pre_roots;
     HTAB* delivered;
     MemoryContext probe_context;
     ExprState* limit_state;
     int64 final_k;
     DiskAnnFilterCounters total_counters;
+};
+
+/* PRE stores only occupied 64-offset words of the snapshot's HOT-root set. */
+struct AnnQueryRootWord {
+    uint64 key;
+    uint64 bits;
 };
 
 struct AnnQueryEligibilityEntry {
@@ -262,6 +269,19 @@ static uint64 AnnQueryTidKey(const ItemPointerData* tid)
         ItemPointerGetOffsetNumber(tid);
 }
 
+/* The scan's relation lock excludes truncation. Concurrent inserts can
+ * extend the heap, so refresh the lower bound on the first outlying TID. */
+static bool AnnQueryTidInHeap(AnnIndexScanState* node, const ItemPointerData* tid)
+{
+    if (!ItemPointerIsValid(tid))
+        return false;
+    DiskAnnQueryFilterState* state = node->iss_QueryFilter;
+    BlockNumber block = ItemPointerGetBlockNumber(tid);
+    if (block >= state->known_heap_blocks)
+        state->known_heap_blocks = RelationGetNumberOfBlocks(node->ss.ss_currentRelation);
+    return block < state->known_heap_blocks;
+}
+
 static void AnnQueryCheckMemory(AnnIndexScanState* node)
 {
     DiskAnnQueryFilterState* state = node->iss_QueryFilter;
@@ -300,14 +320,15 @@ static bool AnnQueryQualify(void* context, const DiskAnnQueryMember* member,
     if (state->in_probe)
         ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("recursive DiskANN candidate probe")));
     state->counters.candidate_callbacks++;
-    if (!ItemPointerIsValid(root) || ItemPointerGetBlockNumber(root) >=
-        RelationGetNumberOfBlocks(node->ss.ss_currentRelation))
+    if (!AnnQueryTidInHeap(node, root))
         ereport(ERROR, (errcode(ERRCODE_INDEX_CORRUPTED),
             errmsg("DiskANN candidate has an invalid target TID")));
     if (plan->filterMode == ANN_FILTER_PRE) {
         Assert(state->sealed);
-        uint64 root_key = AnnQueryTidKey(root);
-        if (hash_search(state->pre_roots, &root_key, HASH_FIND, NULL) == NULL) {
+        uint64 root_tid = AnnQueryTidKey(root);
+        uint64 word_key = root_tid >> 6;
+        AnnQueryRootWord* word = (AnnQueryRootWord*)hash_search(state->pre_roots, &word_key, HASH_FIND, NULL);
+        if (word == NULL || (word->bits & (UINT64CONST(1) << (root_tid & 63))) == 0) {
             state->counters.rejected_members++;
             return false;
         }
@@ -407,6 +428,22 @@ static bool AnnQueryQualify(void* context, const DiskAnnQueryMember* member,
     return qualified;
 }
 
+/* Caller holds the page content lock. Only a heap-only tuple needs the
+ * page-wide HOT chain walk to recover its root. */
+static OffsetNumber AnnQueryRootOffset(Page page, OffsetNumber offset)
+{
+    if (offset < FirstOffsetNumber || offset > MaxHeapTuplesPerPage || offset > PageGetMaxOffsetNumber(page))
+        return InvalidOffsetNumber;
+    ItemId item = PageGetItemId(page, offset);
+    if (!ItemIdIsNormal(item))
+        return InvalidOffsetNumber;
+    if (!HeapTupleHeaderIsHeapOnly((HeapTupleHeader)PageGetItem(page, item)))
+        return offset;
+    OffsetNumber roots[MaxHeapTuplesPerPage];
+    heap_get_root_tuples(page, roots);
+    return roots[offset - 1];
+}
+
 static void AnnQueryBuildPre(AnnIndexScanState* node)
 {
     DiskAnnQueryFilterState* state = node->iss_QueryFilter;
@@ -424,23 +461,24 @@ static void AnnQueryBuildPre(AnnIndexScanState* node)
         if (isnull)
             ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("PRE source returned a NULL target TID")));
         ItemPointerData tid = *(ItemPointer)DatumGetPointer(value);
-        if (!ItemPointerIsValid(&tid) || ItemPointerGetBlockNumber(&tid) >=
-            RelationGetNumberOfBlocks(table))
+        if (!AnnQueryTidInHeap(node, &tid))
             ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
                 errmsg("PRE source returned an invalid target TID")));
         Buffer buffer = ReadBuffer(table, ItemPointerGetBlockNumber(&tid));
         LockBuffer(buffer, BUFFER_LOCK_SHARE);
-        OffsetNumber offset = ItemPointerGetOffsetNumber(&tid);
-        OffsetNumber roots[MaxHeapTuplesPerPage];
-        heap_get_root_tuples(BufferGetPage(buffer), roots);
-        OffsetNumber root = offset > 0 && offset <= MaxHeapTuplesPerPage ? roots[offset - 1] : InvalidOffsetNumber;
+        OffsetNumber root = AnnQueryRootOffset(BufferGetPage(buffer), ItemPointerGetOffsetNumber(&tid));
         UnlockReleaseBuffer(buffer);
         if (!OffsetNumberIsValid(root))
             ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
                 errmsg("PRE source identity cannot be resolved to a HOT root")));
         ItemPointerSetOffsetNumber(&tid, root);
-        uint64 root_key = AnnQueryTidKey(&tid);
-        (void)hash_search(state->pre_roots, &root_key, HASH_ENTER, NULL);
+        uint64 root_tid = AnnQueryTidKey(&tid);
+        uint64 word_key = root_tid >> 6;
+        bool found = false;
+        AnnQueryRootWord* word = (AnnQueryRootWord*)hash_search(state->pre_roots, &word_key, HASH_ENTER, &found);
+        if (!found)
+            word->bits = 0;
+        word->bits |= UINT64CONST(1) << (root_tid & 63);
         AnnQueryCheckMemory(node);
     }
     state->sealed = true; /* even an empty source must still enter ANN */
@@ -476,7 +514,11 @@ static void AnnQueryPrepare(AnnIndexScanState* node)
         state->probe_context = AllocSetContextCreate(state->epoch_context,
             "DiskANN candidate probe", ALLOCSET_DEFAULT_SIZES);
     if (plan->filterMode == ANN_FILTER_PRE) {
-        state->pre_roots = AnnQueryTidSet(state->epoch_context, "DiskANN PRE roots");
+        HASHCTL ctl = {};
+        ctl.keysize = sizeof(uint64);
+        ctl.entrysize = sizeof(AnnQueryRootWord);
+        ctl.hcxt = state->epoch_context;
+        state->pre_roots = hash_create("DiskANN PRE root words", 128, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
         AnnQueryBuildPre(node); /* runtime keys were evaluated before this call */
     } else if (plan->filterMode == ANN_FILTER_IN) {
         HASHCTL ctl = {};
@@ -981,6 +1023,7 @@ void ExecReScanAnnIndexScan(AnnIndexScanState* node)
         securec_check(rc, "", "");
         state->prepared = false;
         state->sealed = false;
+        state->known_heap_blocks = 0;
         state->pre_roots = NULL;
         state->delivered = NULL;
         state->eligibility_cache = NULL;
