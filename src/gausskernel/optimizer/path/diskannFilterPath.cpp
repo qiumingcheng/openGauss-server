@@ -1211,12 +1211,14 @@ static void ann_derive_join_paths(PlannerInfo* root, RelOptInfo* rel)
                 if (costed) {
                     cost_index(path, root, 1.0);
                     ann_cost_key_detoast(root, path);
-                    double denominator = mode == DISKANN_FILTER_POST ?
-                        Max(path->indexinfo->rel->rows, 1.0) : Max(qualified, 1.0);
-                    /* Match ann_output_route and ann_rebuild_join rounding,
-                     * including LIMIT 1 and nonunique business matches. */
-                    double rows = path->ann_output_join_required ?
-                        clamp_row_est(path->path.rows * Max(source->rows, 1.0) / denominator) : path->path.rows;
+                    /* POST samples the unfiltered targets. Apply that fraction to
+                     * complete SQL rows (including join multiplicity) before rounding:
+                     * 9.6 expected matches cannot support a LIMIT of 10. */
+                    double rows = path->path.rows;
+                    if (mode == DISKANN_FILTER_POST)
+                        rows = path->indexselectivity * source->rows;
+                    else if (path->ann_output_join_required)
+                        rows = clamp_row_est(rows * Max(source->rows, 1.0) / Max(qualified, 1.0));
                     if (ann_auto_reject_fixed_rows(root, rows))
                         continue;
                     int output_hint = path->ann_output_join_required ? source->hint_value : path->path.hint_value;
@@ -1379,7 +1381,8 @@ void ann_derive_filter_paths(PlannerInfo* root, RelOptInfo* rel)
             if (costed) {
                 cost_index(path, root, 1.0);
                 ann_cost_key_detoast(root, path);
-                if (ann_auto_reject_fixed_rows(root, path->path.rows))
+                double rows = mode == DISKANN_FILTER_POST ? path->indexselectivity * n * sel : path->path.rows;
+                if (ann_auto_reject_fixed_rows(root, rows))
                     continue;
             }
             if (mode == DISKANN_FILTER_PRE)
