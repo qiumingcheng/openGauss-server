@@ -17,6 +17,8 @@ struct LakeAnnFileSources {
 extern LakeAnnFileSources* LakePrepareAnnFileSources(LakeInlineBinding*,const char* uuid,
     AttrNumber column,int metric,char* const* versions,MemoryContext owner,Size maxBytes=0,bool rawOnly=false);
 struct LakeFileAnnSelection;
+struct LakeAnnFilterCounts;
+extern LakeAnnFilterCounts LakeAnnFileFilterCounts(const LakeFileAnnSelection*);
 struct LakeAnnScalarExpr;
 struct LakeAnnRescanCache;
 /* Derived reads complete before any source row is emitted. Unavailable or bad

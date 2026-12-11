@@ -14,6 +14,7 @@ extern Oid LakeBuildInlineAnnIndex(LakeInlineBinding* binding, int column,
     const char* uuid, int metric);
 extern bool LakeInlineAnnAvailable(const LakeInlineBinding* binding, const char* uuid,
     Oid indexOid, AttrNumber column, int metric, Snapshot businessSnapshot);
+extern void LakeCheckAnnFilterPath(PlannerInfo* root, RelOptInfo* relation, ForeignPath* path);
 extern void LakeAddInlineAnnPaths(PlannerInfo* root, RelOptInfo* relation,
     Oid relationOid, double startup, double total, const struct LakeCostLedger* ledger=NULL);
 #endif

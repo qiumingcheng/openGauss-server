@@ -3,6 +3,7 @@
 
 #include "nodes/relation.h"
 
+extern bool ann_lake_join_filter_allowed(PlannerInfo* root, Index target);
 extern void ann_register_filter_request(PlannerInfo* root);
 extern void ann_preserve_filter_candidate(PlannerInfo* root, IndexPath* path);
 extern bool ann_keep_join_inputs(PlannerInfo* root, RelOptInfo* rel);

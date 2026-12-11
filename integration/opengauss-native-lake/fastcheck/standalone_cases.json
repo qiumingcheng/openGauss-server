@@ -104,6 +104,7 @@
     "native_smp_scan_qualification",
     "native_vector_batch_scan",
     "native_vector_read",
+    "native_vector_scalar_fusion",
     "native_vector_write",
     "ordinary_permission_pool_probe",
     "pool_insert_profiles",

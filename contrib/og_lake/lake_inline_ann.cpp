@@ -26,9 +26,13 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/cost.h"
+#include "optimizer/clauses.h"
+#include "rewrite/rewriteManip.h"
+#include "optimizer/diskann_filter_path.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
 #include "optimizer/tlist.h"
+#include "optimizer/var.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
@@ -275,7 +279,7 @@ static bool LakeAnnPositiveNormQual(Node* node,Index relation,AttrNumber column)
 
 /* Only native builtin numeric predicates enter the derived candidate tree.
  * Original SQL quals remain on ForeignScan, including NULL and array semantics. */
-static List* LakeAnnScalarFilter(Node* clause,Index relation,int depth,int* nodes,int* leaves)
+static List* LakeAnnScalarFilter(Node* clause,Index relation,int depth,int* nodes,int* leaves,Relids outer)
 {
     if(!clause||depth>LAKE_ANN_SCALAR_MAX_DEPTH||++*nodes>LAKE_ANN_SCALAR_MAX_NODES)return NIL;
     if(IsA(clause,BoolExpr)){
@@ -286,7 +290,7 @@ static List* LakeAnnScalarFilter(Node* clause,Index relation,int depth,int* node
         if(!kind||(kind==LAKE_ANN_SCALAR_NOT?count!=1:count<2)||count>LAKE_ANN_SCALAR_MAX_LEAVES)return NIL;
         List* children=NIL;ListCell* cell=NULL;
         foreach(cell,expr->args){
-            List* child=LakeAnnScalarFilter((Node*)lfirst(cell),relation,depth+1,nodes,leaves);
+            List* child=LakeAnnScalarFilter((Node*)lfirst(cell),relation,depth+1,nodes,leaves,outer);
             if(child==NIL)return NIL;children=lappend(children,child);
         }
         return list_make2(makeInteger(kind),children);
@@ -297,7 +301,7 @@ static List* LakeAnnScalarFilter(Node* clause,Index relation,int depth,int* node
         OpExpr* expr=(OpExpr*)clause;
         if(expr->opretset||expr->opresulttype!=BOOLOID||list_length(expr->args)!=2)return NIL;
         left=(Node*)linitial(expr->args);right=(Node*)lsecond(expr->args);op=expr->opno;
-        if(!IsA(left,Var)&&IsA(right,Var)){Node* swap=left;left=right;right=swap;op=get_commutator(op);}
+        if(IsA(right,Var)&&((Var*)right)->varno==relation&&(!IsA(left,Var)||((Var*)left)->varno!=relation)){Node* swap=left;left=right;right=swap;op=get_commutator(op);}
     }else if(IsA(clause,NullTest)){
         NullTest* test=(NullTest*)clause;
         if(test->argisrow||(test->nulltesttype!=IS_NULL&&test->nulltesttype!=IS_NOT_NULL))return NIL;
@@ -308,12 +312,16 @@ static List* LakeAnnScalarFilter(Node* clause,Index relation,int depth,int* node
         left=(Node*)linitial(expr->args);right=(Node*)lsecond(expr->args);op=expr->opno;array=true;negate=!expr->useOr;
     }else return NIL;
     if(!IsA(left,Var))return NIL;Var* var=(Var*)left;Oid type=var->vartype;
-    if(var->varno!=relation||var->varlevelsup!=0||var->varattno<=0||type==INT2OID||!LakeScalarIndexedType(type))return NIL;
+    if(var->varno!=relation||var->varlevelsup!=0||var->varattno<=0||(type==INT2OID&&!u_sess->datavec_ctx.enable_diskann_filter)||!LakeScalarIndexedType(type))return NIL;
     if(nullMode)right=(Node*)makeNullConst(type,-1,InvalidOid);
     else{
-        if(!right||(!IsA(right,Const)&&!IsA(right,Param))||!OidIsValid(op)||op>=FirstNormalObjectId)return NIL;
+        /* A movable nested-loop key becomes PARAM_EXEC in create_foreignscan_plan. */
+        bool outerKey=right&&IsA(right,Var)&&((Var*)right)->varlevelsup==0&&((Var*)right)->varattno>0&&
+            bms_is_member(((Var*)right)->varno,outer)&&!array;
+        bool keySet=array&&right&&IsA(right,SubLink)&&((SubLink*)right)->subLinkType==ARRAY_SUBLINK;
+        if(!right||(!IsA(right,Const)&&!IsA(right,Param)&&!outerKey&&!keySet)||!OidIsValid(op)||op>=FirstNormalObjectId)return NIL;
         Oid rightType=array?get_element_type(exprType(right)):exprType(right);
-        if(!LakeScalarArgumentType(type,rightType))return NIL;
+        if(!LakeAnnScalarArgumentType(type,rightType))return NIL;
         int strategy=get_op_opfamily_strategy(op,LakeScalarFamily(type));
         /* simplify_boolean_equality/preprocess_qual_conditions may already
          * have rewritten NOT (=) to <> and NOT IN to <> ALL. Only the exact
@@ -340,15 +348,123 @@ static List* LakeAnnScalarFilter(Node* clause,Index relation,int depth,int* node
     return negate?list_make2(makeInteger(LAKE_ANN_SCALAR_NOT),list_make1(result)):result;
 }
 
-void LakeAddInlineAnnPaths(PlannerInfo* root,RelOptInfo* relation,Oid relationOid,double startup,double total,const LakeCostLedger* ledger)
+static bool LakeAnnOuterDependency(Node* node,void* context)
 {
+    if(!node)return false;
+    if(IsA(node,Param)||IsA(node,PlaceHolderVar)||IsA(node,SubPlan)||IsA(node,SubLink))return true;
+    if(IsA(node,Var))return ((Var*)node)->varlevelsup!=0||((Var*)node)->varattno<=0;
+    return expression_tree_walker(node,(bool(*)())LakeAnnOuterDependency,context);
+}
+
+/* Build only the membership of a two-relation SEMI/ANTI equality. All
+ * eligibility comes from the native RHS with the statement's snapshot and
+ * permission checks. Keep the native join above the scan for final recheck.
+ * A limit one beyond the scalar-array bound is an overflow marker: it sends
+ * both inline and file inputs through their existing complete-read fallback. */
+static Expr* LakeAnnJoinMembership(PlannerInfo* root,RelOptInfo* lake)
+{
+    /* Planning the new InitPlan must not consume parameters being assembled
+     * by another query level. Nested requests retain their native join path. */
+    if(root->query_level!=1||root->plan_params!=NIL||list_length(root->join_info_list)!=1)return NULL;
+    SpecialJoinInfo* join=(SpecialJoinInfo*)linitial(root->join_info_list);
+    if((join->jointype!=JOIN_ANTI&&join->jointype!=JOIN_SEMI)||
+        !bms_equal(lake->relids,join->syn_lefthand)||bms_num_members(join->syn_righthand)!=1)return NULL;
+    int rhsId=bms_singleton_member(join->syn_righthand);
+    RelOptInfo* rhs=root->simple_rel_array[rhsId];
+    RangeTblEntry* rte=root->simple_rte_array[rhsId];
+    if(!rhs||!rte||!bms_is_empty(rhs->lateral_relids)||rte->rtekind!=RTE_RELATION||
+        rte->relkind!=RELKIND_RELATION||rte->inh||rte->tablesample||rte->timecapsule||rte->securityQuals!=NIL)return NULL;
+    for(int i=1;i<root->simple_rel_array_size;++i){
+        RelOptInfo* base=root->simple_rel_array[i];
+        if(base&&base->reloptkind==RELOPT_BASEREL&&base!=lake&&base!=rhs)return NULL;
+    }
+
+    if(u_sess->datavec_ctx.diskann_filter_mode==DISKANN_FILTER_AUTO&&rhs->rows>LAKE_ANN_SCALAR_MAX_ARRAY)
+        return NULL;
+    List* rhsQuals=NIL;
+    Var* left=NULL;
+    Var* right=NULL;
+    Oid equality=InvalidOid;
+    ListCell* cell=NULL;
+    foreach(cell,join->join_quals){
+        Node* clause=(Node*)lfirst(cell);
+        if(bms_is_subset(pull_varnos(clause),rhs->relids)){
+            rhsQuals=list_append_unique(rhsQuals,clause);
+            continue;
+        }
+        if(equality!=InvalidOid||!IsA(clause,OpExpr))return NULL;
+        OpExpr* key=(OpExpr*)clause;
+        if(key->opretset||key->opresulttype!=BOOLOID||list_length(key->args)!=2||
+            !IsA(linitial(key->args),Var)||!IsA(lsecond(key->args),Var))return NULL;
+        left=(Var*)linitial(key->args);
+        right=(Var*)lsecond(key->args);
+        equality=key->opno;
+        if(left->varno!=lake->relid){
+            Var* swap=left;left=right;right=swap;equality=get_commutator(equality);
+        }
+        if(left->varno!=lake->relid||right->varno!=(Index)rhsId||left->varlevelsup||right->varlevelsup||
+            left->varattno<=0||right->varattno<=0||!LakeScalarIndexedType(left->vartype)||
+            !LakeAnnScalarArgumentType(left->vartype,right->vartype)||!OidIsValid(equality)||
+            equality>=FirstNormalObjectId||get_op_opfamily_strategy(equality,LakeScalarFamily(left->vartype))!=BTEqualStrategyNumber||
+            !func_strict(get_opcode(equality)))return NULL;
+    }
+    if(!OidIsValid(equality))return NULL;
+    foreach(cell,rhs->baserestrictinfo){
+        RestrictInfo* restriction=(RestrictInfo*)lfirst(cell);
+        if(restriction->pseudoconstant||!bms_is_subset(restriction->clause_relids,rhs->relids))return NULL;
+        rhsQuals=list_append_unique(rhsQuals,restriction->clause);
+    }
+    /* The extra read must see the same RHS membership as the original
+     * statement. Reject context-dependent expressions and upper parameters. */
+    if(contain_mutable_functions((Node*)rhsQuals)||LakeAnnOuterDependency((Node*)rhsQuals,NULL))return NULL;
+    Var* projection=(Var*)copyObject(right);
+    ChangeVarNodes((Node*)projection,rhsId,1,0);
+    Expr* rhsWhere=(Expr*)copyObject(make_ands_explicit(rhsQuals));
+    ChangeVarNodes((Node*)rhsWhere,rhsId,1,0);
+    NullTest* nonnull=makeNode(NullTest);nonnull->arg=(Expr*)copyObject(projection);nonnull->nulltesttype=IS_NOT_NULL;
+    RangeTblRef* from=makeNode(RangeTblRef);from->rtindex=1;
+    Query* query=makeNode(Query);
+    query->commandType=CMD_SELECT;
+    query->targetList=list_make1(makeTargetEntry((Expr*)projection,1,pstrdup("key"),false));
+    query->rtable=list_make1(copyObject(rte));
+    query->jointree=makeFromExpr(list_make1(from),(Node*)make_andclause(list_make2(rhsWhere,nonnull)));
+    query->limitCount=(Node*)makeConst(INT8OID,-1,InvalidOid,sizeof(int64),
+        Int64GetDatum(LAKE_ANN_SCALAR_MAX_ARRAY+1),false,true);
+    SubLink* keys=makeNode(SubLink);
+    keys->subLinkType=ARRAY_SUBLINK;
+    keys->subselect=(Node*)query;
+    keys->location=-1;
+    ScalarArrayOpExpr* member=makeNode(ScalarArrayOpExpr);
+    member->opno=equality;member->opfuncid=get_opcode(equality);
+    member->useOr=true;member->args=list_make2(copyObject(left),keys);
+    member->location=-1;
+    if(join->jointype==JOIN_SEMI)return (Expr*)member;
+    NullTest* nullKey=makeNode(NullTest);nullKey->arg=(Expr*)copyObject(left);nullKey->nulltesttype=IS_NULL;
+    return make_orclause(list_make2(nullKey,make_notclause((Expr*)member)));
+}
+
+enum LakeAnnJoinStrategy {
+    LAKE_ANN_SINGLE_TABLE,
+    LAKE_ANN_JOIN_COMPLETE,
+    LAKE_ANN_JOIN_BOUND_KEYS,
+    LAKE_ANN_JOIN_PRESERVED
+};
+
+static void LakeAddInlineAnnInput(PlannerInfo* root,RelOptInfo* relation,Oid relationOid,double startup,double total,
+    const LakeCostLedger* ledger,LakeAnnJoinStrategy strategy,ParamPathInfo* joinInput,Expr* membership=NULL)
+{
+    bool joined=strategy!=LAKE_ANN_SINGLE_TABLE;
+    bool completeInput=strategy==LAKE_ANN_JOIN_COMPLETE;
     Query* query=root->parse;
+    int requestedMode=u_sess->datavec_ctx.diskann_filter_mode;
+    bool fusion=u_sess->datavec_ctx.enable_diskann_filter;
+    if(requestedMode==DISKANN_FILTER_EXACT)return;
     if(!u_sess->attr.attr_sql.enable_lake_ann||!u_sess->attr.attr_sql.enable_indexscan||!LakeHasIndexRootVersion()||
-        query->commandType!=CMD_SELECT||query->hasAggs||query->hasWindowFuncs||query->hasSubLinks||query->hasModifyingCTE||query->cteList!=NIL||query->setOperations||
+        query->commandType!=CMD_SELECT||query->hasAggs||query->hasWindowFuncs||(query->hasSubLinks&&!joined)||query->hasModifyingCTE||query->cteList!=NIL||query->setOperations||
         query->distinctClause!=NIL||query->groupClause!=NIL||query->limitOffset||query->rowMarks!=NIL||
-        list_length(query->rtable)!=1||list_length(query->jointree->fromlist)!=1||
+        (!joined&&(list_length(query->rtable)!=1||list_length(query->jointree->fromlist)!=1||
         !IsA(linitial(query->jointree->fromlist),RangeTblRef)||
-        ((RangeTblRef*)linitial(query->jointree->fromlist))->rtindex!=relation->relid||
+        ((RangeTblRef*)linitial(query->jointree->fromlist))->rtindex!=relation->relid))||
         list_length(query->sortClause)!=1||!query->limitCount||!IsA(query->limitCount,Const))return;
     Const* limit=(Const*)query->limitCount;
     if(limit->constisnull||(limit->consttype!=INT8OID&&limit->consttype!=INT4OID))return;
@@ -365,26 +481,49 @@ void LakeAddInlineAnnPaths(PlannerInfo* root,RelOptInfo* relation,Oid relationOi
     if(!metric||!IsA(column,Var)||(!IsA(argument,Const)&&!IsA(argument,Param))||exprType(argument)!=VECTOROID)return;
     Var* var=(Var*)column;
     if(!LakeAnnColumn(column,relation->relid,var->varattno))return;
+    if(fusion&&!ann_lake_join_filter_allowed(root,relation->relid))return;
     bool nonnull=false,positive=false;ListCell* cell=NULL;List* filter=NIL;List* scalarClauses=NIL;
     foreach(cell,relation->baserestrictinfo){Node* clause=(Node*)((RestrictInfo*)lfirst(cell))->clause;
         if(LakeAnnNonNullQual(clause,relation->relid,var->varattno))nonnull=true;
         else if(metric==3&&LakeAnnPositiveNormQual(clause,relation->relid,var->varattno)){positive=true;nonnull=true;}
         else scalarClauses=lappend(scalarClauses,clause);
     }
+    Relids outer=joinInput?joinInput->ppi_req_outer:NULL;
+    if(joinInput){
+        /* Every moved condition must participate before K is considered. Keep
+         * the native clauses as well for SQL recheck and duplicate outputs. */
+        if(joinInput->ppi_clauses==NIL)return;
+        foreach(cell,joinInput->ppi_clauses){
+            RestrictInfo* restriction=(RestrictInfo*)lfirst(cell);
+            if(restriction->pseudoconstant||!bms_overlap(restriction->clause_relids,outer))return;
+            scalarClauses=lappend(scalarClauses,restriction->clause);
+        }
+    }
+    List* estimatedClauses=scalarClauses;
+    if(membership)scalarClauses=lappend(list_copy(scalarClauses),membership);
     int nodes=0,leaves=0;
     if(list_length(scalarClauses)==1){
-        filter=LakeAnnScalarFilter((Node*)linitial(scalarClauses),relation->relid,1,&nodes,&leaves);
+        filter=LakeAnnScalarFilter((Node*)linitial(scalarClauses),relation->relid,1,&nodes,&leaves,outer);
         if(filter==NIL)return;
     }else if(scalarClauses!=NIL){
         if(list_length(scalarClauses)>LAKE_ANN_SCALAR_MAX_LEAVES)return;
         List* children=NIL;nodes=1;
         foreach(cell,scalarClauses){
-            List* child=LakeAnnScalarFilter((Node*)lfirst(cell),relation->relid,2,&nodes,&leaves);
+            List* child=LakeAnnScalarFilter((Node*)lfirst(cell),relation->relid,2,&nodes,&leaves,outer);
             if(child==NIL)return;children=lappend(children,child);
         }
         filter=list_make2(makeInteger(LAKE_ANN_SCALAR_AND),children);
     }
-    if(!nonnull||(metric==3&&!positive))return;
+    /* With a scalar filter the K guard falls back on underfilled files,
+     * including all-NULL vector files. Non-NULL vectors sort before NULL. */
+    if((!nonnull&&!(fusion&&filter!=NIL))||(metric==3&&!positive))return;
+    if(strategy==LAKE_ANN_JOIN_PRESERVED&&filter==NIL)return;
+    bool forced=fusion&&(filter!=NIL||joined)&&requestedMode!=DISKANN_FILTER_AUTO;
+    bool haveForcedPath=false;
+    double scalarSelectivity=1;
+    if(fusion&&filter)
+        scalarSelectivity=clauselist_selectivity(root,estimatedClauses,relation->relid,JOIN_INNER,NULL);
+
     Snapshot snapshot=ActiveSnapshotSet()?GetActiveSnapshot():GetTransactionSnapshot();
     LakeInlineBinding* binding=LakeLoadInlineBinding(relationOid,snapshot);
     if((!LakeIxSmpExtendedVersionEnabled()&&(LakeBindingHasBinary(binding)||LakeBindingHasUuid(binding)||LakeBindingHasJson(binding)||LakeBindingHasNumeric(binding)))||binding->has_dropped_columns||(!LakePartitionComboVersionEnabled()&&LakeIdentityPartitioned(binding))||binding->identity.kind!=LAKE_TABLE_PERMANENT||var->varattno<=0||
@@ -404,13 +543,15 @@ void LakeAddInlineAnnPaths(PlannerInfo* root,RelOptInfo* relation,Oid relationOi
         Oid indexOid=DatumGetObjectId(LakeMetadataValue(definitions,i,2,OIDOID,true,&absent));
         if(absent)indexOid=InvalidOid;const char* uuid=LakeMetadataText(definitions,i,1);
         bool inlineUsable=nativeCarrier&&OidIsValid(indexOid)&&LakeInlineAnnAvailable(binding,uuid,indexOid,var->varattno,metric,snapshot);
-        /* Filtered native inline ANN needs its own visible expansion contract.
-         * This slice scans inline/private rows completely and filters files. */
-        if(filter!=NIL)inlineUsable=false;
+        /* The filtered heap probe binds the current carrier's column map.
+         * Schema-evolved and uncovered inputs retain complete scan semantics. */
+        bool completeInlineFusion=fusion&&filter!=NIL&&inlineUsable&&
+            !binding->has_added_columns&&!binding->has_altered_types;
+        if((filter!=NIL&&!completeInlineFusion)||completeInput)inlineUsable=false;
         double coveredRows,coveredBytes,coveredGroups;int coveredFiles;
         LakeCostLedger* costLedger=ledger?LakeCostCopy(ledger):NULL;
         LakeAnnFileCoverageEstimate(binding,uuid,var->varattno,snapshot,&coveredRows,&coveredBytes,&coveredGroups,&coveredFiles,costLedger);
-        if(!inlineUsable&&coveredFiles==0)continue;
+        if(!inlineUsable&&!completeInlineFusion&&coveredFiles==0)continue;
         double indexPages=0;
         if(inlineUsable){Relation index=LakeOpenInlineAnnIndex(indexOid,binding,var->varattno,metric);
             indexPages=Max(1,index->rd_rel->relpages);index_close(index,NoLock);}else indexOid=InvalidOid;
@@ -429,6 +570,7 @@ void LakeAddInlineAnnPaths(PlannerInfo* root,RelOptInfo* relation,Oid relationOi
         if(costLedger){
             uint32 effCandidates=(filter!=NIL)?(uint32)Min((int64)1000,Max((int64)256,k*8))
                 :(uint32)Min((int64)1000,Max((int64)k+20,k*3));
+            if(fusion&&filter)effCandidates=LakeAnnFilterBeam((uint32)k,u_sess->datavec_ctx.diskann_probes);
             LakeCostAnn(costLedger,effCandidates,binding->columns[var->varattno-1].typmod,filter!=NIL?leaves:0);
             double inlineIo=inlineUsable?randomCost*(1+Min(indexPages,probes))+
                 probes*(u_sess->attr.attr_sql.cpu_tuple_cost+
@@ -439,11 +581,52 @@ void LakeAddInlineAnnPaths(PlannerInfo* root,RelOptInfo* relation,Oid relationOi
         List* data=list_make3(makeString(pstrdup(uuid)),makeInteger((int)indexOid),makeInteger(var->varattno));
         data=lappend(data,makeInteger((int)distance->opno));data=lappend(data,makeInteger((int)VECTOROID));
         data=lappend(data,makeInteger(10+metric));data=lappend(data,copyObject(argument));data=lappend(data,makeInteger((int)k));
-        if(filter!=NIL)data=lappend(data,copyObject(filter));
+        int route=requestedMode;
+        if(fusion&&filter&&route==DISKANN_FILTER_AUTO){
+            /* POST pays for the unfiltered frontier; it needs enough surviving
+             * members for K. Sparse filters can amortize PRE membership across
+             * the whole graph. IN avoids full-domain comparison in between. */
+            double population=coveredRows;
+            int sources=coveredFiles;
+            if(inlineUsable){
+                population+=Max(0.0,relation->tuples-coveredRows);
+                ++sources;
+            }
+            double graphCandidates=Min((double)LakeAnnFilterBeam((uint32)k,u_sess->datavec_ctx.diskann_probes),
+                Max(1.0,population/Max(1,sources)));
+            if(scalarSelectivity*graphCandidates>=Max(2.0*k,graphCandidates/2))
+                route=DISKANN_FILTER_POST;
+            else if(scalarSelectivity*graphCandidates<k)
+                route=DISKANN_FILTER_PRE;
+            else route=DISKANN_FILTER_IN;
+        }
+        if(completeInput)route=DISKANN_FILTER_POST;
+        if(filter!=NIL||joined){
+            data=lappend(data,copyObject(filter));
+            if(fusion)data=lappend(data,makeInteger(route));
+        }
+        if(completeInput)data=lappend(data,makeInteger(1));
+        if(forced&&!haveForcedPath){
+            if(joinInput){
+                /* Join search also needs an unparameterized base path. Keep it
+                 * available but prefer the explicitly requested input route. */
+                foreach(cell,relation->pathlist){
+                    Path* fallback=(Path*)lfirst(cell);
+                    if(fallback->param_info==NULL){
+                        fallback->startup_cost+=g_instance.cost_cxt.disable_cost;
+                        fallback->total_cost+=g_instance.cost_cxt.disable_cost;
+                    }
+                }
+            }else relation->pathlist=NIL;
+            haveForcedPath=true;
+        }
         bool pq=DatumGetBool(LakeMetadataValue(definitions,i,3,BOOLOID));
-        int dop=LakeStreamAnnPlanDop(root,relation,binding,metric,filter,pq);
-        if(!(u_sess->attr.attr_sql.enable_force_smp&&dop>1))
-            add_path(root,relation,(Path*)create_foreignscan_path(root,relation,pathStartup,cost,NIL,NULL,NULL,data,1));
+        int dop=joined?1:LakeStreamAnnPlanDop(root,relation,binding,metric,filter,pq);
+        if(!(u_sess->attr.attr_sql.enable_force_smp&&dop>1)){
+            ForeignPath* candidate=create_foreignscan_path(root,relation,pathStartup,cost,NIL,outer,NULL,data,1);
+            if(joinInput)set_path_rows(&candidate->path,joinInput->ppi_rows,relation->multiple);
+            add_path(root,relation,&candidate->path);
+        }
         if(dop>1){
             /* FDW does not truncate per-file candidates by SQL K; the host
              * may apply exact local Sort/Limit before the global merge.
@@ -468,9 +651,102 @@ void LakeAddInlineAnnPaths(PlannerInfo* root,RelOptInfo* relation,Oid relationOi
             List* parallelData=list_make3(makeString(pstrdup(uuid)),makeInteger((int)InvalidOid),makeInteger(var->varattno));
             parallelData=lappend(parallelData,makeInteger((int)distance->opno));parallelData=lappend(parallelData,makeInteger((int)VECTOROID));
             parallelData=lappend(parallelData,makeInteger(10+metric));parallelData=lappend(parallelData,copyObject(argument));parallelData=lappend(parallelData,makeInteger((int)k));
-            if(filter!=NIL)parallelData=lappend(parallelData,copyObject(filter));
+            if(filter!=NIL){
+                parallelData=lappend(parallelData,copyObject(filter));
+                if(fusion)parallelData=lappend(parallelData,makeInteger(route));
+            }
             add_path(root,relation,(Path*)create_foreignscan_path(root,relation,parallelStartup,parallelCost,NIL,NULL,NULL,
                 parallelData,dop));
         }
     }
+}
+
+static bool LakeAnnOrdersRelation(Query* query,Index relation)
+{
+    if(query->commandType!=CMD_SELECT||list_length(query->sortClause)!=1)return false;
+    Node* order=get_sortgroupclause_expr((SortGroupClause*)linitial(query->sortClause),query->targetList);
+    if(!IsA(order,OpExpr))return false;
+    OpExpr* distance=(OpExpr*)order;
+    return distance->opno>=8311&&distance->opno<=8313&&list_length(distance->args)==2&&
+        IsA(linitial(distance->args),Var)&&((Var*)linitial(distance->args))->varlevelsup==0&&
+        ((Var*)linitial(distance->args))->varno==relation;
+}
+
+/* Called on the winning path: a forced request may not silently execute an
+ * ordinary scan if the index, filter, or required join path is unavailable. */
+void LakeCheckAnnFilterPath(PlannerInfo* root,RelOptInfo* relation,ForeignPath* path)
+{
+    int mode=u_sess->datavec_ctx.diskann_filter_mode;
+    if(mode==DISKANN_FILTER_AUTO||mode==DISKANN_FILTER_EXACT||!LakeAnnOrdersRelation(root->parse,relation->relid))
+        return;
+    Node* limit=root->parse->limitCount;
+    if(limit&&IsA(limit,Const)){
+        Const* count=(Const*)limit;
+        if(count->constisnull||(count->consttype==INT8OID&&DatumGetInt64(count->constvalue)<=0))return;
+    }
+    if(list_length(path->fdw_private)>=10&&IsA(list_nth(path->fdw_private,9),Integer)&&
+        intVal(list_nth(path->fdw_private,9))==mode)return;
+    ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+        errmsg("requested DiskANN filter mode cannot be used for this lake scan"),
+        errdetail("No compatible vector index and filter path covers the requested qualification."),
+        errhint("Use EXPLAIN with diskann_filter_mode = 'auto' to inspect the available access path.")));
+}
+
+void LakeAddInlineAnnPaths(PlannerInfo* root,RelOptInfo* relation,Oid relationOid,double startup,double total,
+    const LakeCostLedger* ledger)
+{
+    if(list_length(root->parse->rtable)==1){
+        LakeAddInlineAnnInput(root,relation,relationOid,startup,total,ledger,LAKE_ANN_SINGLE_TABLE,NULL);
+        return;
+    }
+    int mode=u_sess->datavec_ctx.diskann_filter_mode;
+    Query* query=root->parse;
+    if(!u_sess->attr.attr_sql.enable_lake_ann||!u_sess->datavec_ctx.enable_diskann_filter||
+        mode==DISKANN_FILTER_EXACT||!query->limitCount||list_length(query->sortClause)!=1)return;
+    if(!LakeAnnOrdersRelation(query,relation->relid)||!ann_lake_join_filter_allowed(root,relation->relid))return;
+    /* The unparameterized POST route cannot stop at K until the host join
+     * has qualified and multiplied its input rows. */
+    if(mode==DISKANN_FILTER_POST||mode==DISKANN_FILTER_AUTO)
+        LakeAddInlineAnnInput(root,relation,relationOid,startup,total,ledger,LAKE_ANN_JOIN_COMPLETE,NULL);
+    /* The nested loop supplies the whole outer tuple, including keys from
+     * multiple joined business tables. A partial outer binding could accept
+     * K candidates before a remaining key was known. */
+    if(list_length(query->jointree->fromlist)==1){
+        Node* from=(Node*)linitial(query->jointree->fromlist);
+        if(IsA(from,JoinExpr)){
+            JoinExpr* join=(JoinExpr*)from;
+            /* All qualifying rows on the preserved side deliver at least one
+             * SQL result, regardless of null extension or duplicate matches.
+             * A WHERE clause on its partner invalidates that lower bound. */
+            Node* preserved=join->jointype==JOIN_LEFT?join->larg:(join->jointype==JOIN_RIGHT?join->rarg:NULL);
+            if(preserved&&IsA(preserved,RangeTblRef)&&((RangeTblRef*)preserved)->rtindex==relation->relid&&
+                bms_is_subset(pull_varnos(query->jointree->quals),relation->relids)){
+                LakeAddInlineAnnInput(root,relation,relationOid,startup,total,ledger,LAKE_ANN_JOIN_PRESERVED,NULL);
+                return;
+            }
+        }
+    }
+    Expr* membership=LakeAnnJoinMembership(root,relation);
+    if(membership){
+        LakeAddInlineAnnInput(root,relation,relationOid,startup,total,ledger,LAKE_ANN_JOIN_PRESERVED,NULL,membership);
+        return;
+    }
+    ListCell* cell=NULL;
+    foreach(cell,root->join_info_list){
+        SpecialJoinInfo* join=(SpecialJoinInfo*)lfirst(cell);
+        /* The native optimizer can drive a semijoin from distinct business
+         * keys (JOIN_UNIQUE_OUTER), retaining exactly one output per target. */
+        if(join->jointype!=JOIN_SEMI||!bms_is_member(relation->relid,join->syn_lefthand))return;
+    }
+    Relids requiredOuter=NULL;
+    for(int i=1;i<root->simple_rel_array_size;++i){
+        RelOptInfo* base=root->simple_rel_array[i];
+        if(!base||base==relation||base->reloptkind!=RELOPT_BASEREL)continue;
+        if(bms_overlap(base->lateral_relids,relation->relids))return;
+        requiredOuter=bms_add_member(requiredOuter,i);
+    }
+    if(!requiredOuter)return;
+    ParamPathInfo* input=get_baserel_parampathinfo(root,relation,requiredOuter);
+    if(input&&input->ppi_clauses!=NIL)
+        LakeAddInlineAnnInput(root,relation,relationOid,startup,total,ledger,LAKE_ANN_JOIN_BOUND_KEYS,input);
 }

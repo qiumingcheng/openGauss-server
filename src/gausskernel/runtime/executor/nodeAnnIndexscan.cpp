@@ -296,7 +296,7 @@ static void AnnQueryCheckMemory(AnnIndexScanState* node)
 
 /* The copied heap row owns every in-line datum. TOAST and normalization
  * happen after the heap content lock has been released. */
-static bool AnnQueryKeyMatches(Datum value, Datum key, bool normalized)
+bool diskann_query_key_matches(Datum value, Datum key, bool normalized)
 {
     Vector* heap_vector = DatumGetVector(PointerGetDatum(PG_DETOAST_DATUM(value)));
     if (normalized)
@@ -368,7 +368,7 @@ static bool AnnQueryQualify(void* context, const DiskAnnQueryMember* member,
             bool isnull = false;
             AttrNumber attno = scan->indexRelation->rd_index->indkey.values[0];
             Datum value = heap_getattr(owned, attno, RelationGetDescr(table), &isnull);
-            if (!isnull && AnnQueryKeyMatches(value, key, normalized)) {
+            if (!isnull && diskann_query_key_matches(value, key, normalized)) {
                 valid_identity = true;
                 *visible = owned->t_self;
                 qualified = true;
@@ -543,7 +543,7 @@ static bool AnnQueryValidateDelivery(AnnIndexScanState* node, IndexScanDesc scan
     MemoryContext old = MemoryContextSwitchTo(state->probe_context);
     bool isnull = false;
     Datum value = tableam_tslot_getattr(slot, scan->indexRelation->rd_index->indkey.values[0], &isnull);
-    bool matches = !isnull && AnnQueryKeyMatches(value, member.key, member.normalized);
+    bool matches = !isnull && diskann_query_key_matches(value, member.key, member.normalized);
     MemoryContextSwitchTo(old);
     MemoryContextReset(state->probe_context);
     if (!matches) {

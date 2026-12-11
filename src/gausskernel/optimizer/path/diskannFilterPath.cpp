@@ -5,6 +5,7 @@
 #include <math.h>
 #include "access/datavec/diskann.h"
 #include "access/heapam.h"
+#include "access/og_lake.h"
 #include "access/sysattr.h"
 #include "access/tuptoaster.h"
 #include "access/xact.h"
@@ -163,6 +164,32 @@ static bool ann_target_is_preserved(PlannerInfo* root, Index target_rti)
     return true;
 }
 
+static bool ann_filter_safe_query(Query* query)
+{
+    return !(query->commandType != CMD_SELECT || query->hasAggs || query->hasWindowFuncs ||
+        query->hasTargetSRFs || expression_returns_set((Node*)query->targetList) ||
+        contain_subplans((Node*)query->targetList) || contain_subplans((Node*)query->jointree) ||
+        query->hasForUpdate || query->hasRowSecurity ||
+        query->cteList != NIL || query->distinctClause != NIL || query->groupClause != NIL ||
+        query->havingQual != NULL || query->setOperations != NULL ||
+        query->limitIsPercent || query->limitWithTies ||
+        contain_volatile_functions((Node*)query->targetList) ||
+        contain_volatile_functions((Node*)query->jointree) || IsolationIsSerializable() ||
+        IS_STREAM_PLAN || u_sess->opt_cxt.query_dop > 1);
+}
+
+/* An FDW may only build a joined ANN path when the host can still identify a
+ * real vector target for each output row. Use the same query-block gates as
+ * the ordinary heap route, including for AUTO fallback. */
+bool ann_lake_join_filter_allowed(PlannerInfo* root, Index target)
+{
+    return g_instance.role == VSINGLENODE &&
+        t_thrd.proc->workingVersionNum >= DISKANN_QUERY_FILTER_VERSION_NUM &&
+        u_sess->attr.attr_sql.vectorEngineStrategy == OFF_VECTOR_ENGINE &&
+        ann_filter_safe_query(root->parse) && ann_target_is_preserved(root, target) &&
+        root->simple_rte_array[target]->securityQuals == NIL;
+}
+
 /* DEBUG2 describes registered metadata, not an execution plan or a claim
  * that a mode has been implemented. Conditions remain in native restrict
  * lists / SpecialJoinInfo at their original ON/WHERE evaluation sites. */
@@ -218,16 +245,7 @@ void ann_register_filter_request(PlannerInfo* root)
         ann_unsupported(root, "only the current single-node row executor is supported");
         return;
     }
-    if (query->commandType != CMD_SELECT || query->hasAggs || query->hasWindowFuncs ||
-        query->hasTargetSRFs || expression_returns_set((Node*)query->targetList) ||
-        contain_subplans((Node*)query->targetList) || contain_subplans((Node*)query->jointree) ||
-        query->hasForUpdate || query->hasRowSecurity ||
-        query->cteList != NIL || query->distinctClause != NIL || query->groupClause != NIL ||
-        query->havingQual != NULL || query->setOperations != NULL ||
-        query->limitIsPercent || query->limitWithTies ||
-        contain_volatile_functions((Node*)query->targetList) ||
-        contain_volatile_functions((Node*)query->jointree) || IsolationIsSerializable() ||
-        IS_STREAM_PLAN || u_sess->opt_cxt.query_dop > 1) {
+    if (!ann_filter_safe_query(query)) {
         ann_unsupported(root, "query shape, security, isolation, or execution mode is unsupported");
         return;
     }
@@ -268,6 +286,19 @@ void ann_register_filter_request(PlannerInfo* root)
         (!IsA(vector, Const) && !IsA(vector, Param))) {
         ann_unsupported(root, "vector column or query vector expression is unsupported");
         return;
+    }
+    /* A lake index addresses visible versions in inline carriers and files.
+     * Its FDW plans those candidates and binds query parameters at rescan;
+     * heap CTIDs and an ordinary IndexPath cannot describe this domain. */
+    if (var->varno < (Index)root->simple_rel_array_size) {
+        RangeTblEntry* target = root->simple_rte_array[var->varno];
+        if (target != NULL && target->rtekind == RTE_RELATION && target->relkind == RELKIND_FOREIGN_TABLE) {
+            Relation table = heap_open(target->relid, NoLock);
+            bool lake = LakeIsNativeForeignRelation(table);
+            heap_close(table, NoLock);
+            if (lake)
+                return;
+        }
     }
     if (IsA(vector, Param)) {
         /* A generic vector parameter may later be NULL, zero, or have a

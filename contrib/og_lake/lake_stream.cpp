@@ -514,14 +514,14 @@ static bool LakeStreamBindNode(Node* node,void* pointer)
                 if((!IsA(rhs,Const)&&!IsA(rhs,Param))||(IsA(rhs,Param)&&((Param*)rhs)->paramkind!=PARAM_EXTERN)||
                    intVal(list_nth(scalarData,5))<0||intVal(list_nth(scalarData,5))>2||intVal(lsecond(scalarData))!=InvalidOid)
                     ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("lake SMP scalar input requires a static RHS and complete inline scan")));
-            }else if(list_length(indexData)==8||(extended&&list_length(indexData)==7)){
+            }else if(list_length(indexData)==8||list_length(indexData)==9||(extended&&list_length(indexData)==7)){
                 annData=indexData;
                 if(!LakeDirectInsertVersionEnabled())
                     ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("lake SMP ANN requires installed SQL0.19; replan serially")));
                 for(int i=1;i<7;++i)if(!IsA(list_nth(annData,i),Integer))
                     ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake SMP ANN plan metadata")));
                 int metric=intVal(list_nth(annData,5))-10;
-                bool hasFilter=list_length(annData)==8;
+                bool hasFilter=list_length(annData)>=8&&list_nth(annData,7)!=NULL;
                 int nodes=0,leaves=0;
                 if((!extended&&walk->participants!=2)||walk->boundary->smpDesc.consumerDop!=1||intVal(lsecond(annData))!=InvalidOid||
                    metric<1||metric>3||(Oid)intVal(list_nth(annData,3))!=LakeAnnOperator(metric)||intVal(list_nth(annData,4))!=VECTOROID||
@@ -922,13 +922,13 @@ void LakeStreamExplain(const Plan* plan,ExplainState* es)
     if(plan->dop>1){ExplainPropertyText("Lake SMP","native Stream; immutable whole-file tasks; inline owner0",es);ExplainPropertyInteger("Lake SMP Planned DOP",plan->dop,es);
         if(IsA(plan,ForeignScan)||IsA(plan,VecForeignScan)){const auto* scan=(const ForeignScan*)plan;
             if(list_length(scan->fdw_private)==5){List* data=(List*)list_nth(scan->fdw_private,4);
-                if(data!=NIL&&IsA(data,List)&&(list_length(data)==7||(list_length(data)==8&&intVal(list_nth(data,5))>=11))){
+                if(data!=NIL&&IsA(data,List)&&(list_length(data)==7||((list_length(data)==8||list_length(data)==9)&&intVal(list_nth(data,5))>=11))){
                     int metric=intVal(list_nth(data,5))-10;
                     const char* names[]={"L2","IP","cosine"};
                     if(metric<1||metric>3)
                         ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake SMP ANN metric in plan")));
                     const char* filterMode="unfiltered";
-                    if(list_length(data)==8){
+                    if(list_length(data)>=8&&list_nth(data,7)!=NULL){
                         List* filter=(List*)list_nth(data,7);
                         filterMode=(filter!=NIL&&IsA(filter,List)&&intVal(linitial(filter))==LAKE_ANN_SCALAR_LEAF)?"single-filter":"boolean-filter";
                     }

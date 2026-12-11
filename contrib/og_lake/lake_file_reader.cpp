@@ -76,6 +76,7 @@ struct LakeFileReader {
     MemoryContext candidate_context;
     LakeFileScalarSelection* selection;
     LakeFileAnnSelection* ann_selection;
+    LakeAnnFilterCounts filter_counts;
     char* const* expected_versions;
     MemoryContext context;
     const int64* sample_positions;
@@ -614,6 +615,7 @@ void LakeFileVisitScalarKeys(LakeInlineBinding* binding,int fileIndex,AttrNumber
 
 struct LakeAnnTruthPositions {Bitmapset* yes;Bitmapset* no;};
 struct LakeAnnMaskBuild {
+    const Bitmapset* candidates;
     const ScanKeyData* key;
     LakeAnnTruthPositions* truth;
     Oid source_type;
@@ -648,10 +650,10 @@ static bool LakeAnnArrayContains(const LakeAnnMaskBuild* build,int64 value)
     return low<build->value_count&&build->values[low]==value;
 }
 
-static void LakeAnnMaskVisit(int64 fileId,int64 position,Datum value,bool isnull,void* argument)
+/* SQL UNKNOWN is distinct from FALSE, including through nested NOT. */
+static int LakeAnnLeafTruth(const LakeAnnMaskBuild* build, Datum value, bool isnull)
 {
-    (void)fileId;
-    LakeAnnMaskBuild* build=(LakeAnnMaskBuild*)argument;const ScanKeyData* key=build->key;
+    const ScanKeyData* key=build->key;
     bool known=true,match=false;
     if(key->sk_flags&SK_SEARCHNULL)match=isnull;
     else if(key->sk_flags&SK_SEARCHNOTNULL)match=!isnull;
@@ -665,18 +667,25 @@ static void LakeAnnMaskVisit(int64 fileId,int64 position,Datum value,bool isnull
         }
     }else if(isnull||(key->sk_flags&SK_ISNULL))known=false;
     else match=DatumGetBool(FunctionCall2Coll(const_cast<FmgrInfo*>(&key->sk_func),key->sk_collation,value,key->sk_argument));
-    /* Both sets were allocated in the parent context for the full domain.
-     * bms_del_member preserves nwords, so these inserts cannot move ownership
-     * into the temporary provider/argument context. */
-    if(known){Bitmapset** target=match?&build->truth->yes:&build->truth->no;
-        *target=bms_add_member(*target,(int)position);}
+    return known ? (match ? 1 : 0) : -1;
 }
 
-static bool LakeAnnScalarLeaf(LakeInlineBinding* binding,int fileIndex,const char* version,
-    const LakeAnnScalarQual* qual,LakeAnnTruthPositions* truth,bool metadataPrebound)
+static void LakeAnnMaskVisit(int64, int64 position, Datum value, bool isnull, void* argument)
 {
-    if(qual->column<1||qual->column>binding->column_count||(binding->columns[qual->column-1].type==INT2OID||
-        !LakeScalarIndexedType(binding->columns[qual->column-1].type)))
+    LakeAnnMaskBuild* build=(LakeAnnMaskBuild*)argument;
+    if(build->candidates&&!bms_is_member((int)position,build->candidates))return;
+    int truth=LakeAnnLeafTruth(build,value,isnull);
+    if(truth>=0){
+        Bitmapset** target=truth ? &build->truth->yes : &build->truth->no;
+        *target=bms_add_member(*target,(int)position);
+    }
+}
+
+static bool LakeAnnPrepareLeaf(LakeInlineBinding* binding,const LakeAnnScalarQual* qual,
+    LakeAnnMaskBuild* output)
+{
+    if(qual->column<1||qual->column>binding->column_count||
+        !LakeScalarIndexedType(binding->columns[qual->column-1].type))
         ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake ANN scalar leaf column")));
     const ScanKeyData* key=&qual->key;int flags=key->sk_flags;
     bool nullTest=flags&(SK_SEARCHNULL|SK_SEARCHNOTNULL),array=flags&SK_SEARCHARRAY;
@@ -684,39 +693,53 @@ static bool LakeAnnScalarLeaf(LakeInlineBinding* binding,int fileIndex,const cha
         ((flags&SK_SEARCHNULL)&&(flags&SK_SEARCHNOTNULL))||(nullTest&&array)||
         (!nullTest&&(key->sk_strategy<1||key->sk_strategy>5||
             key->sk_func.fn_oid==InvalidOid||key->sk_func.fn_oid>=FirstNormalObjectId||
-            !LakeScalarArgumentType(binding->columns[qual->column-1].type,key->sk_subtype)))||
+            !LakeAnnScalarArgumentType(binding->columns[qual->column-1].type,key->sk_subtype)))||
         (array&&key->sk_strategy!=BTEqualStrategyNumber))
         ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake ANN scalar leaf key")));
+    LakeAnnMaskBuild& build=*output;
+    build.key=key;
+    build.source_type=binding->columns[qual->column-1].type;
+    build.array=array;
+    bool usable=true;
+    if(array&&!(flags&SK_ISNULL)&&toast_raw_datum_size(key->sk_argument)>1024*1024)usable=false;
+    if(usable&&array&&!(flags&SK_ISNULL)){
+        ArrayType* input=DatumGetArrayTypeP(key->sk_argument);Oid type=ARR_ELEMTYPE(input);
+        if(type!=key->sk_subtype)
+            ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("lake ANN array parameter type changed")));
+        int entries=ArrayGetNItems(ARR_NDIM(input),ARR_DIMS(input));
+        /* An oversized parameter falls back before source output. Never
+         * turn unsupported/over-budget input into an empty true set. */
+        usable=entries<=LAKE_ANN_SCALAR_MAX_ARRAY;
+        if(usable){
+            int16 length;bool byValue;char alignment;Datum* elements=NULL;bool* nulls=NULL;
+            get_typlenbyvalalign(type,&length,&byValue,&alignment);
+            deconstruct_array(input,type,length,byValue,alignment,&elements,&nulls,&entries);
+            build.values=(int64*)palloc(sizeof(int64)*Max(entries,1));
+            for(int i=0;i<entries;++i){
+                if(nulls[i])build.has_null=true;
+                else build.values[build.value_count++]=LakeScalarOrderKey(elements[i],type);
+            }
+            if(build.value_count>1)qsort(build.values,build.value_count,sizeof(int64),LakeAnnCompareKey);
+            if(elements)pfree(elements);if(nulls)pfree(nulls);
+        }
+    }
+    return usable;
+}
+
+static bool LakeAnnScalarLeaf(LakeInlineBinding* binding,int fileIndex,const char* version,
+    const LakeAnnScalarQual* qual,LakeAnnTruthPositions* truth,bool metadataPrebound,
+    const Bitmapset* candidates)
+{
     int64 rows=binding->files[fileIndex].record_count;
     truth->yes=LakeAnnEmptyDomain(rows);truth->no=LakeAnnEmptyDomain(rows);
     MemoryContext owner=CurrentMemoryContext;
     MemoryContext work=AllocSetContextCreate(owner,"Lake ANN scalar leaf",ALLOCSET_DEFAULT_SIZES);
-    bool usable=true;
+    bool usable=false;
     PG_TRY();{
         MemoryContextSwitchTo(work);
-        LakeAnnMaskBuild build={key,truth,binding->columns[qual->column-1].type,NULL,0,array,false};
-        if(array&&!(flags&SK_ISNULL)&&toast_raw_datum_size(key->sk_argument)>1024*1024)usable=false;
-        if(usable&&array&&!(flags&SK_ISNULL)){
-            ArrayType* input=DatumGetArrayTypeP(key->sk_argument);Oid type=ARR_ELEMTYPE(input);
-            if(type!=key->sk_subtype)
-                ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("lake ANN array parameter type changed")));
-            int entries=ArrayGetNItems(ARR_NDIM(input),ARR_DIMS(input));
-            /* An oversized parameter falls back before source output. Never
-             * turn unsupported/over-budget input into an empty true set. */
-            usable=entries<=LAKE_ANN_SCALAR_MAX_ARRAY;
-            if(usable){
-                int16 length;bool byValue;char alignment;Datum* elements=NULL;bool* nulls=NULL;
-                get_typlenbyvalalign(type,&length,&byValue,&alignment);
-                deconstruct_array(input,type,length,byValue,alignment,&elements,&nulls,&entries);
-                build.values=(int64*)palloc(sizeof(int64)*Max(entries,1));
-                for(int i=0;i<entries;++i){
-                    if(nulls[i])build.has_null=true;
-                    else build.values[build.value_count++]=LakeScalarOrderKey(elements[i],type);
-                }
-                if(build.value_count>1)qsort(build.values,build.value_count,sizeof(int64),LakeAnnCompareKey);
-                if(elements)pfree(elements);if(nulls)pfree(nulls);
-            }
-        }
+        LakeAnnMaskBuild build={};
+        build.truth=truth;build.candidates=candidates;
+        usable=LakeAnnPrepareLeaf(binding,qual,&build);
         if(usable)LakeFileVisitScalarKeys(binding,fileIndex,qual->column,version,LakeAnnMaskVisit,&build,metadataPrebound);
         MemoryContextSwitchTo(owner);
     }PG_CATCH();{MemoryContextSwitchTo(owner);MemoryContextDelete(work);PG_RE_THROW();}PG_END_TRY();
@@ -740,18 +763,177 @@ static void LakeAnnValidateScalarTree(const LakeAnnScalarExpr* expression,int de
     for(int i=0;i<expression->child_count;++i)LakeAnnValidateScalarTree(expression->children[i],depth+1,nodes,leaves);
 }
 
+struct LakeAnnPredicate {
+    const LakeAnnScalarExpr* expression;
+    LakeAnnMaskBuild leaf;
+    LakeAnnPredicate** children;
+};
+
+static LakeAnnPredicate* LakeAnnCompilePredicate(LakeInlineBinding* binding,const LakeAnnScalarExpr* expr)
+{
+    auto* predicate=(LakeAnnPredicate*)palloc0(sizeof(LakeAnnPredicate));
+    predicate->expression=expr;
+    if(expr->kind==LAKE_ANN_SCALAR_LEAF)
+        return LakeAnnPrepareLeaf(binding,&expr->leaf,&predicate->leaf)?predicate:NULL;
+    predicate->children=(LakeAnnPredicate**)palloc(sizeof(LakeAnnPredicate*)*expr->child_count);
+    for(int i=0;i<expr->child_count;++i){
+        predicate->children[i]=LakeAnnCompilePredicate(binding,expr->children[i]);
+        if(!predicate->children[i])return NULL;
+    }
+    return predicate;
+}
+
+static int64 LakeAnnFilterMemoryLimit()
+{
+    int kb=u_sess->datavec_ctx.diskann_filter_work_mem;
+    return (int64)(kb?kb:u_sess->attr.attr_memory.work_mem)*1024;
+}
+
+/* Include detoasting, deconstructed NULL/Datum arrays and sorted order keys.
+ * Reserve before materialization, even when the SQL array contains only NULLs. */
+static bool LakeAnnReserveArrays(const LakeAnnScalarExpr* expr,int64* remaining)
+{
+    if(expr->kind!=LAKE_ANN_SCALAR_LEAF){
+        for(int i=0;i<expr->child_count;++i)
+            if(!LakeAnnReserveArrays(expr->children[i],remaining))return false;
+        return true;
+    }
+    const ScanKeyData* key=&expr->leaf.key;
+    if(!(key->sk_flags&SK_SEARCHARRAY)||(key->sk_flags&SK_ISNULL))return true;
+    int64 raw=toast_raw_datum_size(key->sk_argument);
+    if(raw>1024*1024||raw>*remaining)return false;
+    ArrayType* array=DatumGetArrayTypeP(key->sk_argument);
+    int entries=ArrayGetNItems(ARR_NDIM(array),ARR_DIMS(array));
+    if((Pointer)array!=DatumGetPointer(key->sk_argument))pfree(array);
+    if(entries>LAKE_ANN_SCALAR_MAX_ARRAY)return false;
+    *remaining-=raw+(int64)entries*(sizeof(int64)+sizeof(Datum)+sizeof(bool));
+    return *remaining>=0;
+}
+
+LakeAnnPredicate* LakeAnnPreparePredicate(LakeInlineBinding* binding,const LakeAnnScalarExpr* expr)
+{
+    int nodes=0,leaves=0;
+    LakeAnnValidateScalarTree(expr,1,&nodes,&leaves);
+    int64 remaining=LakeAnnFilterMemoryLimit();
+    return LakeAnnReserveArrays(expr,&remaining)?LakeAnnCompilePredicate(binding,expr):NULL;
+}
+
+static int LakeAnnPredicateTruth(const LakeAnnPredicate* predicate,LakeAnnScalarValue get,void* row)
+{
+    const LakeAnnScalarExpr* expr=predicate->expression;
+    if(expr->kind==LAKE_ANN_SCALAR_LEAF){
+        bool isnull;
+        Datum value=get(row,expr->leaf.column,&isnull);
+        return LakeAnnLeafTruth(&predicate->leaf,value,isnull);
+    }
+    if(expr->kind==LAKE_ANN_SCALAR_NOT){
+        int truth=LakeAnnPredicateTruth(predicate->children[0],get,row);
+        return truth<0?-1:!truth;
+    }
+    bool conjunction=expr->kind==LAKE_ANN_SCALAR_AND;
+    int result=conjunction?1:0;
+    for(int i=0;i<expr->child_count;++i){
+        int truth=LakeAnnPredicateTruth(predicate->children[i],get,row);
+        if(truth==(conjunction?0:1))return truth;
+        if(truth<0)result=-1;
+    }
+    return result;
+}
+
+bool LakeAnnQualifies(const LakeAnnPredicate* predicate,LakeAnnScalarValue get,void* row)
+{
+    return LakeAnnPredicateTruth(predicate,get,row)==1;
+}
+
+/* Project each referenced column once. Comparisons and boolean/array probes
+ * execute lazily for postings actually considered during graph traversal. */
+struct LakeAnnProbeColumn {
+    AttrNumber column;
+    Datum* values;
+    bool* nulls;
+};
+struct LakeAnnFileProbe {
+    LakeAnnPredicate* predicate;
+    int rows;
+    int count;
+    LakeAnnProbeColumn columns[LAKE_ANN_SCALAR_MAX_LEAVES];
+};
+
+static void LakeAnnCollectProbeColumns(LakeAnnFileProbe* probe,const LakeAnnScalarExpr* expr)
+{
+    if(expr->kind==LAKE_ANN_SCALAR_LEAF){
+        for(int i=0;i<probe->count;++i)
+            if(probe->columns[i].column==expr->leaf.column)return;
+        probe->columns[probe->count++].column=expr->leaf.column;
+    }else for(int i=0;i<expr->child_count;++i)LakeAnnCollectProbeColumns(probe,expr->children[i]);
+}
+
+struct LakeAnnProbeRow {const LakeAnnFileProbe* file;int position;};
+
+static Datum LakeAnnProbeValue(void* argument,AttrNumber column,bool* isnull)
+{
+    const auto* row=(const LakeAnnProbeRow*)argument;
+    for(int i=0;i<row->file->count;++i){
+        const LakeAnnProbeColumn& source=row->file->columns[i];
+        if(source.column==column){
+            *isnull=source.nulls[row->position];
+            return source.values[row->position];
+        }
+    }
+    ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("missing lake ANN scalar projection")));
+    return (Datum)0;
+}
+
+static bool LakeAnnProbePosition(const void* argument,int position)
+{
+    const auto* probe=(const LakeAnnFileProbe*)argument;
+    if(position<0||position>=probe->rows)
+        ereport(ERROR,(errcode(ERRCODE_INDEX_CORRUPTED),errmsg("lake ANN posting outside source file")));
+    LakeAnnProbeRow row={probe,position};
+    return LakeAnnQualifies(probe->predicate,LakeAnnProbeValue,&row);
+}
+
+static void LakeAnnStoreScalar(int64,int64 position,Datum value,bool isnull,void* argument)
+{
+    /* The numeric source whitelist consists entirely of pass-by-value
+     * representations on the supported 64-bit openGauss targets. */
+    auto* column=(LakeAnnProbeColumn*)argument;
+    column->values[position]=value;
+    column->nulls[position]=isnull;
+}
+
+static bool LakeAnnPrepareFileProbe(LakeInlineBinding* binding,int fileIndex,const char* version,
+    const LakeAnnScalarExpr* expression,LakeAnnFileMask* mask,bool metadataPrebound,int64 budget)
+{
+    auto* probe=(LakeAnnFileProbe*)palloc0(sizeof(LakeAnnFileProbe));
+    probe->rows=(int)binding->files[fileIndex].record_count;
+    LakeAnnCollectProbeColumns(probe,expression);
+    if((int64)probe->rows*probe->count*(sizeof(Datum)+sizeof(bool))>(uint64)budget)return false;
+    probe->predicate=LakeAnnCompilePredicate(binding,expression);
+    if(!probe->predicate)return false;
+    for(int i=0;i<probe->count;++i){
+        auto* column=&probe->columns[i];
+        column->values=(Datum*)palloc(sizeof(Datum)*Max(1,probe->rows));
+        column->nulls=(bool*)palloc(sizeof(bool)*Max(1,probe->rows));
+        LakeFileVisitScalarKeys(binding,fileIndex,column->column,version,LakeAnnStoreScalar,column,metadataPrebound);
+    }
+    mask->probe=LakeAnnProbePosition;
+    mask->probe_context=probe;
+    return true;
+}
+
 static bool LakeAnnReadScalarTree(LakeInlineBinding* binding,int fileIndex,const char* version,
-    const LakeAnnScalarExpr* expression,LakeAnnTruthPositions* result,bool metadataPrebound)
+    const LakeAnnScalarExpr* expression,LakeAnnTruthPositions* result,bool metadataPrebound,const Bitmapset* candidates)
 {
     CHECK_FOR_INTERRUPTS();
-    if(expression->kind==LAKE_ANN_SCALAR_LEAF)return LakeAnnScalarLeaf(binding,fileIndex,version,&expression->leaf,result,metadataPrebound);
+    if(expression->kind==LAKE_ANN_SCALAR_LEAF)return LakeAnnScalarLeaf(binding,fileIndex,version,&expression->leaf,result,metadataPrebound,candidates);
     if(expression->kind==LAKE_ANN_SCALAR_NOT){
-        if(!LakeAnnReadScalarTree(binding,fileIndex,version,expression->children[0],result,metadataPrebound))return false;
+        if(!LakeAnnReadScalarTree(binding,fileIndex,version,expression->children[0],result,metadataPrebound,candidates))return false;
         Bitmapset* previous=result->yes;result->yes=result->no;result->no=previous;return true;
     }
     for(int i=0;i<expression->child_count;++i){
         LakeAnnTruthPositions next={};
-        if(!LakeAnnReadScalarTree(binding,fileIndex,version,expression->children[i],&next,metadataPrebound)){
+        if(!LakeAnnReadScalarTree(binding,fileIndex,version,expression->children[i],&next,metadataPrebound,candidates)){
             LakeAnnTruthClose(&next);LakeAnnTruthClose(result);return false;}
         if(i==0){*result=next;continue;}
         LakeAnnTruthPositions combined={};
@@ -763,7 +945,7 @@ static bool LakeAnnReadScalarTree(LakeInlineBinding* binding,int fileIndex,const
 }
 
 bool LakeFileReadAnnScalarMask(LakeInlineBinding* binding,int fileIndex,const char* version,
-    const LakeAnnScalarExpr* expression,LakeAnnFileMask* mask,MemoryContext context,bool metadataPrebound)
+    const LakeAnnScalarExpr* expression,LakeAnnFileMask* mask,MemoryContext context,bool metadataPrebound,const Bitmapset* candidates)
 {
     if(!binding||fileIndex<0||fileIndex>=binding->file_count||!expression||!mask||!version)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("invalid lake ANN scalar mask binding")));
@@ -771,15 +953,27 @@ bool LakeFileReadAnnScalarMask(LakeInlineBinding* binding,int fileIndex,const ch
     if(rows<0||rows>(int64)OG_LAKE_ANN_MAX_PAGES*OG_LAKE_ANN_PAGE_ROWS)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("invalid lake ANN scalar mask source")));
     int nodes=0,leaves=0;LakeAnnValidateScalarTree(expression,1,&nodes,&leaves);
+    int64 budget=LakeAnnFilterMemoryLimit();
+    if(expression->filter_mode!=DISKANN_FILTER_AUTO&&!LakeAnnReserveArrays(expression,&budget))return false;
+    /* Each pair of truth domains is retained at most once per tree level.
+     * The caller handles over-budget files by reading their complete rows. */
+    if(expression->filter_mode!=DISKANN_FILTER_AUTO&&expression->filter_mode!=DISKANN_FILTER_IN&&
+        ((rows+7)/8)*2*(leaves+2)>budget)return false;
     MemoryContext owner=MemoryContextSwitchTo(context);bool usable=false;
     PG_TRY();{
-        LakeAnnTruthPositions truth={};usable=LakeAnnReadScalarTree(binding,fileIndex,version,expression,&truth,metadataPrebound);
-        if(usable){
-            if(bms_overlap(truth.yes,truth.no)||(int64)bms_num_members(truth.yes)+bms_num_members(truth.no)>rows)
-                ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("lake ANN scalar truth domains overlap")));
-            mask->positions=truth.yes;mask->count=(uint32)bms_num_members(truth.yes);truth.yes=NULL;
+        if(expression->filter_mode==DISKANN_FILTER_IN)
+            usable=LakeAnnPrepareFileProbe(binding,fileIndex,version,expression,mask,metadataPrebound,budget);
+        else{
+            LakeAnnTruthPositions truth={};
+            usable=LakeAnnReadScalarTree(binding,fileIndex,version,expression,&truth,metadataPrebound,candidates);
+            if(usable){
+                if(bms_overlap(truth.yes,truth.no)||(int64)bms_num_members(truth.yes)+bms_num_members(truth.no)>rows)
+                    ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("lake ANN scalar truth domains overlap")));
+                mask->positions=truth.yes;mask->count=(uint32)bms_num_members(truth.yes);truth.yes=NULL;
+            }
+            LakeAnnTruthClose(&truth);
         }
-        LakeAnnTruthClose(&truth);MemoryContextSwitchTo(owner);
+        MemoryContextSwitchTo(owner);
     }PG_CATCH();{MemoryContextSwitchTo(owner);PG_RE_THROW();}PG_END_TRY();
     return usable;
 }
@@ -1182,10 +1376,15 @@ void LakeFileReaderUseAnn(LakeFileReader* reader,const char* uuid,AttrNumber col
                 (file.partial_max>=0&&file.partial_max<=reader->binding->snapshot_id)))versions[f]=state.object_version;
             if(!versions[f])ereport(DEBUG1,(errmsg("lake file ANN complete visibility scan"),errdetail("file=%lld private=%d deletes=%d partial_max=%lld snapshot=%lld",
                 (long long)file.file_id,privateChanges?1:0,state.delete_count,(long long)file.partial_max,(long long)reader->binding->snapshot_id)));}
-        uint32 searchBeam=filter?1000U:(hasResidualQual?Min(1000U,Max(256U,minimum*8U)):Min(1000U,Max(128U,minimum*6U)));
+        uint32 searchBeam=filter&&filter->filter_mode!=DISKANN_FILTER_AUTO?
+            LakeAnnFilterBeam(minimum,u_sess->datavec_ctx.diskann_probes):filter?1000U:(hasResidualQual?Min(1000U,Max(256U,minimum*8U)):Min(1000U,Max(128U,minimum*6U)));
         if(searchBeam<minimum)searchBeam=Min(1000U,minimum);
         uint32 emitLimit=(filter||hasResidualQual)?searchBeam:Min(searchBeam,Max(minimum+20U,minimum*3U));
         reader->ann_selection=LakeSelectAnnFiles(reader->binding,uuid,column,metric,query,searchBeam,minimum,versions,filter,prebound,reader->ann_rescan_cache,emitLimit);
+        LakeAnnFilterCounts counts=LakeAnnFileFilterCounts(reader->ann_selection);
+        reader->filter_counts.pre_rows+=counts.pre_rows;
+        reader->filter_counts.in_probes+=counts.in_probes;
+        reader->filter_counts.post_rows+=counts.post_rows;
         for(int f=0;f<reader->binding->file_count;++f){LakeFilePrepareCandidateGroups(reader,f);
             if(reader->states[f].indexed&&!LakeFileCheckAnnAddresses(reader,f)){
                 ereport(DEBUG1,(errmsg("lake file ANN address verification fallback"),errdetail("file=%lld",(long long)reader->binding->files[f].file_id)));
@@ -1199,6 +1398,8 @@ int LakeFileReaderPqFiles(const LakeFileReader* reader)
         if(reader->states[f].indexed&&LakeAnnFilePqUsed(reader->ann_selection,f))++count;
     return count;
 }
+LakeAnnFilterCounts LakeFileReaderFileFilterCounts(const LakeFileReader* reader)
+{return reader?reader->filter_counts:LakeAnnFilterCounts{};}
 int64 LakeFileReaderAnnCandidateRows(const LakeFileReader* reader)
 {
     int64 count=0;if(reader&&reader->ann_selection)for(int f=0;f<reader->binding->file_count;++f)

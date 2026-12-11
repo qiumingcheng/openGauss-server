@@ -14,12 +14,16 @@
 #include "lake_inline_sources.h"
 #include "lake_vector_codec.h"
 #include "lake_file_reader.h"
+#include "lake_file_ann.h"
 #include "lake_ann_rescan.h"
 #include "lake_index_private.h"
 #include "lake_inline_ann.h"
 #include "access/hbindex_am.h"
 #include "catalog/index.h"
 #include "access/heapam.h"
+#include "storage/buf/bufmgr.h"
+#include "storage/buf/bufpage.h"
+#include "knl/knl_variable.h"
 #include "access/genam.h"
 #include "catalog/pg_type.h"
 #include "commands/vacuum.h"
@@ -32,6 +36,16 @@
 #include "utils/rel_gs.h"
 #include "access/datavec/diskann.h"
 
+struct LakeInlineGraph {
+    DiskAnnFilterSpec spec;
+    DiskAnnFilterCounters counters;
+    HTAB* eligible;
+    MemoryContext context;
+    MemoryContext probe;
+    uint32 delivered;
+    BlockNumber heap_blocks;
+};
+
 struct LakeInlineReader {
     LakeTxnTable* table;
     LakeTxnRow* cursor;
@@ -43,6 +57,13 @@ struct LakeInlineReader {
     bool for_analyze;
     bool physical_inline; /* ANALYZE candidate domain; never an ordinary query. */
     LakeFileReader* files;
+    const LakeAnnPredicate* scalar_predicate;
+    int filter_mode;
+    AttrNumber vector_column;
+    uint32 minimum;
+    uint64 graph_probes;
+    uint32 graph_completions;
+    LakeInlineGraph* graph;
     Relation relation;
     TableScanDesc scan;
     Relation index_relation;
@@ -79,6 +100,158 @@ static AttrNumber LakeReaderAttribute(Relation relation, const char* name, Oid t
     return attnum;
 }
 
+struct LakeAnnHeapRow {LakeInlineReader* reader;HeapTuple tuple;};
+
+static Datum LakeAnnHeapValue(void* context,AttrNumber column,bool* isnull)
+{
+    auto* row=(LakeAnnHeapRow*)context;
+    return heap_getattr(row->tuple,row->reader->column_attnums[column-1],
+        RelationGetDescr(row->reader->relation),isnull);
+}
+
+static bool LakeAnnHeapEligible(LakeInlineReader* reader,HeapTuple tuple)
+{
+    TupleDesc desc=RelationGetDescr(reader->relation);
+    bool absent;
+    if(reader->marker_attnum!=InvalidAttrNumber){
+        (void)heap_getattr(tuple,reader->marker_attnum,desc,&absent);
+        if(!absent)return false;
+    }
+    int64 id=DatumGetInt64(heap_getattr(tuple,reader->row_id_attnum,desc,&absent));
+    if(absent||id<0)ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake ANN inline row identity")));
+    int64 begin=DatumGetInt64(heap_getattr(tuple,reader->begin_attnum,desc,&absent));
+    if(absent||begin<0)ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake ANN inline birth snapshot")));
+    int64 end=DatumGetInt64(heap_getattr(tuple,reader->end_attnum,desc,&absent));
+    if(!absent&&end<begin)ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake ANN inline end snapshot")));
+    int64 snapshot=reader->table->binding->snapshot_id;
+    if(begin>snapshot||(!absent&&end<=snapshot)||
+       LakeTxnHidesInlineRow(reader->table,id,begin,reader->command_limit))return false;
+    LakeAnnHeapRow row={reader,tuple};
+    return LakeAnnQualifies(reader->scalar_predicate,LakeAnnHeapValue,&row);
+}
+
+static uint64 LakeAnnTidKey(const ItemPointerData* tid)
+{
+    return ((uint64)ItemPointerGetBlockNumber(tid)<<16)|ItemPointerGetOffsetNumber(tid);
+}
+
+static bool LakeAnnInlineMember(void* context,const DiskAnnQueryMember* member,ItemPointerData* visible)
+{
+    auto* reader=(LakeInlineReader*)context;
+    LakeInlineGraph* graph=reader->graph;
+    ItemPointerData tid=member->root_tid;
+    if(ItemPointerIsValid(&tid)&&ItemPointerGetBlockNumber(&tid)>=graph->heap_blocks)
+        graph->heap_blocks=RelationGetNumberOfBlocks(reader->relation);
+    if(!ItemPointerIsValid(&tid)||ItemPointerGetBlockNumber(&tid)>=graph->heap_blocks)
+        ereport(ERROR,(errcode(ERRCODE_INDEX_CORRUPTED),errmsg("invalid lake DiskANN root TID")));
+    ++reader->graph_probes;
+    MemoryContext old=MemoryContextSwitchTo(graph->probe);
+    Buffer buffer=ReadBuffer(reader->relation,ItemPointerGetBlockNumber(&tid));
+    LockBuffer(buffer,BUFFER_LOCK_SHARE);
+    HeapTupleData found={};
+    found.tupTableType=HEAP_TUPLE;
+    HeapTuple tuple=NULL;
+    if(heap_hot_search_buffer(&tid,reader->relation,buffer,LakeTxnBusinessSnapshot(reader->table),
+        &found,NULL,NULL,true))tuple=heap_copytuple(&found);
+    UnlockReleaseBuffer(buffer);
+    bool accept=false;
+    if(tuple){
+        uint64 identity=LakeAnnTidKey(&tuple->t_self);
+        bool eligible=graph->eligible?
+            hash_search(graph->eligible,&identity,HASH_FIND,NULL)!=NULL:
+            LakeAnnHeapEligible(reader,tuple);
+        if(eligible){
+            LakeAnnHeapRow row={reader,tuple};
+            bool absent;
+            Datum text=LakeAnnHeapValue(&row,reader->vector_column,&absent);
+            if(!absent){
+                Datum vector=LakeVectorReadText(text,reader->table->binding->columns[reader->vector_column-1].typmod);
+                accept=diskann_query_key_matches(vector,member->key,member->normalized);
+            }
+            if(accept)*visible=tuple->t_self;
+        }
+    }
+    MemoryContextSwitchTo(old);
+    MemoryContextReset(graph->probe);
+    return accept;
+}
+
+static Size LakeInlineFilterMemory(void* context)
+{
+    auto* reader=(LakeInlineReader*)context;
+    return GetMemoryTotalSpace(reader->graph->context,true);
+}
+
+/* PRE records the visible physical TID, not a logical row ID. The AM's
+ * root TID is resolved through HOT on each candidate before looking it up. */
+static bool LakeStartInlineFilter(LakeInlineReader* reader)
+{
+    MemoryContext parent=CurrentMemoryContext;
+    MemoryContext context=AllocSetContextCreate(parent,"Lake inline ANN filter",ALLOCSET_DEFAULT_SIZES);
+    MemoryContextSwitchTo(context);
+    auto* graph=(LakeInlineGraph*)palloc0(sizeof(LakeInlineGraph));
+    reader->graph=graph;
+    graph->context=context;
+    graph->heap_blocks=RelationGetNumberOfBlocks(reader->relation);
+    graph->probe=AllocSetContextCreate(context,"Lake inline ANN heap probe",ALLOCSET_SMALL_SIZES);
+    DiskAnnFilterSpec& spec=graph->spec;
+    spec.mode=reader->filter_mode==DISKANN_FILTER_PRE?ANN_FILTER_PRE:
+        reader->filter_mode==DISKANN_FILTER_IN?ANN_FILTER_IN:ANN_FILTER_POST;
+    int memory=u_sess->datavec_ctx.diskann_filter_work_mem;
+    spec.memory_limit=(Size)(memory?memory:u_sess->attr.attr_memory.work_mem)*1024;
+    spec.epoch=1;
+    spec.search_nodes=LakeAnnFilterBeam(reader->minimum,u_sess->datavec_ctx.diskann_probes);
+    spec.qualify=LakeAnnInlineMember;spec.context=reader;spec.counters=&graph->counters;
+    spec.owned_memory=LakeInlineFilterMemory;
+    bool usable=!((DiskAnnScanOpaque)reader->index_scan->opaque)->enablePQ;
+    if(usable&&spec.mode==ANN_FILTER_PRE){
+        HASHCTL ctl={};
+        ctl.keysize=sizeof(uint64);ctl.entrysize=sizeof(uint64);ctl.hcxt=context;
+        graph->eligible=hash_create("Lake PRE eligible visible TIDs",128,&ctl,HASH_ELEM|HASH_BLOBS|HASH_CONTEXT);
+        TableScanDesc scan=tableam_scan_begin(reader->relation,LakeTxnBusinessSnapshot(reader->table),0,NULL);
+        HeapTuple tuple;
+        while((tuple=(HeapTuple)tableam_scan_getnexttuple(scan,ForwardScanDirection))!=NULL){
+            CHECK_FOR_INTERRUPTS();
+            if(!LakeAnnHeapEligible(reader,tuple))continue;
+            uint64 tid=LakeAnnTidKey(&tuple->t_self);
+            (void)hash_search(graph->eligible,&tid,HASH_ENTER,NULL);
+            if((hash_get_num_entries(graph->eligible)%128)==0&&LakeInlineFilterMemory(reader)>=spec.memory_limit){
+                usable=false;
+                break;
+            }
+        }
+        tableam_scan_end(scan);
+    }
+    MemoryContextSwitchTo(parent);
+    if(usable){
+        PG_TRY();{diskann_set_query_filter(reader->index_scan,&spec);}
+        PG_CATCH();{
+            MemoryContextSwitchTo(parent);
+            ErrorData* failure=CopyErrorData();
+            if(failure->sqlerrcode!=ERRCODE_PROGRAM_LIMIT_EXCEEDED||
+               strcmp(failure->message,_("DiskANN filtering exceeded diskann_filter_work_mem"))!=0){
+                FreeErrorData(failure);PG_RE_THROW();
+            }
+            FreeErrorData(failure);FlushErrorState();usable=false;
+        }PG_END_TRY();
+    }
+    return usable;
+}
+
+static void LakeCompleteInlineGraph(LakeInlineReader* reader)
+{
+    MemoryContext caller=MemoryContextSwitchTo(reader->scan_context);
+    scan_handler_idx_endscan(reader->index_scan);
+    reader->index_scan=NULL;
+    /* Drop PRE membership and probe scratch as soon as the graph gives way
+     * to the complete scan. Only delivered identities survive for dedup. */
+    MemoryContextDelete(reader->graph->context);
+    reader->graph=NULL;
+    ++reader->graph_completions;
+    reader->scan=tableam_scan_begin(reader->relation,LakeTxnBusinessSnapshot(reader->table),0,NULL);
+    MemoryContextSwitchTo(caller);
+}
+
 /* TableAM can retain page-at-a-time Ustore tuple copies between calls.
  * Its descriptor and allocations must outlive the caller's per-row context. */
 static void LakeReaderBeginScan(LakeInlineReader* reader)
@@ -93,7 +266,9 @@ static void LakeReaderBeginScan(LakeInlineReader* reader)
             LakeTxnBusinessSnapshot(reader->table),reader->ann?0:1,reader->ann?1:0);
         scan_handler_idx_rescan(reader->index_scan,reader->ann?NULL:&reader->index_key,reader->ann?0:1,
             reader->ann?&reader->index_key:NULL,reader->ann?1:0);
-        if(reader->ann){
+        if(reader->ann&&reader->scalar_predicate){
+            if(!LakeStartInlineFilter(reader))LakeCompleteInlineGraph(reader);
+        }else if(reader->ann){
             /* Reuse the executor's native batch protocol. It normalizes the
              * query once per expansion and releases it after searching. */
             ((DiskAnnScanOpaque)reader->index_scan->opaque)->orderedBatch=true;
@@ -135,6 +310,7 @@ static void LakeReaderEndCarrier(LakeInlineReader* reader)
             MemoryContextSwitchTo(reader->scan_context);tableam_scan_end(reader->scan);reader->scan=NULL;
             MemoryContextSwitchTo(caller);
         }
+        reader->graph=NULL;
         if(reader->scan_context){MemoryContextDelete(reader->scan_context);reader->scan_context=NULL;}
         if(reader->relation){heap_close(reader->relation,NoLock);reader->relation=NULL;}
         if(reader->column_attnums){pfree(reader->column_attnums);reader->column_attnums=NULL;}
@@ -294,6 +470,21 @@ LakeInlineReader* LakeInlineReaderOpen(LakeTxnTable* table,
     return reader;
 }
 
+struct LakeAnnInlineRow {
+    const Datum* values;
+    const bool* nulls;
+    const AttrNumber* attributes;
+};
+
+static Datum LakeAnnInlineValue(void* argument,AttrNumber column,bool* isnull)
+{
+    const auto* row=(const LakeAnnInlineRow*)argument;
+    int index=(row->attributes?row->attributes[column-1]:column)-1;
+    Assert(index>=0);
+    *isnull=row->nulls[index];
+    return row->values[index];
+}
+
 bool LakeInlineReaderNext(LakeInlineReader* reader, Datum* values,
     bool* nulls, LakeInlineRowIdentity* identity)
 {
@@ -310,6 +501,13 @@ bool LakeInlineReaderNext(LakeInlineReader* reader, Datum* values,
             if (row == NULL) return false;
             HeapTuple payload=LakeTxnMaterializeRow(row);
             LakeGatherHostTuple(binding, reader->table->descriptor, payload, values, nulls);
+            if(reader->scalar_predicate){
+                LakeAnnInlineRow projected={values,nulls,NULL};
+                if(!LakeAnnQualifies(reader->scalar_predicate,LakeAnnInlineValue,&projected)){
+                    heap_freetuple(payload);
+                    continue;
+                }
+            }
             Size binaryRowBytes=0;
             for (int i = 0; i < binding->column_count; ++i) {
                 if (reader->projected && !reader->projected[i]) {
@@ -340,6 +538,7 @@ bool LakeInlineReaderNext(LakeInlineReader* reader, Datum* values,
         MemoryContext caller = CurrentMemoryContext;
         Tuple volatile tuple = NULL;
         bool volatile found=false;
+        bool volatile restarted=false;
         PG_TRY();
         {
             MemoryContextSwitchTo(reader->scan_context);
@@ -369,11 +568,24 @@ bool LakeInlineReaderNext(LakeInlineReader* reader, Datum* values,
         PG_CATCH();
         {
             MemoryContextSwitchTo(caller);
-            PG_RE_THROW();
+            if(!reader->index_scan||!reader->graph||geterrcode()!=ERRCODE_PROGRAM_LIMIT_EXCEEDED)PG_RE_THROW();
+            ErrorData* failure=CopyErrorData();
+            if(strcmp(failure->message,_("DiskANN filtering exceeded diskann_filter_work_mem"))!=0){
+                FreeErrorData(failure);PG_RE_THROW();
+            }
+            FreeErrorData(failure);FlushErrorState();
+            LakeCompleteInlineGraph(reader);
+            found=false;
+            restarted=true;
         }
         PG_END_TRY();
+        if(restarted)continue;
         if (!found) {
-            if(reader->index_scan!=NULL&&reader->ann&&diskann_advance_ordered_batch(reader->index_scan))continue;
+            if(reader->index_scan&&reader->graph&&reader->graph->delivered<reader->minimum){
+                LakeCompleteInlineGraph(reader);
+                continue;
+            }
+            if(reader->index_scan&&reader->ann&&!reader->graph&&diskann_advance_ordered_batch(reader->index_scan))continue;
             if(binding->inline_sources_loaded&&reader->source_index+1<binding->inline_source_count){
                 int next=reader->source_index+1;
                 LakeReaderEndCarrier(reader);
@@ -382,6 +594,11 @@ bool LakeInlineReaderNext(LakeInlineReader* reader, Datum* values,
                 continue;
             }
             reader->base_done=true;continue;
+        }
+        if(reader->index_scan&&reader->graph){
+            DiskAnnQueryMember member={};
+            if(!diskann_current_query_member(reader->index_scan,&member)||
+               !ItemPointerEquals(&member.visible_tid,&((HeapTuple)tuple)->t_self))continue;
         }
         /* Copy output Datums below in the caller's own per-row context. */
         if (reader->marker_attnum != InvalidAttrNumber && !reader->nulls[reader->marker_attnum - 1])
@@ -410,13 +627,20 @@ bool LakeInlineReaderNext(LakeInlineReader* reader, Datum* values,
                 ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("inline row birth is newer than its missing field")));
         if (!reader->physical_inline && (begin > binding->snapshot_id || (!reader->nulls[endIndex] && end <= binding->snapshot_id) ||
             LakeTxnHidesInlineRow(reader->table, rowid, begin, reader->command_limit))) continue;
+        if(reader->scalar_predicate){
+            LakeAnnInlineRow projected={reader->values,reader->nulls,reader->column_attnums};
+            if(!LakeAnnQualifies(reader->scalar_predicate,LakeAnnInlineValue,&projected))continue;
+        }
         if(reader->ann_seen){
             LakeOriginKey key={(uint64)rowid,(uint64)begin};bool duplicate=false;
             hash_search(reader->ann_seen,&key,HASH_FIND,&duplicate);
             if(duplicate)continue;
-            if(hash_get_num_entries(reader->ann_seen)>=262144)
+            if(reader->index_scan&&hash_get_num_entries(reader->ann_seen)>=262144)
                 ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("lake DiskANN candidate identity budget exceeded")));
-            hash_search(reader->ann_seen,&key,HASH_ENTER,NULL);
+            if(reader->index_scan){
+                hash_search(reader->ann_seen,&key,HASH_ENTER,NULL);
+                if(reader->graph)++reader->graph->delivered;
+            }
         }
         Size binaryRowBytes=0;
         for (int i = 0; i < binding->column_count; ++i) {
@@ -485,9 +709,19 @@ void LakeInlineReaderUseIndex(LakeInlineReader* reader,Oid indexOid,AttrNumber c
     LakeInlineReaderReScan(reader);
 }
 
-bool LakeInlineReaderUseAnn(LakeInlineReader* reader,Oid indexOid,AttrNumber column,int metric,Datum query,bool isnull)
+bool LakeInlineReaderUseAnn(LakeInlineReader* reader,Oid indexOid,AttrNumber column,int metric,Datum query,bool isnull,
+    const LakeAnnScalarExpr* filter,uint32 minimum)
 {
-    const LakeInlineBinding* binding=reader->table->binding;
+    LakeInlineBinding* binding=reader->table->binding;
+    reader->scalar_predicate=NULL;
+    reader->filter_mode=filter?filter->filter_mode:DISKANN_FILTER_AUTO;
+    reader->minimum=minimum;
+    reader->vector_column=column;
+    if(filter&&reader->filter_mode!=DISKANN_FILTER_AUTO){
+        if(!binding->has_added_columns&&!binding->has_dropped_columns&&!binding->has_altered_types)
+            reader->scalar_predicate=LakeAnnPreparePredicate(binding,filter);
+        if(!reader->scalar_predicate)indexOid=InvalidOid;
+    }
     bool multiSourceAllowed=LakePartitionComboVersionEnabled()&&!binding->has_added_columns&&
         !binding->has_dropped_columns&&!binding->has_altered_types&&binding->retired_count==0&&binding->future_count==0;
     if(binding->inline_sources_loaded&&!multiSourceAllowed&&(binding->inline_source_count!=1||binding->inline_write_index!=0)){
@@ -555,6 +789,12 @@ LakeAnnRescanStats LakeInlineReaderAnnRescanStats(const LakeInlineReader* reader
 {return LakeFileReaderAnnRescanStats(reader?reader->files:NULL);}
 int LakeInlineReaderPqFiles(const LakeInlineReader* reader)
 {return reader?LakeFileReaderPqFiles(reader->files):0;}
+uint64 LakeInlineReaderGraphProbes(const LakeInlineReader* reader)
+{return reader?reader->graph_probes:0;}
+uint32 LakeInlineReaderGraphCompletions(const LakeInlineReader* reader)
+{return reader?reader->graph_completions:0;}
+LakeAnnFilterCounts LakeInlineReaderFileFilterCounts(const LakeInlineReader* reader)
+{return LakeFileReaderFileFilterCounts(reader?reader->files:NULL);}
 int64 LakeInlineReaderAnnCandidateRows(const LakeInlineReader* reader)
 {return reader?LakeFileReaderAnnCandidateRows(reader->files):0;}
 int LakeInlineReaderAnnFiles(const LakeInlineReader* reader)
@@ -639,6 +879,7 @@ void LakeInlineReaderReScan(LakeInlineReader* reader)
             /* Native UHeapRescan does not free every page-at-a-time tuple.
              * Reopen the same snapshot after ending the old scan, so repeated
              * partial rescans do not accumulate those abandoned copies. */
+            reader->graph=NULL;
             MemoryContextReset(reader->scan_context);
             MemoryContextSwitchTo(reader->scan_context);
             LakeReaderBeginScan(reader);

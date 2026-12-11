@@ -22,6 +22,13 @@ static inline bool LakeScalarIndexedType(Oid type)
 static inline bool LakeScalarArgumentType(Oid left,Oid right)
 {return left==INT2OID?right==INT2OID:LakeScalarFloating(left)?LakeScalarFloating(right):
     ((left==INT4OID||left==INT8OID)&&(right==INT2OID||right==INT4OID||right==INT8OID));}
+/* Filter-only comparisons invoke the catalog-verified native operator. Unlike
+ * an INT2 index search key, RHS values are never narrowed to the source type. */
+static inline bool LakeAnnScalarArgumentType(Oid left,Oid right)
+{
+    return left==INT2OID?(right==INT2OID||right==INT4OID||right==INT8OID):
+        LakeScalarArgumentType(left,right);
+}
 static inline Oid LakeScalarFamily(Oid type,bool ustore=false)
 {
     /* Native pg_opfamily.h float_ops, B-tree1970 / UB-tree6970. */

@@ -214,7 +214,14 @@ int LakeBuildAnnFileIndexes(LakeInlineBinding* binding,const char* uuid,int colu
 /* Query results live in the caller's native candidate context. No SDK object
  * or C++ graph cache survives this preparation phase. */
 struct LakeAnnFilePositions {uint32 count;OgLakeAnnAddress* rows;bool covered;bool pq_used;};
-struct LakeFileAnnSelection {int files;LakeAnnFilePositions* positions;OgLakeAnnReader* reader;};
+struct LakeFileAnnSelection {
+    int files;
+    LakeAnnFilePositions* positions;
+    OgLakeAnnReader* reader;
+    LakeAnnFilterCounts filter_counts;
+};
+LakeAnnFilterCounts LakeAnnFileFilterCounts(const LakeFileAnnSelection* selection)
+{return selection?selection->filter_counts:LakeAnnFilterCounts{};}
 
 bool LakeAnnFileCovered(const LakeFileAnnSelection* selection,int file)
 {return selection&&file>=0&&file<selection->files&&selection->positions[file].covered;}
@@ -385,21 +392,24 @@ LakeFileAnnSelection* LakeSelectAnnFiles(LakeInlineBinding* binding,const char* 
             }
             LakeFileAnnCandidates* found=NULL;MemoryContext owner=CurrentMemoryContext;
             MemoryContext filterContext=NULL;LakeAnnFileMask mask={};
+            mask.probe_calls=&selection->filter_counts.in_probes;
+            bool post=filter&&filter->filter_mode==DISKANN_FILTER_POST;
             if(code==OG_LAKE_SDK_OK&&filter){
                 filterContext=AllocSetContextCreate(owner,"Lake ANN scalar file positions",ALLOCSET_DEFAULT_SIZES);
                 /* Source errors propagate; only errors in derived graph
                  * artifacts below are eligible for complete file fallback. */
-                if(!LakeFileReadAnnScalarMask(binding,f,version,filter,&mask,filterContext,prebound!=NULL))code=OG_LAKE_SDK_UNSUPPORTED;
+                if(!post&&!LakeFileReadAnnScalarMask(binding,f,version,filter,&mask,filterContext,prebound!=NULL))code=OG_LAKE_SDK_UNSUPPORTED;
+                else if(filter->filter_mode==DISKANN_FILTER_PRE)selection->filter_counts.pre_rows+=file->record_count;
             }
             if(code==OG_LAKE_SDK_OK){
                 PG_TRY();{
-                    if(filter&&mask.count==0)found=(LakeFileAnnCandidates*)palloc0(sizeof(LakeFileAnnCandidates));
+                    if(filter&&!post&&!mask.probe&&mask.count==0)found=(LakeFileAnnCandidates*)palloc0(sizeof(LakeFileAnnCandidates));
                     else {
                         if(!cached){
                             if(sharedPool)cached=LakeAnnSharedLoad(rescan,&cacheKey,selection->reader,artifactFormat==2?&pqInput:NULL,owner);
                             if(!cached&&rescan&&artifactFormat==2)cached=LakeAnnRescanLoad(rescan,&cacheKey,selection->reader,&pqInput);
                         }
-                        found=LakeSearchAnnFile(selection->reader,query,beam,filter?&mask:NULL,artifactFormat==2?&pqInput:NULL,cached);
+                        found=LakeSearchAnnFile(selection->reader,query,beam,filter&&!post?&mask:NULL,artifactFormat==2?&pqInput:NULL,cached);
                     }
                 }
                 PG_CATCH();{MemoryContextSwitchTo(owner);ErrorData* failure=CopyErrorData();int sqlstate=failure->sqlerrcode;
@@ -407,11 +417,42 @@ LakeFileAnnSelection* LakeSelectAnnFiles(LakeInlineBinding* binding,const char* 
                     FreeErrorData(failure);FlushErrorState();LakeAnnRescanInvalidate(rescan,cached,&cacheKey);cached=NULL;code=OG_LAKE_SDK_INVALID;}
                 PG_END_TRY();
             }
+            if(code==OG_LAKE_SDK_OK&&post&&found&&found->count){
+                /* Evaluate the projected scalar only for shortlisted physical
+                 * positions. A damaged graph or an underfilled shortlist
+                 * must trigger complete source reading before SQL LIMIT. */
+                MemoryContext previous=MemoryContextSwitchTo(filterContext);
+                Bitmapset* candidates=file->record_count?bms_make_singleton((int)file->record_count-1):NULL;
+                if(candidates)candidates=bms_del_member(candidates,(int)file->record_count-1);
+                for(uint32 i=0;i<found->count;++i){
+                    const OgLakeAnnAddress& address=found->rows[i].address;
+                    if(address.file_id!=fileId||address.row_position<0||address.row_position>=file->record_count||
+                       address.row_id<0||address.birth_snapshot<0){code=OG_LAKE_SDK_INVALID;break;}
+                    candidates=bms_add_member(candidates,(int)address.row_position);
+                }
+                MemoryContextSwitchTo(previous);
+                if(code==OG_LAKE_SDK_OK&&!LakeFileReadAnnScalarMask(binding,f,version,filter,&mask,filterContext,prebound!=NULL,candidates))
+                    code=OG_LAKE_SDK_UNSUPPORTED;
+                if(code==OG_LAKE_SDK_OK){
+                    selection->filter_counts.post_rows+=bms_num_members(candidates);
+                    uint32 accepted=0;
+                    for(uint32 i=0;i<found->count;++i){
+                        if(LakeAnnFileAdmits(&mask,(int)found->rows[i].address.row_position))
+                            found->rows[accepted++]=found->rows[i];
+                    }
+                    found->count=accepted;
+                }
+            }
+            bool allRowsRejected=filter&&!post&&!mask.probe&&mask.count==0;
             uint32 matched=mask.count;
             if(filterContext)MemoryContextDelete(filterContext);
             HOLD_INTERRUPTS();og_lake_ann_reader_close(&selection->reader);RESUME_INTERRUPTS();CHECK_FOR_INTERRUPTS();
             if(code==OG_LAKE_SDK_CANCELLED)LakeFileCheckStatus(code,&error);
-            if(code!=OG_LAKE_SDK_OK||!found){ereport(DEBUG1,(errmsg("lake file ANN artifact unavailable"),errdetail("file=%lld status=%d",(long long)fileId,code)));continue;}
+            if(code!=OG_LAKE_SDK_OK||!found){
+                if(found){if(found->rows)pfree(found->rows);pfree(found);}
+                ereport(DEBUG1,(errmsg("lake file ANN artifact unavailable"),errdetail("file=%lld status=%d",(long long)fileId,code)));
+                continue;
+            }
             struct LakeAnnRankedPos { OgLakeAnnAddress address; uint32 rank; };
             auto* ranked=(LakeAnnRankedPos*)palloc(sizeof(LakeAnnRankedPos)*Max(found->count,(uint32)1));
             bool valid=!found->budget_exhausted;
@@ -442,11 +483,12 @@ LakeFileAnnSelection* LakeSelectAnnFiles(LakeInlineBinding* binding,const char* 
             /* Native frozen/slave vertices can repeat an existing posting.
              * Only unique physical rows count toward the requested SQL K.
              * An empty, v2-qualified graph has no indexable source row. */
-            if(count<minimum&&spec.posting_count!=0&&(!filter||matched!=0))valid=false;
+            if(count<minimum&&!allRowsRejected&&
+               (spec.posting_count!=0||(filter&&filter->filter_mode!=DISKANN_FILTER_AUTO)))valid=false;
             ereport(DEBUG1,(errmsg("lake file ANN candidates"),errdetail("file=%lld nodes=%u visited=%u unique_rows=%u requested=%u usable=%d pq_used=%d",
                 (long long)fileId,spec.node_count,visited,count,minimum,valid?1:0,pqUsed?1:0)));
-            if(filter)ereport(DEBUG1,(errmsg("lake filtered ANN candidates"),errdetail("file=%lld scalar_matches=%u admitted_rows=%u usable=%d",
-                (long long)fileId,matched,count,valid?1:0)));
+            if(filter)ereport(DEBUG1,(errmsg("lake filtered ANN candidates"),errdetail("file=%lld mode=%d qualifying_mask_rows=%u admitted_rows=%u usable=%d",
+                (long long)fileId,filter->filter_mode,matched,count,valid?1:0)));
             if(valid){
                 uint32 keep=Min(count,emitLimit);
                 if(keep<count){
