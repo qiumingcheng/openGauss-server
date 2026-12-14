@@ -122,7 +122,7 @@ def main():
             both('DELETE FROM {table}');query(t.a,'ANALYZE biz.orders');query(t.b,'ANALYZE biz.reference')
             check('small all-deleted file+inline population is exactly zero',query(t.observer,"SELECT reltuples FROM pg_class WHERE oid='biz.orders'::regclass"),[(0.0,)])
             check('empty ANALYZE follows native heap old-statistic semantics',pgstats('orders'),pgstats('reference'))
-            plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN SELECT * FROM biz.orders'));check('empty analyzed CBO does not lift live count to file physical rows','Row Estimate: pg_class / ANALYZE visible file+inline estimate'in plan)
+            plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN (VERBOSE) SELECT * FROM biz.orders'));check('empty analyzed CBO does not lift live count to file physical rows','Row Estimate: pg_class / ANALYZE visible file+inline estimate'in plan)
         elif a.mode=='null_extremes':
             # Update row1 made one non-NULL value; preserve an all-NULL column
             # check after the history-bearing full-sample baseline.

@@ -81,7 +81,7 @@ def q_dicts(conn, sql, params=None):
 
 
 def explain_text(conn, sql, analyze=False):
-    opts = 'ANALYZE ON, COSTS ON' if analyze else 'COSTS ON'
+    opts = 'ANALYZE ON, VERBOSE, COSTS ON' if analyze else 'COSTS ON'
     return '\n'.join(r[0] for r in q(conn, f'EXPLAIN ({opts}) {sql}'))
 
 

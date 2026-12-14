@@ -535,11 +535,11 @@ def main():
                     'SELECT count(*) FROM og_lake_internal.index_coverage WHERE index_uuid=%s::uuid AND source_file_id=ANY(%s::bigint[]) AND active', (index_uuid, selected_ids)), 0)
                 check('index definition stays ACTIVE', scalar(case.observer,
                     'SELECT state FROM og_lake_internal.index_definition WHERE index_uuid=%s::uuid', (index_uuid,)), 'ACTIVE')
-                plan = '\n'.join(x[0] for x in query(case.a, 'EXPLAIN ANALYZE SELECT id,val FROM biz.orders WHERE id=3'))
+                plan = '\n'.join(x[0] for x in query(case.a, 'EXPLAIN (ANALYZE, VERBOSE) SELECT id,val FROM biz.orders WHERE id=3'))
                 r['before_rebuild_plan'] = plan
                 check('new uncovered file reports full fallback', ('Verified Scalar File Coverage: ' + str(len(retained_ids))) in plan and 'Complete File Fallback Inputs: 1' in plan)
                 query(case.a, 'SELECT og_lake.build_lake_index(%s::uuid)', (index_uuid,))
-                plan = '\n'.join(x[0] for x in query(case.a, 'EXPLAIN ANALYZE SELECT id,val FROM biz.orders WHERE id=3'))
+                plan = '\n'.join(x[0] for x in query(case.a, 'EXPLAIN (ANALYZE, VERBOSE) SELECT id,val FROM biz.orders WHERE id=3'))
                 r['after_rebuild_plan'] = plan
                 check('explicit scalar rebuild actually covers new file', 'Actual File Access: verified sorted Parquet candidates' in plan and ('Verified Scalar File Coverage: ' + str(len(after_files))) in plan)
             parity('committed rewrite and allowed old writer match ordinary heap')

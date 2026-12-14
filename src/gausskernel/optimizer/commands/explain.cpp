@@ -15,6 +15,7 @@
 #include "postgres.h"
 #include "executor/node/nodeAnnIndexscan.h"
 #include "access/datavec/diskann.h"
+#include "access/og_lake_explain.h"
 #include "knl/knl_variable.h"
 
 #include "access/tableam.h"
@@ -2211,6 +2212,8 @@ static void ExplainNode(
     char* pt_options = NULL;
     const char* pt_index_name = NULL;
     const char* pt_index_owner = NULL;
+    LakeExplainScanInfo lakeScan = {};
+    bool lake = false;
 
     if (is_pretty) {
         if (plan->plan_node_id == 0)
@@ -2243,6 +2246,15 @@ static void ExplainNode(
     /* Fetch plan node's plain text info */
     GetPlanNodePlainText(plan, &pname, &sname, &strategy, &operation, &pt_operation, &pt_options);
 
+    /* Keep the executor node type stable for structured-plan consumers. */
+    if (IsA(plan, ForeignScan) || IsA(plan, VecForeignScan)) {
+        lake = LakeGetExplainScanInfo((ForeignScanState*)planstate, &lakeScan);
+        if (lake && es->format == EXPLAIN_FORMAT_TEXT) {
+            pname = lakeScan.indexName == NULL ? pstrdup(lakeScan.method) :
+                psprintf("%s using %s", lakeScan.method, quote_identifier(lakeScan.indexName));
+        }
+    }
+
     ExplainOpenGroup("Plan", relationship ? NULL : "Plan", true, es);
 
     if (es->format == EXPLAIN_FORMAT_TEXT) {
@@ -2269,6 +2281,11 @@ static void ExplainNode(
         }
     } else {
         ExplainPropertyText("Node Type", sname, es);
+        if (lake) {
+            ExplainPropertyText("Lake Access Method", lakeScan.method, es);
+            if (lakeScan.indexName != NULL)
+                ExplainPropertyText("Index Name", lakeScan.indexName, es);
+        }
         if (strategy != NULL)
             ExplainPropertyText("Strategy", strategy, es);
         if (operation != NULL)
@@ -3104,10 +3121,20 @@ static void ExplainNode(
                 show_pushdown_flag = PUSHDOWN_PREDICATE_FLAG;
             }
 
-            show_scan_qual(plan->qual, show_predicate_flag, planstate, ancestors, es);
+            if (lake) {
+                show_scan_qual(lakeScan.indexCond, "Index Cond", planstate, ancestors, es);
+                show_scan_qual(lakeScan.orderBy, "Order By", planstate, ancestors, es);
+            }
+            show_scan_qual(lake ? lakeScan.filter : plan->qual, show_predicate_flag, planstate, ancestors, es);
             show_pushdown_qual(planstate, ancestors, es, show_pushdown_flag);
-            if (plan->qual)
-                show_instrumentation_count("Rows Removed by Filter", 1, planstate, es);
+            if (plan->qual) {
+                /* ExecScan checks the original qual, including the index key
+                 * on fallback files. It records one combined rejection count. */
+                const char* label = "Rows Removed by Filter";
+                if (lake && lakeScan.indexCond && es->format == EXPLAIN_FORMAT_TEXT)
+                    label = lakeScan.filter ? "Rows Removed by Filter or Index Recheck" : "Rows Removed by Index Recheck";
+                show_instrumentation_count(label, 1, planstate, es);
+            }
             if (es->wlm_statistics_plan_max_digit == NULL) {
                 show_foreignscan_info((ForeignScanState*)planstate, es);
             }

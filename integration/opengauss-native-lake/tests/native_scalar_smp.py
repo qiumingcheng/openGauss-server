@@ -171,7 +171,8 @@ def main():
         if state['participants']==0 and may_prune:
             text='\n'.join(x[0]for x in query(t.a,'EXPLAIN (COSTS OFF) '+statement.format(table='biz.orders'),args))
             (out/(label+'-pruned-plan.txt')).write_text(text+'\n')
-            check(label+' empty constant was pruned by ordinary optimizer',('Foreign Scan'not in text)and('Result'in text))
+            check(label+' empty constant was pruned by ordinary optimizer',
+                  'Result' in text and not any(name in text for name in ('Lake Seq Scan', 'Lake Index Scan', 'Foreign Scan')))
             r.setdefault('ordinary_constant_pruned_cases',[]).append(label)
         else:completed(label,state,mark,dop,covered,fallback)
         return state
@@ -222,7 +223,7 @@ def main():
         r['business_source_inputs']={str(p):sha256(p)for p in native_sources}
         check('actual complete source coverage recorded',len(native_sources),4)
         configure(t.a,4)
-        plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE,COSTS OFF) '+select('id=7').format(table='biz.orders')))
+        plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+select('id=7').format(table='biz.orders')))
         (out/'planned-stream.txt').write_text(plan+'\n');check('actual planned Stream scalar path','Stream'in plan and 'Lake SMP Planned DOP: 4'in plan and 'Planned File Access: scalar Parquet'in plan)
         for dop in [2,4]:
             state=capture('initial-dop'+str(dop),'id=7',dop)

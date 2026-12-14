@@ -55,7 +55,7 @@ def main():
         uuid=str(scalar(t.a,"SELECT og_lake.create_lake_index('biz.orders'::regclass,'ix_id'::name,%s::jsonb)",
                         (json.dumps({'version':1,'kind':'scalar','method':'btree','column':'id'}),)))
         query(t.a,'SELECT og_lake.build_lake_index(%s::uuid)',(uuid,))
-        plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN ANALYZE SELECT id,val FROM biz.orders WHERE id=7'))
+        plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE, VERBOSE) SELECT id,val FROM biz.orders WHERE id=7'))
         r['plan']=plan;check('baseline planner chooses native B-tree','Planned Inline Access: native B-tree'in plan)
         check('actual execution opened native IndexAM instead of scan fallback','Actual Inline Access: native B-tree'in plan)
 

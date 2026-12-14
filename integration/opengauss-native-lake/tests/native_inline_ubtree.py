@@ -93,7 +93,7 @@ def main():
                 query(conn,template.format(columns,sql.SQL('biz.orders'),sql.SQL(predicate),ordering)),
                 query(conn,template.format(columns,sql.SQL('biz.reference'),sql.SQL(predicate),ordering)))
         def plan(predicate=point,conn=admin,expect='native UB-tree'):
-            text='\n'.join(v[0]for v in query(conn,'EXPLAIN (ANALYZE TRUE,COSTS FALSE) SELECT * FROM biz.orders WHERE '+predicate))
+            text='\n'.join(v[0]for v in query(conn,'EXPLAIN (ANALYZE TRUE,VERBOSE,COSTS FALSE) SELECT * FROM biz.orders WHERE '+predicate))
             r.setdefault('actual_plans',[]).append(text);check('actual inline method '+expect,'Actual Inline Access: '+expect in text);return text
         before=int(scalar(observer,'SELECT max(snapshot_id) FROM lake_metadata.ducklake_snapshot'))
         uuid=str(scalar(admin,"SELECT og_lake.create_lake_index('biz.orders'::regclass,'ix_key',%s::jsonb)",
@@ -145,7 +145,7 @@ def main():
             statement='SELECT q.k,(SELECT min(o.val) FROM {} o WHERE o.id=q.k) FROM rescan_keys q ORDER BY q.k NULLS LAST'
             check('correlated UB-tree rescan equals heap for wide and NULL parameters',
                 query(admin,statement.format('biz.orders')),query(admin,statement.format('biz.reference')))
-            text='\n'.join(v[0]for v in query(admin,'EXPLAIN (ANALYZE TRUE,COSTS FALSE) '+statement.format('biz.orders')))
+            text='\n'.join(v[0]for v in query(admin,'EXPLAIN (ANALYZE TRUE,VERBOSE,COSTS FALSE) '+statement.format('biz.orders')))
             r.setdefault('actual_plans',[]).append(text)
             check('correlated subplan actually uses native UB-tree','Actual Inline Access: native UB-tree'in text)
             check('correlated subplan actually executes seven times','loops=7'in text)

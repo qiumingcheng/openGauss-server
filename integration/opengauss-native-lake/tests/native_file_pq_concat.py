@@ -108,7 +108,7 @@ def main():
             if owner_closes is not None:check(label+' actual owner/context cleanup',(s['owner'],s['context']),(owner_closes,0))
             check(label+' positive mode consumed',s['armed'],0)
             return s
-        plan='\n'.join(row[0]for row in query(c,'EXPLAIN(ANALYZE,COSTS OFF) '+statement,(q,)));(out/'actual-pq-plan.txt').write_text(plan+'\n')
+        plan='\n'.join(row[0]for row in query(c,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+statement,(q,)));(out/'actual-pq-plan.txt').write_text(plan+'\n')
         check('actual PQ path verified','Verified PQ File Coverage: 1'in plan and 'Verified ANN File Coverage: 1'in plan);r['runtime_executed']=True
         for mode,label in [(7,'direct Concat'),(8,'descendant Concat')]:
             stats(-1);stats(mode);returned(label);s=balance(label,2);check(label+' distances run after deleted source owners',s['distances']>0)

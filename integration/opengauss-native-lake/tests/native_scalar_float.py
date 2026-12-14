@@ -77,7 +77,7 @@ def main():
             sql='SELECT id,encode('+send+"(k),'hex'),note FROM {} WHERE "+predicate+' ORDER BY id'
             check(label or predicate,query(c,sql.format('biz.keys'),args),query(c,sql.format('biz.exact'),args))
         def plan(label,predicate='k=0'):
-            text='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,COSTS OFF) SELECT id,k FROM biz.keys WHERE '+predicate));(out/(label+'-plan.txt')).write_text(text+'\n');return text
+            text='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) SELECT id,k FROM biz.keys WHERE '+predicate));(out/(label+'-plan.txt')).write_text(text+'\n');return text
         text=plan('initial');check('actual native float IndexAM is used',('Actual Inline Access: native UB-tree'if a.storage=='ustore'else'Actual Inline Access: native B-tree')in text);check('actual encoded Parquet candidates are used','Verified Scalar File Coverage: 1'in text)
         for pred in ['k=0','k=-0.0::double precision','k<0','k<=0','k>0','k>=0','k>=1.00000006::double precision','1.00000006::double precision<k',"k='NaN'::double precision","k<'NaN'::double precision","k>'Infinity'::double precision","k='-Infinity'::double precision",'k IS NULL','k IS NOT NULL',"k=ANY(ARRAY['NaN'::double precision,-0.0::double precision,1.25::double precision,NULL])",'k=ANY(ARRAY[]::real[])','k=ANY(NULL::double precision[])','k=ANY(ARRAY[NULL]::double precision[])',"k<='1e-30'::double precision"]:equal(pred)
         query(c,'PREPARE float_key(double precision) AS SELECT id,encode('+send+"(k),'hex'),note FROM biz.keys WHERE k>=$1 ORDER BY id")

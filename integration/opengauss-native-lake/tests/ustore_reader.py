@@ -108,7 +108,7 @@ class UstoreCase(ModifyCase):
             statement = 'SELECT d.k,o.id,o.val FROM biz.ustore_driver d LEFT JOIN biz.orders o ON o.id>=d.k'
             plan = '\n'.join(row[0] for row in query(self.a, 'EXPLAIN ANALYZE ' + statement))
             self.result['actual_rescan_plan'] = plan
-            loops = [int(m.group(1)) for line in plan.splitlines() if 'Foreign Scan' in line
+            loops = [int(m.group(1)) for line in plan.splitlines() if 'Lake Seq Scan on ' in line or 'Foreign Scan on ' in line
                      for m in [re.search(r'loops=(\d+)', line)] if m]
             self.check('actual ForeignScan executes repeatedly, not a materialized cached result',
                        bool(loops) and max(loops) >= 4)

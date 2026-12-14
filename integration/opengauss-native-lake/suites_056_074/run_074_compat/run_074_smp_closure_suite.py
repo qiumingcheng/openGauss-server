@@ -90,7 +90,7 @@ def s(conn, sql, params=None):
 
 
 def explain_text(conn, sql, params=None):
-    return '\n'.join(r[0] for r in q(conn, 'EXPLAIN (ANALYZE, COSTS OFF) ' + sql, params))
+    return '\n'.join(r[0] for r in q(conn, 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) ' + sql, params))
 
 
 def set_smp_dop(conn, dop, force=True):

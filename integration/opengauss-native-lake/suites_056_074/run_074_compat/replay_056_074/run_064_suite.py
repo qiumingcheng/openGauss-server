@@ -89,7 +89,7 @@ def expect_error(conn, sql, expected_states=None, expected_substr=None, params=N
 
 
 def explain_lines(conn, sql, params=None):
-    rows = q(conn, 'EXPLAIN (ANALYZE, COSTS OFF) ' + sql, params)
+    rows = q(conn, 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) ' + sql, params)
     return '\n'.join(r[0] for r in rows)
 
 

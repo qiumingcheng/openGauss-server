@@ -595,16 +595,16 @@ def run_suite(args):
         q(cs, "PREPARE p_lookup(int4) AS SELECT id, v FROM biz.t_plan WHERE k = $1")
         for _ in range(6):
             assert q(cs, "EXECUTE p_lookup(42)") == [(42, 'v42')]
-        plan_before = '\n'.join(r[0] for r in q(cs, "EXPLAIN (ANALYZE, COSTS ON) EXECUTE p_lookup(42)"))
-        assert 'complete sdk scan' in plan_before.lower(), plan_before
+        plan_before = '\n'.join(r[0] for r in q(cs, "EXPLAIN (ANALYZE, VERBOSE, COSTS ON) EXECUTE p_lookup(42)"))
+        assert 'Actual File Access: complete SDK scan' in plan_before, plan_before
         c4 += 1
 
         # Create + Build index in cm -> cs must invalidate cached plan and replan to use index!
         idx_uuid = s(cm, """SELECT og_lake.create_lake_index('biz.t_plan'::regclass, 'idx_k'::name, '{"version":1,"kind":"scalar","method":"btree","column":"k"}'::jsonb)::text""")
         q(cm, "SELECT og_lake.build_lake_index(%s::uuid)", (idx_uuid,))
         assert q(cs, "EXECUTE p_lookup(42)") == [(42, 'v42')]
-        plan_indexed = '\n'.join(r[0] for r in q(cs, "EXPLAIN (ANALYZE, COSTS ON) EXECUTE p_lookup(42)"))
-        assert 'sorted' in plan_indexed.lower() or 'btree' in plan_indexed.lower() or 'index' in plan_indexed.lower(), plan_indexed
+        plan_indexed = '\n'.join(r[0] for r in q(cs, "EXPLAIN (ANALYZE, VERBOSE, COSTS ON) EXECUTE p_lookup(42)"))
+        assert 'Actual File Access: verified sorted Parquet candidates' in plan_indexed, plan_indexed
         q(cs, "SET enable_seqscan = on")
         c4 += 2
 

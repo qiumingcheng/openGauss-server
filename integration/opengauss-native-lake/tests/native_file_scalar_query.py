@@ -74,7 +74,7 @@ def main():
             got=query(conn,statement.format(table='biz.orders'),args);want=query(conn,statement.format(table='biz.reference'),args)
             check(label or 'complete heap differential '+predicate,got,want);return got
         def actual(predicate='id=7',conn=t.a,table='biz.orders'):
-            text='\n'.join(x[0]for x in query(conn,'EXPLAIN (ANALYZE TRUE,COSTS FALSE) SELECT id,val FROM '+table+' WHERE '+predicate))
+            text='\n'.join(x[0]for x in query(conn,'EXPLAIN (ANALYZE TRUE,VERBOSE,COSTS FALSE) SELECT id,val FROM '+table+' WHERE '+predicate))
             r.setdefault('actual_plans',[]).append(text)
             check('real executor uses verified file candidates','Actual File Access: verified sorted Parquet candidates'in text)
             check('candidate coverage is actually nonzero','Verified Scalar File Coverage: 0'not in text)
@@ -111,7 +111,7 @@ def main():
             lookup=directory/'page_lookup.parquet';preserved=directory/'page_lookup.parquet.owned-preserved'
             lookup.rename(preserved)
             try:
-                equal('id=7');text='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE TRUE,COSTS FALSE) SELECT * FROM biz.orders WHERE id=7'))
+                equal('id=7');text='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE TRUE,VERBOSE,COSTS FALSE) SELECT * FROM biz.orders WHERE id=7'))
                 check('missing index artifact falls back before output','Actual File Access: complete SDK scan'in text)
             finally:preserved.rename(lookup)
             actual();data=directory/'page_data.parquet';saved=data.read_bytes();data.write_bytes(saved[:-16])
@@ -123,7 +123,7 @@ def main():
                 byte=os.pread(fd,1,4);os.pwrite(fd,bytes([byte[0]^1]),4);os.fsync(fd);os.pwrite(fd,byte,4);os.fsync(fd)
                 os.utime(fd,ns=(st.st_atime_ns,st.st_mtime_ns))
             finally:os.close(fd)
-            equal('id=7');text='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE TRUE,COSTS FALSE) SELECT * FROM biz.orders WHERE id=7'))
+            equal('id=7');text='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE TRUE,VERBOSE,COSTS FALSE) SELECT * FROM biz.orders WHERE id=7'))
             check('changed source object identity disables stale coverage','Actual File Access: complete SDK scan'in text)
             build();actual();equal('id=7')
         elif a.mode=='rename':

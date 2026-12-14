@@ -202,7 +202,7 @@ def main():
         check('every source has multiple recorded row groups',scalar(t.observer,'SELECT min(row_group_count) FROM created_metadata.ducklake_data_file')>=2)
         for dop in [2,4]:
             state=capture('ordered-dop'+str(dop),statement,expected,dop,full_population=population)
-            plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE,COSTS OFF) '+statement));(out/('dop'+str(dop)+'-plan.txt')).write_text(plan+'\n')
+            plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+statement));(out/('dop'+str(dop)+'-plan.txt')).write_text(plan+'\n')
             check('real EXPLAIN Stream/'+str(dop),'Stream'in plan and 'Lake SMP Planned DOP: '+str(dop)in plan)
             filtered='SELECT id,val FROM biz.orders WHERE id>10 AND val IS NOT NULL ORDER BY id,val'
             capture('filter-dop'+str(dop),filtered,query(t.observer,filtered.replace('biz.orders','biz.exact')),dop,full_population=population)
@@ -363,7 +363,7 @@ def main():
         # but their global Sort/TopN must consume input. This separate query
         # proves genuine source early-stop and EXPLAIN-only startup behavior.
         configure(t.a,4);stats(-1)
-        early_plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN (COSTS OFF) SELECT id,val FROM biz.orders LIMIT 1'))
+        early_plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN (VERBOSE, COSTS OFF) SELECT id,val FROM biz.orders LIMIT 1'))
         (out/'unordered-limit-plan.txt').write_text(early_plan+'\n')
         check('unordered LIMIT planned real Stream','Stream'in early_plan and 'Lake SMP Planned DOP: 4'in early_plan)
         check('unordered LIMIT has no global Sort/TopN blocker',re.search(r'\b(Sort|TopN)\b',early_plan)is None)

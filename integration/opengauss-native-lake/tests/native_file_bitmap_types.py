@@ -186,7 +186,7 @@ def main():
 
         def plan(label):
             text = '\n'.join(row[0] for row in query(conn,
-                'EXPLAIN (ANALYZE TRUE,COSTS FALSE) SELECT id,k FROM biz.keys WHERE k=0::'
+                'EXPLAIN (ANALYZE TRUE,VERBOSE,COSTS FALSE) SELECT id,k FROM biz.keys WHERE k=0::'
                 + ('bigint' if args.type == 'bigint' else 'double precision')))
             path = out / (label + '-plan.txt')
             path.write_text(text + '\n')

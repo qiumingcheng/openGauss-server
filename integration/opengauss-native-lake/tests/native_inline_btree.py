@@ -100,7 +100,7 @@ def main():
 
         def reference():return query(t.observer,'SELECT id,val FROM biz.reference ORDER BY id NULLS LAST,val')
 
-        def plan(statement,connection=conn,args=None):return '\n'.join(x[0]for x in query(connection,'EXPLAIN '+statement,args))
+        def plan(statement,connection=conn,args=None):return '\n'.join(x[0]for x in query(connection,'EXPLAIN (VERBOSE) '+statement,args))
 
         def assert_index(statement,connection=conn,args=None):
             text=plan(statement,connection,args);r.setdefault('plans',[]).append(text)

@@ -98,7 +98,7 @@ def execute(t):
         query(t.a,'PREPARE read_file(integer) AS SELECT id,val FROM biz.orders WHERE id>=$1 ORDER BY id')
         for limit in (1,2,3,4):t.check('prepared file scan '+str(limit),query(t.a,'EXECUTE read_file('+str(limit)+')'),[row for row in t.expected if row[0]>=limit])
         query(t.a,'DEALLOCATE read_file')
-        plan='\n'.join(row[0] for row in query(t.a,'EXPLAIN (ANALYZE,COSTS OFF) SELECT id,val FROM biz.orders'))
+        plan='\n'.join(row[0] for row in query(t.a,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) SELECT id,val FROM biz.orders'))
         (t.args.output.parent/'file-plan.txt').write_text(plan+'\n')
         t.check('native executor plan contains local file input count','Local File Inputs' in plan,True)
         t.check('file input has no external executor','DuckDB' in plan,False)

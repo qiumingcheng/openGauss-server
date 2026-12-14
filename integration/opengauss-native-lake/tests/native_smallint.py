@@ -368,13 +368,13 @@ def main():
                            '0A000', (json.dumps(dict(version=1, kind='scalar', method=method, column='val')),))
                 query(case.a, 'SET enable_vector_engine=on')
                 query(case.a, "SET try_vector_engine_strategy='force'")
-                plan = '\n'.join(x[0] for x in query(case.a, 'EXPLAIN ANALYZE SELECT id,val FROM biz.orders'))
+                plan = '\n'.join(x[0] for x in query(case.a, 'EXPLAIN (ANALYZE, VERBOSE) SELECT id,val FROM biz.orders'))
                 (out / 'smallint-vec-refusal-plan.txt').write_text(plan + '\n')
                 check('unqualified SMALLINT Vec stays ordinary row ForeignScan', 'Lake Batch Delivery: row ForeignScan' in plan)
                 query(case.a, 'SET enable_vector_engine=off')
                 query(case.a, 'SET enable_lake_smp=on')
                 query(case.a, 'SET query_dop=1004')
-                plan = '\n'.join(x[0] for x in query(case.a, 'EXPLAIN ANALYZE SELECT id,val FROM biz.orders'))
+                plan = '\n'.join(x[0] for x in query(case.a, 'EXPLAIN (ANALYZE, VERBOSE) SELECT id,val FROM biz.orders'))
                 (out / 'smallint-smp-refusal-plan.txt').write_text(plan + '\n')
                 # LakeStreamExplain emits Planned DOP only for dop>1. The
                 # serial branch has its own explicit marker; require it and

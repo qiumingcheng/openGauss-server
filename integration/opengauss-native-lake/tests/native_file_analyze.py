@@ -433,7 +433,7 @@ def main():
         check('host visible population uses sample inclusion probability', abs(float(relstats()[0]) - estimated) <= max(.01, estimated * 1e-6))
         check('business statistics have both actual columns', len(stats('orders')), 2)
         check('ordinary host all-visible-page semantics remain zero', relstats()[2], 0)
-        plan = '\n'.join(row[0] for row in query(case.a, 'EXPLAIN SELECT * FROM biz.orders WHERE val=1'))
+        plan = '\n'.join(row[0] for row in query(case.a, 'EXPLAIN (VERBOSE) SELECT * FROM biz.orders WHERE val=1'))
         result['actual_plan'] = plan
         check('optimizer consumes analyzed visible baseline', 'Row Estimate: pg_class / ANALYZE visible file+inline estimate' in plan)
         check('ANALYZE does not publish DuckLake metadata', case.protocol(), before)

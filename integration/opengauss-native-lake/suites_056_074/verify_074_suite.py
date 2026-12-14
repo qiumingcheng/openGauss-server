@@ -209,7 +209,7 @@ def run_ann_suite(profile: str, dims=(32, 128, 384, 768, 1536), index_timeout_ms
             build_fixture_index(cur, tiny_u, index_timeout_ms)
             q0 = '[' + ','.join(f'{x:.4f}' for x in rng.normal(size=32)) + ']'
             cur.execute('SET enable_seqscan=on; SET enable_lake_ann=on')
-            cur.execute(f"EXPLAIN (COSTS ON) SELECT id FROM biz.tiny WHERE v IS NOT NULL ORDER BY v <-> '{q0}'::vector(32) LIMIT 10")
+            cur.execute(f"EXPLAIN (VERBOSE, COSTS ON) SELECT id FROM biz.tiny WHERE v IS NOT NULL ORDER BY v <-> '{q0}'::vector(32) LIMIT 10")
             tiny_plan = '\n'.join(r[0] for r in cur.fetchall())
             print('Tiny 100-row EXPLAIN:\n' + tiny_plan, flush=True)
             assert 'Verified ANN File Coverage' not in tiny_plan and 'Verified PQ File Coverage' not in tiny_plan, f'Tiny 100-row unexpectedly used ANN!\n{tiny_plan}'
@@ -296,10 +296,10 @@ def run_ann_suite(profile: str, dims=(32, 128, 384, 768, 1536), index_timeout_ms
                     return ids, (time.monotonic() - started) * 1000
 
                 cur.execute('SET enable_lake_ann=on; SET enable_seqscan=on')
-                cur.execute(f"EXPLAIN (ANALYZE, COSTS ON) SELECT id FROM {tname} WHERE {where_base} ORDER BY v {op} '{qlits[0]}'::vector({dim}) LIMIT 10")
+                cur.execute(f"EXPLAIN (ANALYZE, VERBOSE, COSTS ON) SELECT id FROM {tname} WHERE {where_base} ORDER BY v {op} '{qlits[0]}'::vector({dim}) LIMIT 10")
                 nat_plan = '\n'.join(r[0] for r in cur.fetchall())
                 assert 'Verified PQ File Coverage: 4' in nat_plan or 'Verified ANN File Coverage: 4' in nat_plan, f'Natural ANN not chosen for {tname}!\n{nat_plan}'
-                cur.execute(f"EXPLAIN (ANALYZE, COSTS OFF) SELECT id FROM {tname} WHERE {where_base} AND tag=7 ORDER BY v {op} '{qlits[0]}'::vector({dim}) LIMIT 10")
+                cur.execute(f"EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) SELECT id FROM {tname} WHERE {where_base} AND tag=7 ORDER BY v {op} '{qlits[0]}'::vector({dim}) LIMIT 10")
                 flt_plan = '\n'.join(r[0] for r in cur.fetchall())
                 assert 'Verified PQ File Coverage: 4' in flt_plan or 'Verified ANN File Coverage: 4' in flt_plan, f'Filtered ANN not active:\n{flt_plan}'
 
@@ -367,7 +367,7 @@ def run_ann_suite(profile: str, dims=(32, 128, 384, 768, 1536), index_timeout_ms
             ip_lits = ['[' + ','.join(f'{x:.5f}' for x in q) + ']' for q in ip_q]
             ip_truth = [set(int(x) for x in np.argsort(-(ip_vecs @ q))[:10]) for q in ip_q]
             cur.execute('SET enable_lake_ann=on; SET enable_seqscan=on')
-            cur.execute(f"EXPLAIN (ANALYZE, COSTS ON) SELECT id FROM biz.t_ip_128 WHERE v IS NOT NULL ORDER BY v <#> '{ip_lits[0]}'::vector(128) LIMIT 10")
+            cur.execute(f"EXPLAIN (ANALYZE, VERBOSE, COSTS ON) SELECT id FROM biz.t_ip_128 WHERE v IS NOT NULL ORDER BY v <#> '{ip_lits[0]}'::vector(128) LIMIT 10")
             ip_plan = '\n'.join(r[0] for r in cur.fetchall())
             assert 'Verified ANN File Coverage: 1' in ip_plan, f'Raw IP ANN not chosen naturally!\n{ip_plan}'
             ip_recalls = []

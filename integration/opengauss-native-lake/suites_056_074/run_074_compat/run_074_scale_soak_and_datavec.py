@@ -131,7 +131,7 @@ def s(conn, stmt, args=None):
 
 
 def explain_lines(conn, stmt):
-    return [r[0] for r in q(conn, 'EXPLAIN (ANALYZE, COSTS OFF) ' + stmt)]
+    return [r[0] for r in q(conn, 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) ' + stmt)]
 
 
 def md5_role_pw(password: str, role: str) -> str:

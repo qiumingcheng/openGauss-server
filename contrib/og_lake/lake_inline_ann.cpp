@@ -535,7 +535,7 @@ static void LakeAddInlineAnnInput(PlannerInfo* root,RelOptInfo* relation,Oid rel
     Oid types[3]={UUIDOID,INT8OID,TEXTOID};const char* metrics[]={"l2","ip","cosine"};
     Datum args[3]={DirectFunctionCall1(uuid_in,CStringGetDatum(binding->binding_id)),
         Int64GetDatum(binding->columns[var->varattno-1].column_id),CStringGetTextDatum(metrics[metric-1])};
-    LakeMetaRows* definitions=LakeMetadataQuery("SELECT index_uuid::text,inline_index_oid,COALESCE(definition->>'pq','false')::boolean FROM og_lake_internal.index_definition "
+    LakeMetaRows* definitions=LakeMetadataQuery("SELECT index_uuid::text,inline_index_oid,COALESCE(definition->>'pq','false')::boolean,index_name::text FROM og_lake_internal.index_definition "
         "WHERE binding_id=$1 AND state='ACTIVE' AND type_oid=8305 AND definition->>'kind'='vector' AND column_id=$2 "
         "AND definition->>'metric'=$3 ORDER BY index_uuid LIMIT 65",3,types,args,NULL,snapshot,true,SPI_OK_SELECT);
     if(definitions->count>64)return;
@@ -578,7 +578,10 @@ static void LakeAddInlineAnnInput(PlannerInfo* root,RelOptInfo* relation,Oid rel
             LakeCostResult priced=LakeCostFinish(costLedger,inlineIo);
             cost=priced.total;pathStartup=priced.startup;
         }
-        List* data=list_make3(makeString(pstrdup(uuid)),makeInteger((int)indexOid),makeInteger(var->varattno));
+        List* display = list_make3(makeString(LakeMetadataText(definitions, i, 4)),
+            makeInteger(coveredFiles), makeInteger(binding->file_count));
+        List* identity = list_make2(makeString(pstrdup(uuid)), display);
+        List* data=list_make3(identity,makeInteger((int)indexOid),makeInteger(var->varattno));
         data=lappend(data,makeInteger((int)distance->opno));data=lappend(data,makeInteger((int)VECTOROID));
         data=lappend(data,makeInteger(10+metric));data=lappend(data,copyObject(argument));data=lappend(data,makeInteger((int)k));
         int route=requestedMode;
@@ -648,7 +651,7 @@ static void LakeAddInlineAnnInput(PlannerInfo* root,RelOptInfo* relation,Oid rel
                 double share=Max(1.0/dop,Max(lane[0],lane[1])/physical);
                 parallelCost=startup+Max(0.0,cost-startup)*share+u_sess->opt_cxt.smp_thread_cost*(dop-1);
             }
-            List* parallelData=list_make3(makeString(pstrdup(uuid)),makeInteger((int)InvalidOid),makeInteger(var->varattno));
+            List* parallelData=list_make3(copyObject(identity),makeInteger((int)InvalidOid),makeInteger(var->varattno));
             parallelData=lappend(parallelData,makeInteger((int)distance->opno));parallelData=lappend(parallelData,makeInteger((int)VECTOROID));
             parallelData=lappend(parallelData,makeInteger(10+metric));parallelData=lappend(parallelData,copyObject(argument));parallelData=lappend(parallelData,makeInteger((int)k));
             if(filter!=NIL){

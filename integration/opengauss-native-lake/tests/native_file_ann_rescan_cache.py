@@ -146,7 +146,7 @@ def main():
     def plan(label, statement, values=None, analyze=True):
         nonlocal latest_plan_notices
         notices.clear()
-        prefix = 'EXPLAIN (ANALYZE,COSTS OFF) ' if analyze else 'EXPLAIN (COSTS OFF) '
+        prefix = 'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) ' if analyze else 'EXPLAIN (VERBOSE,COSTS OFF) '
         text = '\n'.join(row[0] for row in query(connection, prefix + statement, values))
         path = out / (label + '-plan.txt')
         path.write_text(text + '\n')

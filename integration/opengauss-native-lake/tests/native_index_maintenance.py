@@ -194,14 +194,14 @@ def main():
             got = query(observer, q.format(target))
             want = query(observer, q.format('biz.exact'))
             check(label + ' original-vector SQL rerank', got, want)
-            text = '\n'.join(x[0] for x in query(observer, 'EXPLAIN (ANALYZE,COSTS OFF) ' + q.format(target)))
+            text = '\n'.join(x[0] for x in query(observer, 'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) ' + q.format(target)))
             (out / (label.replace(' ', '-') + '-plan.txt')).write_text(text + '\n')
             check(label + ' actual verified graph coverage', 'Verified ANN File Coverage: 1' in text)
         else:
             query(observer, 'SET enable_seqscan=off')
             q = 'SELECT id,note FROM {} WHERE id>=3 ORDER BY id'
             check(label + ' scalar predicate exact SQL', query(observer, q.format(target)), query(observer, q.format('biz.exact')))
-            text = '\n'.join(x[0] for x in query(observer, 'EXPLAIN (ANALYZE,COSTS OFF) ' + q.format(target)))
+            text = '\n'.join(x[0] for x in query(observer, 'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) ' + q.format(target)))
             (out / (label.replace(' ', '-') + '-plan.txt')).write_text(text + '\n')
             check(label + ' actual verified scalar file coverage', 'Verified Scalar File Coverage: 1' in text)
 

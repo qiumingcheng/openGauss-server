@@ -77,14 +77,14 @@ def main():
         for label,predicate in cases:
             args=('[2,2.25,.04]',);limit=3 if label=='signed zero'else 1;q=sql('biz.vectors',predicate,limit=limit)
             check(label+' original tuple and native distance',query(c,q,args),query(c,sql('biz.exact',predicate,limit=limit),args))
-            plan='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,COSTS OFF) '+q,args));(out/(label.replace(' ','-')+'-plan.txt')).write_text(plan+'\n')
+            plan='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+q,args));(out/(label.replace(' ','-')+'-plan.txt')).write_text(plan+'\n')
             check(label+' actually executes verified file mask','ANN Scalar Filter:'in plan and'Verified ANN File Coverage: 1'in plan)
             check(label+' inline remains complete','Actual Inline Access: TableAM sequential'in plan)
         query(c,'SET plan_cache_mode=force_generic_plan');query(c,'PREPARE float_mask(vector,double precision) AS '+sql('biz.vectors','score<$2','$1'))
         for value in [1.0000001,float('nan'),float('inf'),float('-inf'),None,0.0]:
             args=('[9,2.25,.81]',value)
             check('generic scalar boundary '+str(value),query(c,'EXECUTE float_mask(%s,%s)',args),query(c,sql('biz.exact','score<%s'),args))
-        plan='\n'.join(x[0]for x in query(c,"EXPLAIN (ANALYZE,COSTS OFF) EXECUTE float_mask('[9,2.25,.81]',1.0000001)"));(out/'generic-plan.txt').write_text(plan+'\n')
+        plan='\n'.join(x[0]for x in query(c,"EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) EXECUTE float_mask('[9,2.25,.81]',1.0000001)"));(out/'generic-plan.txt').write_text(plan+'\n')
         check('actual generic scalar Param and file mask','$2'in plan and'ANN Scalar Filter:'in plan and'Verified ANN File Coverage: 1'in plan)
         query(c,'DEALLOCATE float_mask')
         check('original complete population retained',scalar(c,'SELECT count(*) FROM biz.vectors'),34)

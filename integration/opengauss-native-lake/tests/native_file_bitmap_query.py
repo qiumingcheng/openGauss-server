@@ -173,7 +173,7 @@ def main():
 
         def plan(label, predicate='id=7'):
             text = '\n'.join(row[0] for row in query(conn,
-                'EXPLAIN (ANALYZE TRUE,COSTS FALSE) SELECT id,val FROM biz.orders WHERE ' + predicate))
+                'EXPLAIN (ANALYZE TRUE,VERBOSE,COSTS FALSE) SELECT id,val FROM biz.orders WHERE ' + predicate))
             path = out / (label + '-plan.txt')
             path.write_text(text + '\n')
             result.setdefault('actual_plans', []).append(dict(label=label, path=str(path), text=text))

@@ -227,10 +227,11 @@ def commands(t):
                 # This host can keep a ForeignScan below a false one-time gate.
                 # Constraint exclusion of contradictory column bounds instead
                 # exercises the leaf dummy Result with no locator-producing scan.
+                has_scan = any(name in plan for name in ('Lake Seq Scan', 'Lake Index Scan', 'Foreign Scan'))
                 if exclusion=='on' and predicate!='false':
                     t.check(label+' really uses a leaf dummy Result',
-                            'Result' in plan and 'Foreign Scan' not in plan)
-                if predicate=='false' and 'Foreign Scan' in plan:
+                            'Result' in plan and not has_scan)
+                if predicate=='false' and has_scan:
                     t.check(label+' gated ForeignScan is never executed','never executed' in plan)
                 t.check(label+' returns no rows and never executes the marker',query(t.a,statement),[])
     query(t.a,'RESET constraint_exclusion')

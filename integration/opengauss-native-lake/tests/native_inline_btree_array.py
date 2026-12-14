@@ -67,7 +67,7 @@ def main():
             check(label,query(t.a,statement,(array,)),query(t.a,statement.replace('biz.orders','biz.reference'),(array,)))
 
         def indexed(label,statement,args=None):
-            text='\n'.join(x[0]for x in query(t.a,'EXPLAIN ANALYZE '+statement,args));r['plans'].append(text)
+            text='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE, VERBOSE) '+statement,args));r['plans'].append(text)
             check(label+' planned native B-tree','Planned Inline Access: native B-tree'in text)
             check(label+' actual native IndexAM','Actual Inline Access: native B-tree'in text)
 

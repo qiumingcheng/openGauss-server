@@ -83,7 +83,7 @@ def s(conn, sql, params=None):
 
 
 def explain_text(conn, sql, analyze=True, params=None):
-    prefix = 'EXPLAIN (ANALYZE, COSTS OFF) ' if analyze else 'EXPLAIN (COSTS OFF) '
+    prefix = 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) ' if analyze else 'EXPLAIN (VERBOSE, COSTS OFF) '
     return '\n'.join(r[0] for r in q(conn, prefix + sql, params))
 
 

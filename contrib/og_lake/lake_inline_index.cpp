@@ -483,7 +483,7 @@ void LakeAddInlineIndexPaths(PlannerInfo* root,RelOptInfo* relation,Oid relation
     }
     Oid type=UUIDOID;Datum arg=DirectFunctionCall1(uuid_in,CStringGetDatum(binding->binding_id));
     LakeMetaRows* definitions=LakeMetadataQuery("SELECT index_uuid::text,column_id,type_oid,inline_index_oid,"
-        "COALESCE(definition->>'kind',''),COALESCE(definition->>'method','') FROM "
+        "COALESCE(definition->>'kind',''),COALESCE(definition->>'method',''),index_name::text FROM "
         "og_lake_internal.index_definition WHERE binding_id=$1 AND state='ACTIVE' "
         "ORDER BY index_uuid LIMIT 65",1,&type,&arg,NULL,snapshot,true,SPI_OK_SELECT);
     if(definitions->count>64)return; /* Bounded planning; full scan remains complete. */
@@ -591,7 +591,11 @@ void LakeAddInlineIndexPaths(PlannerInfo* root,RelOptInfo* relation,Oid relation
                 LakeCostResult priced=LakeCostFinish(clauseLedger,indexIo);
                 cost=priced.total;pathStartup=priced.startup;
             }
-            List* data=list_make3(makeString(pstrdup(uuid)),makeInteger((int)indexOid),makeInteger(column+1));
+            /* Keep the business name even for a file-only path with no local index OID. */
+            List* display = list_make3(makeString(LakeMetadataText(definitions, d, 7)),
+                makeInteger(coveredFiles), makeInteger(binding->file_count));
+            List* identity = list_make2(makeString(pstrdup(uuid)), display);
+            List* data=list_make3(identity,makeInteger((int)indexOid),makeInteger(column+1));
             data=lappend(data,makeInteger((int)op));data=lappend(data,makeInteger((int)keyType));
             data=lappend(data,makeInteger(nullMode));data=lappend(data,copyObject(right));
             add_path(root,relation,(Path*)create_foreignscan_path(root,relation,pathStartup,cost,NIL,NULL,NULL,data,1));

@@ -350,12 +350,12 @@ def main():
    expected=[(1,20,101),(3,10,300),(4,20,400),(5,10,500)]
    query(t.a,'SET enable_lake_smp=on');query(t.a,'SET query_dop=1004')
    statement='SELECT id,p,val FROM biz.orders ORDER BY id'
-   plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN ANALYZE '+statement));(out/'partition-smp-serial-plan.txt').write_text(plan+'\n')
+   plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE, VERBOSE) '+statement));(out/'partition-smp-serial-plan.txt').write_text(plan+'\n')
    check('partitioned two-file plus inline scan stays explicit serial',
      'Lake SMP: serial path;'in plan and 'Lake SMP Planned DOP:'not in plan and 'Stream'not in plan)
    check('serial partitioned scan retains every original value',query(t.a,statement),expected)
    session(t.a);query(t.a,'SET enable_vector_engine=on');query(t.a,"SET try_vector_engine_strategy='force'")
-   plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN ANALYZE '+statement));(out/'partition-vec-row-plan.txt').write_text(plan+'\n')
+   plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE, VERBOSE) '+statement));(out/'partition-vec-row-plan.txt').write_text(plan+'\n')
    check('partitioned table retains ordinary row delivery',
      'Lake Batch Delivery: row ForeignScan'in plan and 'VecForeignScan'not in plan and 'Vector Foreign Scan'not in plan)
    check('row fallback keeps exact values and NULL semantics',query(t.a,statement),expected)

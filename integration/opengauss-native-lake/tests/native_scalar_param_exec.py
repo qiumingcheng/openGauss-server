@@ -141,7 +141,10 @@ def execute(args):
         check(label+' actual foreign iterations',scan.get('Actual Loops'),loops)
         check(label+' real numeric candidate path','scalar Parquet'in scan['Planned File Access'])
         check(label+' no ANN path','ANN Semantics'in scan,False)
-        check(label+' original correlated SQL predicate retained',('q.'+('key4'if column=='id'else'key8'))in scan.get('Filter','')or'$'in scan.get('Filter',''))
+        # Legacy plans expose every predicate under Filter. The selected
+        # correlated lookup key is now identified separately as Index Cond.
+        predicate=scan.get('Index Cond' if 'Lake Access Method' in scan else 'Filter','')
+        check(label+' original correlated SQL predicate retained',('q.'+('key4'if column=='id'else'key8'))in predicate or '$'in predicate)
         check(label+' actual verified scalar files',scan['Verified Scalar File Coverage'],2 if loops else 0)
         check(label+' actual bitmap file backend',scan['Verified Bitmap File Coverage'],2 if loops and args.method=='bitmap'else 0)
         if loops:check(label+' native inline B-tree backend',scan['Actual Inline Access'],'native B-tree')

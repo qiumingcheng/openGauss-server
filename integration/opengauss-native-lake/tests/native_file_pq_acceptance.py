@@ -181,7 +181,7 @@ def main():
                 check(label+' returned original row and exact Native SQL distance/'+str(row[0]),[row],expected)
             return actual
         def plan(label,want_pq=a.sources,want_ann=a.sources):
-            text='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,COSTS OFF) '+statement,(q,)));(out/(label+'-plan.txt')).write_text(text+'\n')
+            text='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+statement,(q,)));(out/(label+'-plan.txt')).write_text(text+'\n')
             def count(name):
                 m=re.search(re.escape(name)+r': (\d+)',text);return int(m.group(1))if m else-1
             check(label+' actual verified PQ file coverage',count('Verified PQ File Coverage'),want_pq)

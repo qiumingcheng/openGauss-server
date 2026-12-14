@@ -44,7 +44,7 @@ def guard_cases(t,c,uuid,spec,metric,check,equivalent,statement,out):
     for name,sql in patterns:
         sql=sql.replace('LIMIT100','LIMIT 100');actual=sql.format(table='biz.vectors');reference=sql.format(table='biz.exact')
         check(name+' complete rows',canonical(query(c,actual)),canonical(query(c,reference)))
-        plan='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,COSTS OFF) '+actual))
+        plan='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+actual))
         check(name+' full scan admission','ANN Semantics:'not in plan and'Planned Inline Access: TableAM sequential'in plan)
     query(c,'PREPARE guarded_ann(vector) AS '+statement('biz.vectors',True))
     for i in range(7):query(c,"EXECUTE guarded_ann('[5,3,7]')")
@@ -96,7 +96,7 @@ def permission_cases(t,c,uuid,spec,metric,check,equivalent,statement,out):
     check('ordinary owner ANN values',query(ordinary,statement('biz.owned_ann'),('[5,3,7]','[5,3,7]')),want)
     check('SELECT grantee ANN values',query(read,statement('biz.owned_ann'),('[5,3,7]','[5,3,7]')),want)
     for name,conn in [('owner',ordinary),('SELECT grantee',read)]:
-        plan='\n'.join(x[0]for x in query(conn,'EXPLAIN (ANALYZE,COSTS OFF) '+statement('biz.owned_ann'),('[5,3,7]','[5,3,7]')))
+        plan='\n'.join(x[0]for x in query(conn,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+statement('biz.owned_ann'),('[5,3,7]','[5,3,7]')))
         check(name+' actually uses ANN','Actual Inline Access: native DiskANN approximate candidates'in plan)
     def denied(name,conn,sql,params=None):
         try:query(conn,sql,params)
@@ -171,7 +171,7 @@ def main():
             check(name+' visible original values',all(x[:3]==reference[x[0]]for x in got))
             return got
         equivalent('initial ANN candidates')
-        plan='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,COSTS OFF) '+statement('biz.vectors'),('[5,3,7]','[5,3,7]')))
+        plan='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+statement('biz.vectors'),('[5,3,7]','[5,3,7]')))
         (out/'initial-plan.txt').write_text(plan+'\n');check('actual lake query uses native DiskANN','Actual Inline Access: native DiskANN approximate candidates'in plan)
         check('SQL distance is sorted by native executor','Sort'in plan and'ANN Semantics:'in plan)
         if a.mode!='core':
@@ -225,7 +225,7 @@ def main():
             build_horizon=scalar(t.observer,'SELECT registered_snapshot FROM og_lake_internal.index_definition WHERE index_uuid=%s::uuid',(late,))
             check('usable backend horizon advances after late build',build_horizon>original_horizon)
             check('pre-build reader keeps original values',rows(conn=t.b),before_late_build)
-            old_plan='\n'.join(x[0]for x in query(t.b,'EXPLAIN (ANALYZE,COSTS OFF) '+statement('biz.vectors'),('[5,3,7]','[5,3,7]')))
+            old_plan='\n'.join(x[0]for x in query(t.b,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+statement('biz.vectors'),('[5,3,7]','[5,3,7]')))
             (out/'old-build-horizon-plan.txt').write_text(old_plan+'\n')
             check('pre-build snapshot uses full native scan','Actual Inline Access: TableAM sequential'in old_plan)
             query(t.b,'COMMIT');equivalent('current reader after empty-carrier build')

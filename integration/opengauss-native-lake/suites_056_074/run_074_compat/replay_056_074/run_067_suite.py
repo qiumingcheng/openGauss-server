@@ -82,7 +82,7 @@ def q_dicts(conn, sql, params=None):
 
 
 def explain_analyze_text(conn, sql):
-    return '\n'.join(r[0] for r in q(conn, f'EXPLAIN (ANALYZE, COSTS ON) {sql}'))
+    return '\n'.join(r[0] for r in q(conn, f'EXPLAIN (ANALYZE, VERBOSE, COSTS ON) {sql}'))
 
 
 def setup_catalog(conn, role_name, cat_name, cat_dir, idx_dir):

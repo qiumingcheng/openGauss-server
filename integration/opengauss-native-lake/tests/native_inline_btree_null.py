@@ -65,7 +65,7 @@ def main():
                             (table,json.dumps({'version':1,'kind':'scalar','method':'btree','column':'id'}))))
             query(t.a,'SELECT og_lake.build_lake_index(%s::uuid)',(uuid,))
             predicate='id IS NOT NULL' if mostly_null else 'id IS NULL'
-            plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN ANALYZE SELECT id,val FROM '+table+' WHERE '+predicate))
+            plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE, VERBOSE) SELECT id,val FROM '+table+' WHERE '+predicate))
             r['plans'].append(plan)
             check(name+' null predicate planned native B-tree','Planned Inline Access: native B-tree'in plan)
             check(name+' null predicate actual native IndexAM','Actual Inline Access: native B-tree'in plan)
@@ -76,7 +76,7 @@ def main():
             query(t.a,'CREATE TABLE biz.rescan_values(v integer)')
             query(t.a,'INSERT INTO biz.rescan_values VALUES(91),(92),(94),(91)')
             statement='SELECT q.v,(SELECT count(*) FROM '+table+' o WHERE o.id IS NULL AND o.val>=q.v) FROM biz.rescan_values q ORDER BY q.v'
-            plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN ANALYZE '+statement));r['plans'].append(plan)
+            plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN (ANALYZE, VERBOSE) '+statement));r['plans'].append(plan)
             check('correlated null key really uses native IndexAM','Actual Inline Access: native B-tree'in plan)
             check('correlated NULL scan reopens correctly on changing outer filters',query(t.a,statement),query(t.a,statement.replace(table,heap)))
             query(t.a,'PREPARE fixed_null AS SELECT id,val FROM '+table+' WHERE id IS NULL ORDER BY val')

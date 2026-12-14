@@ -173,7 +173,7 @@ def main():
         row_scan_ms, row_res = time_query(cm, scan_sql)
         q(cm, "SET enable_vector_engine = on")
         q(cm, "SET try_vector_engine_strategy = 'force'")
-        exp_vec = '\n'.join(r[0] for r in q(cm, 'EXPLAIN (COSTS OFF) ' + scan_sql))
+        exp_vec = '\n'.join(r[0] for r in q(cm, 'EXPLAIN (VERBOSE, COSTS OFF) ' + scan_sql))
         assert 'Vector' in exp_vec or 'Vec' in exp_vec, exp_vec
         vec_scan_ms, vec_res = time_query(cm, scan_sql)
         q(cm, "SET try_vector_engine_strategy = 'off'")
@@ -237,7 +237,7 @@ def main():
             else:
                 assert res == ref_smp_res, (dop, res, ref_smp_res)
             if dop > 1:
-                exp = '\n'.join(r[0] for r in q(cm, 'EXPLAIN (ANALYZE, COSTS OFF) ' + smp_sql))
+                exp = '\n'.join(r[0] for r in q(cm, 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) ' + smp_sql))
                 assert f'Lake SMP Planned DOP: {dop}' in exp, (dop, exp)
             smp_timings[f'dop{dop}_ms'] = ms
         smp_timings['speedup_dop2'] = round(smp_timings['dop1_ms'] / smp_timings['dop2_ms'], 3)
@@ -253,7 +253,7 @@ def main():
             q(cm, f"SET enable_force_smp = {'on' if dop > 1 else 'off'}")
             ms, res = time_query(cm, smp_sql, runs=3, warmup=1)
             assert res == ref_smp_res, (dop, res, ref_smp_res)
-            exp = '\n'.join(r[0] for r in q(cm, 'EXPLAIN (ANALYZE, COSTS OFF) ' + smp_sql))
+            exp = '\n'.join(r[0] for r in q(cm, 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) ' + smp_sql))
             assert 'Lake Batch Delivery: native VecForeignScan / owned scalar VectorBatch' in exp, (dop, exp)
             if dop > 1:
                 assert f'Lake SMP Planned DOP: {dop}' in exp, (dop, exp)
@@ -330,7 +330,7 @@ def main():
             q(cm, "SET query_dop = 4")
             q(cm, "SET enable_force_smp = on")
             if qi == 0:
-                exp_pq = '\n'.join(r[0] for r in q(cm, f"EXPLAIN (ANALYZE, COSTS OFF) SELECT id FROM biz.t_pq_bench WHERE vec IS NOT NULL ORDER BY vec <-> '{vec_q}'::vector(32) LIMIT 10"))
+                exp_pq = '\n'.join(r[0] for r in q(cm, f"EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) SELECT id FROM biz.t_pq_bench WHERE vec IS NOT NULL ORDER BY vec <-> '{vec_q}'::vector(32) LIMIT 10"))
                 assert 'Lake SMP Planned DOP: 4' in exp_pq and 'Lake SMP ANN PQ: admitted' in exp_pq, exp_pq
             t0 = time.perf_counter()
             q(cm, f"SELECT id FROM biz.t_pq_bench WHERE vec IS NOT NULL ORDER BY vec <-> '{vec_q}'::vector(32) LIMIT 10")

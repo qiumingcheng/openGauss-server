@@ -455,7 +455,7 @@ def empty(t):
                        for oid in t.carrier_oids)
     t.check('all-deleted carrier still occupies real data pages', actual_bytes > 0)
     pages = actual_bytes / int(scalar(t.conn, "SELECT current_setting('block_size')"))
-    lines = [row[0] for row in query(t.conn, 'EXPLAIN SELECT * FROM biz.orders')]
+    lines = [row[0] for row in query(t.conn, 'EXPLAIN (VERBOSE) SELECT * FROM biz.orders')]
     estimated = [float(line.split(':', 1)[1]) for line in lines if 'Inline Data Pages:' in line]
     t.check('logical empty still charges the retained carrier pages', estimated, [float(pages)])
 
@@ -630,11 +630,11 @@ def empty_create(t):
     t.check('CREATE-only actual inline option', t.manifest['layout_settings']['data_inlining_row_limit'], 0 if no_inline else 100)
     t.check('CREATE-only carrier follows actual inline option', len(t.manifest['inline_tables']), 0 if no_inline else 1)
     t.check('actual CREATE-only reference has no identities', t.manifest['row_identity_map'], [])
-    before_plan = query(t.conn, 'EXPLAIN SELECT * FROM biz.orders WHERE id>0')
+    before_plan = query(t.conn, 'EXPLAIN (VERBOSE) SELECT * FROM biz.orders WHERE id>0')
     t.result['plans'] = [{'phase': 'never inserted before ANALYZE', 'text': before_plan}]
     t.compare('actual never-inserted empty layout')
     t.result['plans'].append({'phase': 'never inserted after ANALYZE',
-                              'text': query(t.conn, 'EXPLAIN SELECT * FROM biz.orders WHERE id>0')})
+                              'text': query(t.conn, 'EXPLAIN (VERBOSE) SELECT * FROM biz.orders WHERE id>0')})
     actual_bytes = sum(scalar(t.conn, 'SELECT pg_relation_size(%s::oid)', (oid,))
                        for oid in t.carrier_oids)
     t.check('never-inserted physical layout has no allocated data bytes', actual_bytes, 0)
@@ -669,7 +669,7 @@ def distribution(t):
             t.check('independent exact population ' + relation + ' ' + predicate,
                 scalar(t.conn, 'SELECT count(*) FROM biz.' + relation + ' WHERE ' + predicate), count)
     t.result['plans'] = [{'phase': 'before ANALYZE',
-                         'text': query(t.conn, 'EXPLAIN SELECT * FROM biz.orders WHERE val=1')}]
+                         'text': query(t.conn, 'EXPLAIN (VERBOSE) SELECT * FROM biz.orders WHERE val=1')}]
     for run in range(3):
         query(t.conn, 'SET default_statistics_target=10')
         directory = t.catalog()
@@ -702,8 +702,9 @@ def distribution(t):
         data_pages = []
         for predicate, (count, tolerance) in expected.items():
             for relation in ('orders', 'heap_expected'):
-                lines = [r[0] for r in query(t.conn, 'EXPLAIN SELECT * FROM biz.' + relation + ' WHERE ' + predicate)]
-                scans = [line for line in lines if ('Foreign Scan' if relation == 'orders' else 'Seq Scan') in line]
+                lines = [r[0] for r in query(t.conn, 'EXPLAIN (VERBOSE) SELECT * FROM biz.' + relation + ' WHERE ' + predicate)]
+                scan_names = ('Lake Seq Scan on ', 'Foreign Scan on ') if relation == 'orders' else ('Seq Scan on ',)
+                scans = [line for line in lines if any(name in line for name in scan_names)]
                 t.check('one real scan plan ' + relation + ' ' + predicate, len(scans), 1)
                 match = re.search(r'\brows=([0-9]+)', scans[0])
                 t.check('scan plan exposes row estimate', match is not None)

@@ -268,7 +268,8 @@ def main():
         plan_path = output.parent / 'native-inline-explain.txt'
         plan_path.write_text(plan + '\n')
         result['artifacts'].append({'path': str(plan_path)})
-        check('planner reaches a native Foreign Scan for legitimate inline inputs', 'Foreign Scan' in plan)
+        check('planner reaches a native lake scan for legitimate inline inputs',
+              'Lake Seq Scan on ' in plan or 'Foreign Scan on ' in plan)
         check('count star without projected business columns', scalar(a, 'SELECT count(*) FROM biz.orders'), len(initial))
         old_dop = scalar(a, 'SHOW query_dop')
         try:

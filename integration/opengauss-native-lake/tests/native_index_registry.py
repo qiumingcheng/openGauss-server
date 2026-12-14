@@ -109,7 +109,7 @@ def main():
             check('registration creates no lake snapshot or IDs',t.head(),head)
             if a.mode=='definition':
                 plan='\n'.join(x[0]for x in query(t.a,'EXPLAIN SELECT id,val FROM biz.orders WHERE id=2'))
-                check('ordinary query retains actual native Foreign Scan','Foreign Scan'in plan)
+                check('unbuilt index retains native lake scan','Lake Seq Scan on ' in plan or 'Foreign Scan on ' in plan)
                 check('definition does not change predicate results',query(t.a,'SELECT id,val FROM biz.orders WHERE id=2'),[(2,20)])
                 query(t.a,'UPDATE biz.orders SET val=21 WHERE id=2');expected=[(1,10),(2,21),(3,30)]
                 check('pending definition never hides new DML',t.rows(),expected);check_status(uuid)

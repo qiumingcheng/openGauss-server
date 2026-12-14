@@ -127,7 +127,7 @@ class Checks:
         else:
             same = got == expected
         self.check(name + ' exact rows', same, dict(actual=got, expected=expected))
-        plan = sql(self.database, prefix + 'EXPLAIN (ANALYZE, COSTS OFF) ' + query + suffix)
+        plan = sql(self.database, prefix + 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) ' + query + suffix)
         self.receipt['plans'][name] = plan
         chosen = re.findall(MODE_LABEL, plan, re.I)
         if mode in ('exact', 'off') or (mode == 'auto' and not chosen):
@@ -185,7 +185,7 @@ def unavailable_cases(database, checks):
         query = template.format(table=table)
         actual = sql(database, settings('auto') + override + query).splitlines()
         checks.check(name + ' automatic fallback', actual == expected, dict(actual=actual, expected=expected))
-        plan = sql(database, settings('auto') + override + 'EXPLAIN (ANALYZE, COSTS OFF) ' + query)
+        plan = sql(database, settings('auto') + override + 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) ' + query)
         checks.receipt['plans'][name + ' auto'] = plan
         checks.check(name + ' uses ordinary plan', not re.search(MODE_LABEL, plan), plan)
         for mode in ('pre', 'in', 'post'):
@@ -390,7 +390,7 @@ def probe_cases(database, checks):
                     checks.receipt['active_case'] = name
                     prefix = settings(policy, probes)
                     actual = sql(database, prefix + query).splitlines()
-                    plan = sql(database, prefix + 'EXPLAIN (ANALYZE, COSTS OFF) ' + query)
+                    plan = sql(database, prefix + 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) ' + query)
                     checks.receipt['plans'][name] = plan
                     def field(label):
                         result = re.search(r'^\s*' + re.escape(label) + r':\s*([^\n]+)', plan, re.M)
@@ -483,12 +483,98 @@ def pq_cases(database, report):
                      bool(re.search(r'Verified PQ File Coverage:\s*[1-9]', plan)), plan)
 
 
+def explain_cases(database, report):
+    """Exercise the public display separately from VERBOSE diagnostic checks."""
+    checks = Checks(database, report)
+    report['active_case'] = 'lake explain'
+
+    def plan(name, query, expected, *, options='COSTS OFF', absent=(), prefix=settings('exact')):
+        text = sql(database, prefix + 'EXPLAIN (' + options + ') ' + query)
+        report['plans']['explain ' + name] = text
+        checks.check('explain ' + name, all(item in text for item in expected)
+                     and not any(item in text for item in absent), text)
+        return text
+
+    base = 'SELECT id FROM lake_vectors WHERE '
+    detail = ('Cost Model:', 'Planned Inline Access:', 'Native Lake:', 'Lake SMP:')
+    plan('sequential', base + 'id = 7', ('Lake Seq Scan on lake_vectors', 'Filter: (id = 7)'),
+         absent=detail + ('Index Cond:', 'Delta Access:'), prefix='')
+    plan('ordinary table', 'SELECT id FROM heap_vectors WHERE id=7',
+         ('Seq Scan on heap_vectors',), absent=('Lake ',), prefix='')
+    plan('DML target', 'UPDATE lake_vectors SET grp = 42 WHERE id=7',
+         ('Update on lake_vectors', 'Lake Seq Scan on lake_vectors', 'Filter: (id = 7)'), prefix='')
+    plan('branch-local paths', 'SELECT * FROM (SELECT * FROM lake_vectors UNION ALL '
+         'SELECT * FROM hot_vectors) q WHERE grp=1',
+         ('Append', 'Lake Index Scan using lake_group_idx', 'Lake Seq Scan on hot_vectors'))
+    mixed = base + 'grp = 2 AND id > 1'
+    plan('lookup and residual', mixed, ('Lake Index Scan using lake_group_idx on lake_vectors',
+         'Index Cond: (grp = 2)', 'Filter: (id > 1)'), absent=detail + ('Delta Access:',))
+    plan('two bounds', base + '1 <= grp AND grp < 3', ('Index Cond:', 'Filter:', '1 <= grp', 'grp < 3'))
+    plan('null', base + 'grp IS NULL', ('Index Cond: (grp IS NULL)',), absent=('Filter:',))
+    plan('array', base + 'grp IN (1,2)', ('Index Cond: (grp = ANY',), absent=('Filter:',))
+    plan('generic key', 'EXECUTE lake_param(2)', ('Index Cond: (grp = $1)', 'Filter: (id > 1)'),
+         prefix=settings('exact') + 'SET plan_cache_mode=force_generic_plan; PREPARE lake_param(int) AS '
+         + base + 'grp=$1 AND id>1;\n')
+    plan('rebind', 'SELECT d.grp, (SELECT count(*) FROM lake_vectors f WHERE f.grp=d.grp) FROM dimension d',
+         ('Index Cond: (grp = d.grp)', 'Access Summary: last scan'), options='ANALYZE, COSTS OFF')
+    plan('actual coverage', mixed, ('Delta Access: B-tree Index Scan', 'Parquet Access: Sorted Index Scan',
+         'Indexed Files: 2', 'Full Scan Files: 0'), options='ANALYZE, COSTS OFF', absent=detail)
+    plan('zero iterations', mixed + ' LIMIT 0', ('never executed',), options='ANALYZE, COSTS OFF',
+         absent=('Delta Access:', 'Indexed Files:', 'Full Scan Files:'))
+    plan('verbose diagnostics', mixed, detail + ('Lake Snapshot:', 'Actual Inline Access: native B-tree'),
+         options='ANALYZE, VERBOSE, COSTS OFF')
+    raw = plan('structured', mixed, ('"Lake Access Method"',), options='ANALYZE, FORMAT JSON, COSTS OFF')
+    node = json.loads(raw)[0]['Plan']
+    expected = {'Node Type': 'Foreign Scan', 'Lake Access Method': 'Lake Index Scan',
+                'Index Name': 'lake_group_idx', 'Index Cond': '(grp = 2)', 'Filter': '(id > 1)',
+                'Verified Scalar File Coverage': 2, 'Indexed Files': 2, 'Full Scan Files': 0}
+    checks.check('structured plan preserves FDW identity and counters',
+                 all(node.get(k) == v for k, v in expected.items()), node)
+    for mode in ('pre', 'in', 'post'):
+        plan(mode, SCALAR.format(table='lake_vectors'),
+             ('Limit', '->  Sort', 'Lake DiskANN Index Scan using lake_vector_idx', 'Order By: (v <->',
+              'Filter Mode: ' + mode.title() + '-Filter', 'Parquet Access: DiskANN Index Scan'),
+             prefix=settings(mode), options='ANALYZE, COSTS OFF', absent=detail + ('Index Fallback:',))
+    # Materialize a generic plan, then turn ANN off without re-planning.
+    generic = SCALAR.format(table='lake_vectors').replace("'[15.375,0,1]'::vector", '$1')
+    execute = "EXECUTE lake_ann_key('[15.375,0,1]')"
+    cached = (settings('pre') + 'SET plan_cache_mode=force_generic_plan; PREPARE lake_ann_key(vector) AS '
+              + generic + '; EXPLAIN (COSTS OFF) ' + execute + '; SET enable_lake_ann=off;\n')
+    plan('cached ANN fallback', execute, ('Order By: (v <-> $1)', 'Index Fallback: Seq Scan',
+         'Delta Access: Seq Scan', 'Parquet Access: Seq Scan', 'Indexed Files: 0', 'Full Scan Files: 2'),
+         prefix=cached, options='ANALYZE, COSTS OFF')
+
+    # The second file is flushed after the bitmap was built. A bitmap file
+    # also counts as scalar coverage, so it must only be subtracted once.
+    sql(database, "CREATE FOREIGN TABLE mixed_files (id int, grp int) SERVER lake_srv "
+                  "OPTIONS(binding_mode 'create',lake_schema 'main')")
+    sql(database, "SELECT og_lake.set_option('mixed_files'::regclass,'data_inlining_row_limit','50000')")
+    for i in (0, 1000):
+        sql(database, f'INSERT INTO mixed_files SELECT i,i%16 FROM generate_series({i+1},{i+1000}) i')
+        sql(database, "SELECT og_lake.flush('mixed_files'::regclass)")
+        if i == 0:
+            index(database, 'mixed_files', 'Group Bitmap', dict(kind='scalar', method='bitmap', column='grp'))
+    sql(database, 'INSERT INTO mixed_files VALUES(2001,1)')
+    probe = 'SELECT * FROM mixed_files WHERE grp=1'
+    plan('partial bitmap', probe, ('Lake Index Scan using "Group Bitmap" on mixed_files',
+         'Planned File Coverage: 1 of 2', 'Parquet Access: Bitmap Index Scan + Seq Scan',
+         'Rows Removed by Index Recheck:', 'Indexed Files: 1', 'Full Scan Files: 1'),
+         options='ANALYZE, COSTS OFF', absent=('Rows Removed by Filter:', 'Index Fallback:'))
+    plan('partial bitmap counters', probe, ('Verified Bitmap File Coverage: 1',
+         'Verified Scalar File Coverage: 1', 'Complete File Fallback Inputs: 1'),
+         options='ANALYZE, VERBOSE, COSTS OFF')
+    result = sql(database, settings('exact') + probe + ' ORDER BY id')
+    checks.check('bitmap lookup returns indexed, fallback and delta rows',
+                 result.splitlines() == [f'{i}|1' for i in range(1, 2002, 16)], result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data-parent', type=Path, required=True, help='private directory visible to local gaussdb')
     parser.add_argument('--output', type=Path, required=True, help='fresh result JSON path')
     parser.add_argument('--pq', action='store_true', help='also verify PQ scoring on a CPU-PQ build')
     parser.add_argument('--mvcc', action='store_true', help='verify concurrent snapshots using psycopg2')
+    parser.add_argument('--explain', action='store_true', help='check text, JSON and mixed bitmap coverage on a bitmap build')
     args = parser.parse_args()
     if args.output.exists() or not args.data_parent.is_dir():
         parser.error('use an unused result path and an existing data parent')
@@ -503,6 +589,8 @@ def main():
         sql(admin_db, f'CREATE DATABASE {database}')
         sql(admin_db, f"CREATE ROLE {owner} NOLOGIN NOINHERIT PASSWORD 'Og1!{secrets.token_hex(12)}'")
         setup(database, owner, root)
+        if args.explain:
+            explain_cases(database, report)
         exercise(database, report)
         if args.pq:
             pq_cases(database, report)

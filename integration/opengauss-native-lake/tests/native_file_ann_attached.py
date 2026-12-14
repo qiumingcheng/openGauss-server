@@ -89,12 +89,13 @@ def main():
                 recall=len({x[0]for x in got}&{x[0]for x in want})/len(want);r.setdefault('bounded_recall_samples',[]).append(dict(label=label,recall=recall,returned=[x[0]for x in got],exact=[x[0]for x in want]));check(label+' bounded deterministic recall >=0.9',recall>=.9)
             for x in got:check(label+' original tuple and native SQL distance '+str(x[0]),query(c,'SELECT id,encode(vector_send(v),\'hex\'),note,v '+operator+' %s::vector FROM biz.exact WHERE id=%s',(value,x[0])),[x])
         def plan(label,expected_count):
-            text='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,COSTS OFF) '+statement(),('[5,3,7]',)));(out/(label+'-plan.txt')).write_text(text+'\n')
+            text='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+statement(),('[5,3,7]',)));(out/(label+'-plan.txt')).write_text(text+'\n')
             match=re.search(r'Verified ANN File Coverage: (\d+)',text);check(label+' actual verified file coverage',int(match.group(1))if match else-1,expected_count);return text
         equivalent('file-only initial');text=plan('initial',len(ranges));check('original file-only scan has no inline data input','Inline Inputs: 0'in text)
         if a.fusion_ann:check('actual scalar-constrained ANN path','ANN Scalar Filter:'in text)
         if a.rows==2048:
-            match=re.search(r'Foreign Scan[^\n]*rows=(\d+)',text);check('bounded ANN actually prunes physical population',bool(match)and int(match.group(1))<a.rows)
+            match=re.search(r'(?:Lake DiskANN Index Scan|Foreign Scan)[^\n]*rows=(\d+)',text)
+            check('bounded ANN actually prunes physical population',bool(match)and int(match.group(1))<a.rows)
             for value in ['[19,6,2]','[40,20,10]','[500,2500,6]','[1100,12100,9]']:equivalent('bounded query '+value,value)
         query(c,'BEGIN');query(c,"UPDATE biz.vectors SET v='[5,3,7.25]'::vector,note='rolled back' WHERE id=1");query(c,'ROLLBACK')
         equivalent('private rollback');check('rollback does not create committed carrier',scalar(c,'SELECT count(*) FROM lake_metadata.ducklake_inlined_data_tables'),0)

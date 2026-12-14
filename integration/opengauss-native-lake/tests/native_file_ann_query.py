@@ -113,7 +113,7 @@ def main():
             check(label+' original values and multiplicity',all(number<=original[row]for row,number in got.items()))
             return actual
         def plan(label,value='[5,3,7]',limit=10):
-            text='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,COSTS OFF) '+statement(limit=limit),(value,value)))
+            text='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+statement(limit=limit),(value,value)))
             (out/(label+'-plan.txt')).write_text(text+'\n')
             match=re.search(r'Verified ANN File Coverage: (\d+)',text);return text,int(match.group(1))if match else-1
         query(c,'SET client_min_messages=debug1');c.notices.clear()
@@ -127,7 +127,7 @@ def main():
             for conn in [read,column]:query(conn,'SET enable_lake_ann=on');query(conn,'SET enable_seqscan=off')
             want=query(c,statement(),('[5,3,7]','[5,3,7]'))
             check('ordinary SELECT grantee original-row distances',query(read,statement(),('[5,3,7]','[5,3,7]')),want)
-            text='\n'.join(x[0]for x in query(read,'EXPLAIN (ANALYZE,COSTS OFF) '+statement(),('[5,3,7]','[5,3,7]')))
+            text='\n'.join(x[0]for x in query(read,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+statement(),('[5,3,7]','[5,3,7]')))
             check('SELECT grantee actually executes two file ANN sources','Verified ANN File Coverage: 2'in text)
             def denied(label,conn,statement,args=None):
                 try:query(conn,statement,args)
@@ -174,7 +174,7 @@ def main():
                 q="SELECT id,encode(vector_send(v),'hex'),note,v "+operator+" '[5,3,7]'::vector AS d FROM {} WHERE "+where+' AND '+predicate+' ORDER BY d,id LIMIT 10'
                 got=query(c,q.format('biz.vectors'));want=query(c,q.format('biz.exact'))
                 check('scalar-first exact TopK '+label,got,want)
-                text='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,COSTS OFF) '+q.format('biz.vectors')))
+                text='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+q.format('biz.vectors')))
                 (out/('scalar-topk-'+label.replace(' ','-')+'-plan.txt')).write_text(text+'\n')
                 check('scalar-first exact path uses verified file positions '+label,'Actual File Access: verified sorted Parquet candidates'in text and 'Verified Scalar File Coverage: 2'in text)
                 check('scalar-first retains native SQL distance rerank '+label,'Sort'in text and 'ANN Semantics:'not in text)
@@ -189,7 +189,7 @@ def main():
                 if a.scalar_type in ['real','double precision']:predicate=re.sub(r'(id[<>=]+)(-?\d+)',lambda m:m[1]+m[2]+'::'+a.scalar_type,predicate)
                 q=filtered('biz.vectors',predicate);got=query(c,q,('[5,3,7]',));want=query(c,filtered('biz.exact',predicate),('[5,3,7]',))
                 check('filtered original rows and distances '+label,got,want)
-                plantext='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,COSTS OFF) '+q,('[5,3,7]',)))
+                plantext='\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+q,('[5,3,7]',)))
                 (out/('filter-'+label.replace(' ','-')+'-plan.txt')).write_text(plantext+'\n')
                 check('actual filtered ANN plan '+label,'ANN Scalar Filter:'in plantext)
                 check('filtered inline retains complete TableAM '+label,'Actual Inline Access: TableAM sequential'in plantext)
@@ -201,15 +201,15 @@ def main():
             for bound in bounds:
                 got=query(c,'EXECUTE filtered_ann(%s,%s)',('[5,3,7]',bound));want=query(c,filtered('biz.exact','id>=%s'),('[5,3,7]',bound))
                 check('prepared vector and scalar parameter '+str(bound),got,want)
-            generic='\n'.join(x[0]for x in query(c,"EXPLAIN (ANALYZE,COSTS OFF) EXECUTE filtered_ann('[5,3,7]',1)"))
+            generic='\n'.join(x[0]for x in query(c,"EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) EXECUTE filtered_ann('[5,3,7]',1)"))
             (out/'filtered-generic-plan.txt').write_text(generic+'\n');check('generic filtered plan retains native mask','ANN Scalar Filter:'in generic and '$2'in generic)
             query(c,'SET enable_lake_ann=off');check('cached filtered plan honors ANN off',query(c,"EXECUTE filtered_ann('[5,3,7]',60)"),query(c,filtered('biz.exact','id>=60'),('[5,3,7]',)))
-            off='\n'.join(x[0]for x in query(c,"EXPLAIN (ANALYZE,COSTS OFF) EXECUTE filtered_ann('[5,3,7]',60)"))
+            off='\n'.join(x[0]for x in query(c,"EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) EXECUTE filtered_ann('[5,3,7]',60)"))
             check('cached generic ANN off executes complete files','Verified ANN File Coverage: 0'in off)
             query(c,'SET enable_lake_ann=on');query(c,'DEALLOCATE filtered_ann');query(c,'SET plan_cache_mode=auto')
             for predicate in ['id>=1 AND id<50','id=1 OR id=40',"note='row/40'"]:
                 q=filtered('biz.vectors',predicate);check('unsupported mask shape preserves complete SQL '+predicate,query(c,q,('[5,3,7]',)),query(c,filtered('biz.exact',predicate),('[5,3,7]',)))
-                check('unsupported shape never claims filtered ANN '+predicate,'ANN Scalar Filter:'not in '\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,COSTS OFF) '+q,('[5,3,7]',))))
+                check('unsupported shape never claims filtered ANN '+predicate,'ANN Scalar Filter:'not in '\n'.join(x[0]for x in query(c,'EXPLAIN (ANALYZE,VERBOSE,COSTS OFF) '+q,('[5,3,7]',))))
         query(c,'BEGIN')
         for table in ['biz.exact','biz.vectors']:query(c,"UPDATE "+table+" SET v='[5,3,7.25]'::vector,note='private update' WHERE id=1")
         equivalent('private file after-image');text,count=plan('private');check('private hides conservatively scan affected files',count,0)

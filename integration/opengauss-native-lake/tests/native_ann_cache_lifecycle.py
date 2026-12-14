@@ -115,7 +115,7 @@ def main():
             parts=['q.seq']+["(SELECT note FROM "+table+" WHERE v IS NOT NULL AND id>=q.seq ORDER BY v <-> q.q"+str(i)+" LIMIT 1)"for i in range(1,count+1)]
             return 'SELECT '+','.join(parts)+' FROM (SELECT * FROM biz.cache_keys ORDER BY seq OFFSET 0)q ORDER BY q.seq'
         single=select();want=query(t.observer,select('biz.exact'))
-        text='\n'.join(x[0]for x in query(c,'EXPLAIN (COSTS OFF) '+single));(out/'plan.txt').write_text(text+'\n')
+        text='\n'.join(x[0]for x in query(c,'EXPLAIN (VERBOSE, COSTS OFF) '+single));(out/'plan.txt').write_text(text+'\n')
         encoded=query(c,'EXPLAIN (FORMAT JSON,COSTS OFF) '+single)[0][0]
         document=json.loads(encoded)if isinstance(encoded,str)else encoded
         write_json(out/'stream-plan.json',document)
@@ -144,7 +144,9 @@ def main():
             query(c,'SAVEPOINT child');query(c,'DECLARE child_cache NO SCROLL CURSOR FOR '+single);check('child first FETCH',query(c,'FETCH 1 FROM child_cache'),want[:1]);child=cache();check('child has a separate actual cache',child['live']>outer['live'])
             query(c,'ROLLBACK TO child');after=cache();check('rollback releases only child portal cache',(after['live'],after['bytes']),(outer['live'],outer['bytes']));check('child portal really removed',scalar(c,"SELECT count(*) FROM pg_cursors WHERE name='child_cache'"),0);check('preexisting outer FETCH survives child rollback',query(c,'FETCH 1 FROM outer_cache'),want[1:2]);query(c,'CLOSE outer_cache');query(c,'RELEASE child');clean('ROLLBACK child/outer CLOSE');query(c,'COMMIT')
         elif a.mode=='multi-budget':
-            statement=select(count=3);expected=query(t.observer,select('biz.exact',3));text='\n'.join(x[0]for x in query(c,'EXPLAIN (COSTS OFF) '+statement));(out/'multi-plan.txt').write_text(text+'\n');check('three actual foreign scans, not SQL client concurrency',text.count('Foreign Scan'),3)
+            statement=select(count=3);expected=query(t.observer,select('biz.exact',3));text='\n'.join(x[0]for x in query(c,'EXPLAIN (COSTS OFF) '+statement));(out/'multi-plan.txt').write_text(text+'\n')
+            check('three actual lake scans, not SQL client concurrency',
+                  text.count('Lake DiskANN Index Scan') + text.count('Foreign Scan on '), 3)
             probe(-1);check('all three correlated sources keep exact heap results',query(c,statement),expected);v=clean('multi reader End');result['multi_probe']=probe();check('all three ForeignScans actually own separate statement caches',v['opened'],3);check('real model images loaded and reused',v['loads']>0 and v['hits']>0);check('global retention across all three scans bounded',3*adapter_lower<=v['peak_bytes']<=32*1024*1024);check('actual cache capacity rejection, not another admission gate',v['budget_bypasses']>0);check('budget bypass actually runs original complete verified frontier path',result['multi_probe']['opened']>0);check('original fallback leases close',result['multi_probe']['active'],0)
         elif a.mode=='target-miss':
             missing=max(row[0]for row in coverage)+1

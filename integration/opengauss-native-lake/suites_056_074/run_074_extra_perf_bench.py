@@ -170,7 +170,7 @@ def main():
 
             q(cm, "SET enable_lake_ann = on; SET ann_orderby_distance_reuse = off; SET query_max_mem = 0; SET enable_seqscan = off; SET query_dop = 1; SET enable_force_smp = off;")
             if qi == 0:
-                exp1 = '\n'.join(r[0] for r in q(cm, f"EXPLAIN (ANALYZE, COSTS OFF) {sql_q}"))
+                exp1 = '\n'.join(r[0] for r in q(cm, f"EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) {sql_q}"))
                 assert 'Verified PQ File Coverage: 4' in exp1, exp1
             t0 = time.perf_counter()
             pq_ids = [r[0] for r in q(cm, sql_q)]
@@ -182,7 +182,7 @@ def main():
 
             q(cm, "SET query_dop = 4; SET enable_force_smp = on; SET enable_lake_smp = on;")
             if qi == 0:
-                exp4 = '\n'.join(r[0] for r in q(cm, f"EXPLAIN (ANALYZE, COSTS OFF) {sql_q}"))
+                exp4 = '\n'.join(r[0] for r in q(cm, f"EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) {sql_q}"))
                 assert 'Lake SMP Planned DOP: 4' in exp4 and 'Lake SMP ANN PQ: admitted' in exp4, exp4
                 _ = q(cm, sql_q)
             t0 = time.perf_counter()
