@@ -20,6 +20,9 @@
 #include "access/heapam.h"
 #include "access/og_lake.h"
 #include "access/og_lake_explain.h"
+#include "access/og_lake_modify_cost.h"
+#include "utils/array.h"
+#include "storage/buf/bufmgr.h"
 #include "optimizer/clauses.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_am.h"
@@ -232,7 +235,10 @@ struct LakeInlineEstimate {
     double visible_rows;
     double physical_versions;
     double data_pages;
-    Oid carrier_tablespace;
+    LakeDeltaSize delta;
+    double file_rows;
+    LakeCostResult serial;
+    LakeCostResult parallel;
     double io_cost;
     double visibility_cost;
     double visible_row_cost;
@@ -252,17 +258,17 @@ static void LakeEstimateInlineRows(PlannerInfo* root, RelOptInfo* baserel,
         if(local==NULL) ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),errmsg("local lake plan has no active object")));
         estimate->visible_rows=(double)local->active_rows;
         estimate->row_source="transaction-local object / private surviving rows";
-        estimate->carrier_tablespace=InvalidOid;
+        estimate->physical_versions = estimate->visible_rows;
         baserel->tuples=estimate->visible_rows;baserel->pages=0;
         set_baserel_size_estimates(root,baserel);
         return;
     }
-    estimate->data_pages = (double)LakeInlinePhysicalPages(binding);
     double fileRows=0;
     for(int i=0;i<binding->file_count;++i){
         estimate->data_pages+=ceil((double)binding->files[i].file_bytes/BLCKSZ);
         fileRows+=(double)binding->files[i].record_count;
     }
+    estimate->file_rows = fileRows;
     Relation host = heap_open(relationOid, NoLock);
     bool analyzed = host->rd_rel->relpages > 0 && host->rd_rel->reltuples >= 0;
     double analyzedRows = host->rd_rel->reltuples;
@@ -281,48 +287,45 @@ static void LakeEstimateInlineRows(PlannerInfo* root, RelOptInfo* baserel,
     bool unknown = stats->count == 0;
     Datum value = (Datum)0;
     if (!unknown) value = LakeMetadataValue(stats, 0, 1, INT8OID, true, &unknown);
+    LakeMeasureDelta(binding, &estimate->delta, unknown);
+    estimate->data_pages += estimate->delta.heap_pages + estimate->delta.toast_pages;
     double physical = 0;
     if (!unknown) {
         int64 count = DatumGetInt64(value);
         if (count < 0)
             ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("native lake has a negative storage-version estimate")));
         physical = (double)count;
-    } else if (LakeInlineReadSourceCount(binding)>0) {
-        int32 width = get_relation_data_width(relationOid, InvalidOid, NULL);
-        double tupleBytes = Max(1, width) + sizeof(HeapTupleHeaderData) + 3 * sizeof(int64);
-        /* Deliberately coarse: pages include TOAST while logical width may
-         * differ from compressed/external storage. This is no exact count. */
-        physical = estimate->data_pages * BLCKSZ / tupleBytes;
+    } else {
+        /* TOAST and Parquet pages must not inflate the heap row count. */
+        physical = fileRows + estimate->delta.estimated_rows;
     }
+    /* A file rewrite or an older binding can leave table-level row counters
+     * above the population of the bound files. Never invent a Delta scan
+     * without any carrier blocks. Empty blocks after flush still cost I/O. */
+    if (estimate->delta.heap_pages == 0)
+        physical = fileRows;
     if (LakeInlineReadSourceCount(binding)==0 && binding->file_count==0) {
         estimate->visible_rows = 0;
         estimate->row_source = "committed inline layout empty; private changes unestimated";
     } else if (analyzed) {
-        estimate->visible_rows = analyzedRows;
+        estimate->visible_rows = estimate->delta.heap_pages == 0 ? Min(analyzedRows, fileRows) : analyzedRows;
         estimate->row_source = "pg_class / ANALYZE (may be stale)";
     } else {
         estimate->visible_rows = physical;
         estimate->row_source = unknown ? "fallback from physical pages and width" :
             "fallback from stored-version count (not live COUNT)";
     }
-    estimate->physical_versions = Max(physical, estimate->visible_rows);
+    estimate->physical_versions = Max(physical, fileRows);
     if(binding->file_count!=0){
         /* Physical Parquet versions still cost I/O after logical deletes.
          * An analyzed live-row estimate must not be raised to that population.
          * As with heap ANALYZE, later commits/files can make pg_class stale;
          * file metadata cannot reconstruct the missing logical distribution. */
-        estimate->physical_versions=Max(estimate->physical_versions,fileRows);
         if(analyzed)estimate->row_source="pg_class / ANALYZE visible file+inline estimate (may be stale)";
         else {
             estimate->visible_rows=Max(estimate->visible_rows,fileRows);
             estimate->row_source="unanalyzed physical file populations + inline estimate; not live COUNT";
         }
-    }
-    estimate->carrier_tablespace = InvalidOid;
-    if (OidIsValid(binding->inline_oid)) {
-        Relation carrier = heap_open(binding->inline_oid, AccessShareLock);
-        estimate->carrier_tablespace = carrier->rd_rel->reltablespace;
-        heap_close(carrier, NoLock);
     }
     baserel->tuples = estimate->visible_rows;
     baserel->pages = estimate->data_pages;
@@ -334,7 +337,7 @@ static List* LakeInlineExplainValues(const LakeInlineEstimate* estimate)
 {
     List* result = list_make1(makeString(pstrdup(estimate->row_source)));
     const double values[] = {estimate->visible_rows, estimate->physical_versions,
-        estimate->data_pages, estimate->io_cost, estimate->visibility_cost,
+        estimate->delta.heap_pages + estimate->delta.toast_pages, estimate->io_cost, estimate->visibility_cost,
         estimate->visible_row_cost, estimate->target_cost, estimate->startup_cost};
     for (Size i = 0; i < lengthof(values); ++i)
         result = lappend(result, makeFloat(psprintf("%.17g", values[i])));
@@ -359,7 +362,7 @@ static List* LakeInlinePlanEstimates(ForeignScan* plan)
         ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("invalid native lake scan estimate unknown graph value")));
     if (len == 11) {
         List* display = (List*)list_nth(estimates, 10);
-        if (display == NIL || !IsA(display, List) || list_length(display) != 3 ||
+        if (display == NIL || !IsA(display, List) || (list_length(display) != 3 && list_length(display) != 4) ||
             !IsA(linitial(display), String) || !IsA(lsecond(display), Integer) || !IsA(lthird(display), Integer))
             ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("invalid native lake index display metadata")));
     }
@@ -420,6 +423,136 @@ static void LakeInlineGetForeignRelSize(PlannerInfo* root, RelOptInfo* baserel, 
     LakeLeaveFastValidationScope(fastScope);
 }
 
+const LakeInlineBinding* LakePlanTargetBinding(const RelOptInfo* rel, double* physicalVersions, double* checkCost)
+{
+    if (!rel || !rel->fdw_private || !rel->fdwroutine ||
+        rel->fdwroutine->GetForeignRelSize != LakeInlineGetForeignRelSize)
+        return NULL;
+    const auto* estimate = (const LakeInlineEstimate*)rel->fdw_private;
+    *physicalVersions = estimate->physical_versions;
+    /* Row locking resolves the latest version with an independent unfiltered
+     * reader. Charge neither the statement's predicates nor its target list. */
+    double storage = estimate->serial.delta_cost + estimate->serial.file_cost
+        - estimate->visible_row_cost - estimate->target_cost;
+    *checkCost = Max(0.0, storage) + estimate->visible_rows *
+        (u_sess->attr.attr_sql.cpu_tuple_cost + u_sess->attr.attr_sql.cpu_operator_cost);
+    return estimate->smp_binding;
+}
+
+/* A single batched catalog read, never a Parquet open in the optimizer.
+ * Subtract only complete, distinct, nonnegative statistics for omitted
+ * fields. This retains the footer and any unaccounted lineage columns.
+ * The binding is sorted by data_file_id, as are the grouped stats. */
+static int LakeProjectedFileStats(const LakeInlineBinding* binding, Datum* skipped, int count,
+    double* projectedBytes)
+{
+    /* The standard catalog need not have an index. Bound both the scan
+     * and the two array probes even when SPI selects a generic plan. */
+    const int maxStatsPages = 512;
+    if (count <= 0 || count > 128 || binding->file_count > 256)
+        return 0;
+    Oid ns = binding->metadata_schema_oid;
+    const char* name = "ducklake_file_column_stats";
+    Oid stats = get_relname_relid(name, ns);
+    if (!OidIsValid(stats))
+        return 0;
+    const char* columns[] = {"table_id", "data_file_id", "column_id", "column_size_bytes"};
+    for (Size i = 0; i < lengthof(columns); ++i) {
+        AttrNumber attr = get_attnum(stats, columns[i]);
+        if (attr <= 0 || get_atttype(stats, attr) != INT8OID)
+            return 0;
+    }
+    const char* qualified = LakeMetadataRelation(ns, name);
+    Relation relation = heap_open(stats, AccessShareLock);
+    BlockNumber pages = RelationGetNumberOfBlocks(relation);
+    heap_close(relation, NoLock);
+    if (pages > maxStatsPages)
+        return 0;
+    Datum* files = (Datum*)palloc(sizeof(Datum) * binding->file_count);
+    for (int f = 0; f < binding->file_count; ++f)
+        files[f] = Int64GetDatum(binding->files[f].file_id);
+    Oid types[] = {INT8OID, INT8ARRAYOID, INT8ARRAYOID, INT4OID};
+    Datum args[] = {Int64GetDatum(LakePermanentTableId(binding)),
+        PointerGetDatum(construct_array(files, binding->file_count, INT8OID, 8, true, 'd')),
+        PointerGetDatum(construct_array(skipped, count, INT8OID, 8, true, 'd')), Int32GetDatum(count)};
+    Snapshot snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
+    LakeMetaRows* rows = LakeMetadataQuery(psprintf(
+        "SELECT data_file_id, sum(column_size_bytes::float8)::float8 FROM %s "
+        "WHERE table_id=$1 AND data_file_id=ANY($2) AND column_id=ANY($3) "
+        "GROUP BY data_file_id HAVING count(*)=$4 AND count(DISTINCT column_id)=$4 "
+        "AND count(column_size_bytes)=$4 AND min(column_size_bytes)>=0 ORDER BY data_file_id",
+        qualified), lengthof(types), types, args, NULL, snapshot, true, SPI_OK_SELECT, ns);
+    int f = 0;
+    int used = 0;
+    for (uint32 i = 0; i < rows->count; ++i) {
+        int64 id = DatumGetInt64(LakeMetadataValue(rows, i, 1, INT8OID));
+        double omitted = DatumGetFloat8(LakeMetadataValue(rows, i, 2, FLOAT8OID));
+        while (f < binding->file_count && binding->files[f].file_id < id)
+            ++f;
+        if (f < binding->file_count && binding->files[f].file_id == id &&
+            omitted > 0 && omitted < binding->files[f].file_bytes) {
+            projectedBytes[f] = binding->files[f].file_bytes - omitted;
+            ++used;
+        }
+    }
+    return used;
+}
+
+static void LakeEstimateProjection(PlannerInfo* root, RelOptInfo* rel, const LakeInlineBinding* binding,
+    LakeCostInput* input)
+{
+    if (!binding->file_count)
+        return;
+    LakeProjectionCtx ctx = {};
+    ctx.binding = binding;
+    ctx.scanrelid = rel->relid;
+    ctx.business_columns = LakeHostColumnCount(binding);
+    ctx.projected = (bool*)palloc0(sizeof(bool) * binding->column_count);
+    /* Bound reads and old-row locators disable executor column pruning. */
+    ctx.need_all = binding->bound_snapshot_read || list_member_int(root->parse->resultRelations, rel->relid);
+    (void)LakeCollectProjectedWalker((Node*)rel->reltarget->exprs, &ctx);
+    List* quals = extract_actual_clauses(rel->baserestrictinfo, false);
+    (void)LakeCollectProjectedWalker((Node*)quals, &ctx);
+    if (root->parse->commandType == CMD_SELECT)
+        input->serial_skips = LakePlanPartitionSkips(binding, rel->relid, quals);
+    input->total_columns = binding->column_count;
+    Datum* skipped = (Datum*)palloc(sizeof(Datum) * binding->column_count);
+    int count = 0;
+    double totalWidth = 0;
+    for (int i = 0; i < binding->column_count; ++i) {
+        const auto* column = &binding->columns[i];
+        AttrNumber attr = column->output_attnum;
+        double width = 0;
+        if (rel->attr_widths && attr >= rel->min_attr && attr <= rel->max_attr)
+            width = rel->attr_widths[attr - rel->min_attr];
+        if (width <= 0)
+            width = get_attavgwidth(binding->relation_oid, attr, false);
+        if (width <= 0)
+            width = column->type == VECTOROID && column->typmod > 0 ? 8.0 + 4.0 * column->typmod :
+                Max(1, get_typavgwidth(column->type, column->typmod));
+        totalWidth += width;
+        if (ctx.need_all || ctx.projected[i] || (rel->attr_needed && attr >= rel->min_attr &&
+                attr <= rel->max_attr && !bms_is_empty(rel->attr_needed[attr - rel->min_attr]))) {
+            input->projected_width += width;
+            ++input->projected_columns;
+        } else {
+            skipped[count++] = Int64GetDatum(column->column_id);
+        }
+    }
+    if (!count)
+        return;
+    double* bytes = (double*)palloc(sizeof(double) * binding->file_count);
+    for (int f = 0; f < binding->file_count; ++f) {
+        const auto* file = &binding->files[f];
+        double hidden = (file->row_id_start_null ? 8.0 : 0.0) + (file->partial_max >= 0 ? 8.0 : 0.0);
+        double fraction = (input->projected_width + hidden) / Max(1.0, totalWidth + hidden);
+        double footer = Min((double)BLCKSZ, (double)file->file_bytes);
+        bytes[f] = ceil(footer + (file->file_bytes - footer) * fraction);
+    }
+    input->stats_files = LakeProjectedFileStats(binding, skipped, count, bytes);
+    input->projected_bytes = bytes;
+}
+
 static void LakeInlineGetForeignPaths(PlannerInfo* root, RelOptInfo* baserel, Oid relationOid)
 {
     LakeInlineEstimate* estimate = (LakeInlineEstimate*)baserel->fdw_private;
@@ -428,11 +561,7 @@ static void LakeInlineGetForeignPaths(PlannerInfo* root, RelOptInfo* baserel, Oi
      * serial lake path can be copied into a worker by an unrelated join or
      * outer pipeline even though this first slice cannot bind that shape. */
     if(IS_STREAM_PLAN&&u_sess->opt_cxt.query_dop>1&&smpDop<=1)mark_stream_unsupport();
-    double pageCost = 0;
-    get_tablespace_page_costs(estimate->carrier_tablespace, NULL, &pageCost);
-    estimate->io_cost = pageCost * estimate->data_pages;
-    /* Full physical stream; a selective WHERE does not reduce these inputs.
-     * This is an uncalibrated native-unit baseline, not a remote/file model. */
+    /* Qual selectivity affects output, never physical full-scan work. */
     estimate->visibility_cost = estimate->physical_versions *
         (u_sess->attr.attr_sql.cpu_tuple_cost + 3 * u_sess->attr.attr_sql.cpu_operator_cost);
     estimate->visible_row_cost = estimate->visible_rows *
@@ -442,20 +571,25 @@ static void LakeInlineGetForeignPaths(PlannerInfo* root, RelOptInfo* baserel, Oi
         estimate->startup_cost += baserel->reltarget->cost.startup;
         estimate->target_cost = baserel->reltarget->cost.per_tuple * baserel->rows;
     }
-    double total = estimate->startup_cost + estimate->io_cost + estimate->visibility_cost +
-        estimate->visible_row_cost + estimate->target_cost;
-    double randomCost=0;get_tablespace_page_costs(estimate->carrier_tablespace,&randomCost,NULL);
-    estimate->ledger=LakeCostCreate(estimate->smp_binding,estimate->startup_cost,total,
-        estimate->visible_rows,estimate->physical_versions,estimate->visibility_cost,
-        estimate->visible_row_cost,estimate->target_cost,LakeInlinePhysicalPages(estimate->smp_binding),
-        pageCost,randomCost,u_sess->attr.attr_sql.cpu_tuple_cost,u_sess->attr.attr_sql.cpu_operator_cost,
-        LakeTxnStreamReadEligible());
-    LakeCostResult fullCost=LakeCostFinish(estimate->ledger);
-    total=fullCost.total;estimate->startup_cost=fullCost.startup;estimate->unknown_graphs=fullCost.unknown_graphs;
+    LakeCostInput input = {};
+    input.delta = estimate->delta;
+    input.startup = estimate->startup_cost;
+    input.inline_rows = Max(0.0, estimate->physical_versions - estimate->file_rows);
+    input.visible_rows = estimate->visible_rows;
+    input.visible_cpu = estimate->visible_row_cost;
+    input.target_cpu = estimate->target_cost;
+    input.allow_ann = LakeTxnStreamReadEligible();
+    LakeEstimateProjection(root, baserel, estimate->smp_binding, &input);
+    estimate->ledger = LakeCostCreate(estimate->smp_binding, input);
+    estimate->io_cost = input.delta.io_cost;
+    estimate->serial = LakeCostFinish(estimate->ledger);
+    estimate->unknown_graphs = estimate->serial.unknown_graphs;
+    double total = estimate->serial.total;
     add_path(root, baserel, (Path*)create_foreignscan_path(root, baserel,
-        estimate->startup_cost, total+(u_sess->attr.attr_sql.enable_seqscan?0:g_instance.cost_cxt.disable_cost), NIL, NULL, NULL, NIL, 1));
+        estimate->serial.startup, total+(u_sess->attr.attr_sql.enable_seqscan?0:g_instance.cost_cxt.disable_cost), NIL, NULL, NULL, NIL, 1));
     if(smpDop>1){
-        LakeCostResult parallelCost=LakeCostFinish(estimate->ledger,-1,smpDop,u_sess->opt_cxt.smp_thread_cost);
+        LakeCostResult parallelCost=LakeCostFinish(estimate->ledger,smpDop,u_sess->opt_cxt.smp_thread_cost);
+        estimate->parallel = parallelCost;
         double parallel=parallelCost.total;
         add_path(root,baserel,(Path*)create_foreignscan_path(root,baserel,parallelCost.startup,
             parallel+(u_sess->attr.attr_sql.enable_seqscan?0:g_instance.cost_cxt.disable_cost),NIL,NULL,NULL,
@@ -581,6 +715,11 @@ static ForeignScan* LakeInlineGetForeignPlan(PlannerInfo* root, RelOptInfo* base
             if(count>=10)indexData=lappend(indexData,copyObject(list_nth(path->fdw_private,9)));
             if(count==11)indexData=lappend(indexData,copyObject(list_nth(path->fdw_private,10)));
         }
+    } else {
+        auto* estimate = (LakeInlineEstimate*)baserel->fdw_private;
+        List* display = list_make4(makeString(pstrdup("")), makeInteger(0),
+            makeInteger(estimate->smp_binding->file_count), LakeCostDisplay(smpPath ? estimate->parallel : estimate->serial));
+        estimates = lappend(estimates, display);
     }
     privateData=lappend(privateData,estimates);
     privateData=lappend(privateData,indexData);
@@ -1440,14 +1579,21 @@ static void LakeExplainPlanDetails(ForeignScanState* node, ExplainState* explain
     }
     ExplainPropertyText("Planned File Access",list_length(indexPlan)==10?"complete lake files for join qualification":annPlan?"DiskANN Parquet candidates with coverage validation":indexPlan!=NIL&&LakeHasIndexRootVersion()?
         "scalar Parquet candidates with coverage validation":"complete SDK scan",explain);
+    ExplainPropertyText("Cost Model",node->ss.ps.plan->dop>1?
+        "maximum worker cost plus thread startup, Delta on worker 0, native planner units":
+        "Delta and Parquet costed separately in native planner units",explain);
+    if (!explain->costs)
+        return;
     ExplainPropertyText("Row Estimate", strVal(linitial(estimates)), explain);
     const char* labels[] = {"Visible Row Baseline", "Stored Version Estimate", "Inline Data Pages",
         "Inline Read Cost", "Version Filter Cost", "Visible Row And Qual Cost", "Target Cost", "Base Planner Startup Cost"};
     for (int i = 0; i < 8; ++i)
         ExplainPropertyFloat(labels[i], floatVal(list_nth(estimates, i + 1)), 2, explain);
-    ExplainPropertyText("Cost Model",node->ss.ps.plan->dop>1?
-        "source-exclusive whole-file task maximum; inline owner0; native units; not calibrated":
-        "source-exclusive file/inline ledger; raw graph statistics may be unknown; native units; not calibrated",explain);
+    if (list_length(estimates) == 11) {
+        List* display = (List*)list_nth(estimates, 10);
+        if (list_length(display) == 4)
+            LakeExplainCosts((List*)lfourth(display), explain);
+    }
 }
 
 /* Coverage counts are per admitted file. Bitmap files are a subset of

@@ -31,6 +31,7 @@
 struct LakePartitionPrune {
     const LakeInlineBinding* binding;
     ForeignScanState* node;
+    Index scanrelid;
     List* clauses;
     Var** variables;
     MemoryContext refresh_context;
@@ -78,8 +79,7 @@ static Var* LakePartitionPruneVar(LakePartitionPrune* state,Node* node)
 {
     if(!node||!IsA(node,Var))return NULL;
     Var* var=(Var*)node;
-    ForeignScan* scan=(ForeignScan*)state->node->ss.ps.plan;
-    if(var->varlevelsup!=0||var->varno!=scan->scan.scanrelid||
+    if(var->varlevelsup!=0||var->varno!=state->scanrelid||
        var->varattno<1||
        !LakePartitionPruneType(var->vartype))return NULL;
     int index=LakePartitionPruneColumn(state->binding,var->varattno);
@@ -248,7 +248,7 @@ static Node* LakePartitionPruneQual(LakePartitionPrune* state,Node* node,int dep
         Node* left=(Node*)linitial(op->args);Node* right=(Node*)lsecond(op->args);
         var=LakePartitionPruneVar(state,left);Node* value=right;
         if(!var){var=LakePartitionPruneVar(state,right);value=left;}
-        if(!var||!LakePartitionPruneValue(value,exprType(value))||
+        if(!var||(!state->node&&!IsA(value,Const))||!LakePartitionPruneValue(value,exprType(value))||
            op->inputcollid!=var->varcollid||
            !LakePartitionPruneOperator(op->opno,exprType(left),exprType(right),
                LakeTimePartitionPruneType(var->vartype)&&
@@ -259,7 +259,7 @@ static Node* LakePartitionPruneQual(LakePartitionPrune* state,Node* node,int dep
         var=LakePartitionPruneVar(state,(Node*)linitial(op->args));
         if(var&&LakeTimePartitionPruneType(var->vartype)&&!LakePartitionComboVersionEnabled())return NULL;
         Node* value=(Node*)lsecond(op->args);
-        if(!var||get_element_type(exprType(value))!=var->vartype||
+        if(!var||(!state->node&&!IsA(value,Const))||get_element_type(exprType(value))!=var->vartype||
            !LakePartitionPruneValue(value,exprType(value))||op->inputcollid!=var->varcollid||
            !LakePartitionPruneOperator(op->opno,var->vartype,var->vartype,true))return NULL;
     }else return NULL;
@@ -272,6 +272,24 @@ static Node* LakePartitionPruneQual(LakePartitionPrune* state,Node* node,int dep
     return normalized?normalized:(Node*)copyObject(node);
 }
 
+static LakePartitionPrune* LakeBuildPartitionPrune(const LakeInlineBinding* binding, Index scanrelid,
+    List* quals, ForeignScanState* node)
+{
+    LakePartitionPrune* state=(LakePartitionPrune*)palloc0(sizeof(LakePartitionPrune));
+    state->binding=binding;state->node=node;state->scanrelid=scanrelid;
+    state->variables=(Var**)palloc0(sizeof(Var*)*binding->column_count);
+    ListCell* cell=NULL;
+    foreach(cell,quals){
+        Node* clause=LakePartitionPruneQual(state,(Node*)lfirst(cell),0);
+        if(clause)state->clauses=lappend(state->clauses,clause);
+    }
+    if(state->clauses==NIL)return NULL;
+    state->skipped=(bool*)palloc0(sizeof(bool)*binding->file_count);
+    state->refresh_context=AllocSetContextCreate(CurrentMemoryContext,"Lake file partition proof",
+        ALLOCSET_DEFAULT_MINSIZE,ALLOCSET_DEFAULT_INITSIZE,ALLOCSET_DEFAULT_MAXSIZE);
+    return state;
+}
+
 LakePartitionPrune* LakePartitionPruneCreate(ForeignScanState* node,const LakeInlineBinding* binding)
 {
     if(!LakePartitionPruneVersionEnabled()||!binding||binding->file_count==0||
@@ -281,19 +299,7 @@ LakePartitionPrune* LakePartitionPruneCreate(ForeignScanState* node,const LakeIn
     /* Extended scan tlists contain setrefs INDEX_VAR mappings. Keep all for
      * that independent DML/row-locator path until its mapping is qualified. */
     if(scan->fdw_scan_tlist!=NIL||scan->scan.scanrelid==0)return NULL;
-    LakePartitionPrune* state=(LakePartitionPrune*)palloc0(sizeof(LakePartitionPrune));
-    state->binding=binding;state->node=node;
-    state->variables=(Var**)palloc0(sizeof(Var*)*binding->column_count);
-    ListCell* cell=NULL;
-    foreach(cell,node->ss.ps.plan->qual){
-        Node* clause=LakePartitionPruneQual(state,(Node*)lfirst(cell),0);
-        if(clause)state->clauses=lappend(state->clauses,clause);
-    }
-    if(state->clauses==NIL)return NULL;
-    state->skipped=(bool*)palloc0(sizeof(bool)*binding->file_count);
-    state->refresh_context=AllocSetContextCreate(CurrentMemoryContext,"Lake file partition proof",
-        ALLOCSET_DEFAULT_MINSIZE,ALLOCSET_DEFAULT_INITSIZE,ALLOCSET_DEFAULT_MAXSIZE);
-    return state;
+    return LakeBuildPartitionPrune(binding, scan->scan.scanrelid, node->ss.ps.plan->qual, node);
 }
 
 /* Do not execute InitPlans or parameter-fetch callbacks merely to prune.
@@ -671,15 +677,14 @@ static void LakePartitionPruneTransformed(LakePartitionPrune* state,const LakeDa
     *clauses=list_concat(list_copy(original),derived);
 }
 
-const bool* LakePartitionPruneRefresh(LakePartitionPrune* state,ExprContext* context)
+static const bool* LakeApplyPartitionPrune(LakePartitionPrune* state)
 {
-    if(!state||context!=state->node->ss.ps.ps_ExprContext)
-        ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),errmsg("lake partition proof has a different execution context")));
     MemoryContextReset(state->refresh_context);
     MemoryContext previous=MemoryContextSwitchTo(state->refresh_context);
     PG_TRY();
     {
-        List* clauses=(List*)LakePartitionPruneParameter((Node*)state->clauses,state);
+        List* clauses = state->node ? (List*)LakePartitionPruneParameter((Node*)state->clauses,state) :
+            state->clauses;
         bool trusted=!LakePartitionPruneUntrusted((Node*)clauses,NULL);
         MemoryContext fileContext=AllocSetContextCreate(state->refresh_context,"Lake single file proof",
             ALLOCSET_DEFAULT_MINSIZE,ALLOCSET_DEFAULT_INITSIZE,ALLOCSET_DEFAULT_MAXSIZE);
@@ -701,6 +706,46 @@ const bool* LakePartitionPruneRefresh(LakePartitionPrune* state,ExprContext* con
     }
     PG_CATCH();{MemoryContextSwitchTo(previous);PG_RE_THROW();}PG_END_TRY();
     return state->skipped;
+}
+
+const bool* LakePartitionPruneRefresh(LakePartitionPrune* state,ExprContext* context)
+{
+    if(!state||context!=state->node->ss.ps.ps_ExprContext)
+        ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),errmsg("lake partition proof has a different execution context")));
+    return LakeApplyPartitionPrune(state);
+}
+
+/* Only constants pass the planner variant of LakePartitionPruneQual.
+ * Reuse the executor's type, operator and transform proof gates. Neither
+ * a Param's value nor a proof result survives into the executable plan. */
+const bool* LakePlanPartitionSkips(const LakeInlineBinding* binding, Index scanrelid, List* quals)
+{
+    if (!binding->file_count || binding->file_count > 256 || quals == NIL || !scanrelid || binding->bound_snapshot_read ||
+        !LakeIdentityPartitioned(binding) || !LakePartitionPruneVersionEnabled())
+        return NULL;
+    LakePartitionPrune* state = LakeBuildPartitionPrune(binding, scanrelid, quals, NULL);
+    if (!state)
+        return NULL;
+    /* Keep planning bounded. At execution the full proof still applies. */
+    if (state->nodes > 4096 / binding->file_count) {
+        MemoryContextDelete(state->refresh_context);
+        return NULL;
+    }
+    int scope = LakeEnterFastValidationScope();
+    const bool* skipped = NULL;
+    PG_TRY();
+    {
+        skipped = LakeApplyPartitionPrune(state);
+    }
+    PG_CATCH();
+    {
+        LakeLeaveFastValidationScope(scope);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+    LakeLeaveFastValidationScope(scope);
+    MemoryContextDelete(state->refresh_context);
+    return skipped;
 }
 
 int LakePartitionPruneSkipped(const LakePartitionPrune* state)

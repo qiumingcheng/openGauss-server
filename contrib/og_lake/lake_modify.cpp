@@ -2,19 +2,34 @@
 #include "postgres.h"
 #include "knl/knl_variable.h"
 #include "lake_txn_private.h"
+#include "lake_index_private.h"
 #include "lake_row_lock.h"
 #include "lake_native_partition.h"
+#include "access/heapam.h"
+#include "access/datavec/diskann.h"
 #include "access/og_lake.h"
+#include "access/og_lake_modify_cost.h"
 #include "catalog/pg_type.h"
+#include "commands/explain.h"
 #include "executor/executor.h"
+#include "executor/spi.h"
 #include "funcapi.h"
 #include "nodes/makefuncs.h"
 #include "nodes/plannodes.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/cost.h"
+#include "optimizer/plancat.h"
+#include "parser/parsetree.h"
+#include "pgxc/pgxc.h"
+#include "utils/datum.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "utils/spccache.h"
+#include <cmath>
+#include <cfloat>
 
-static const int LAKE_MODIFY_PRIVATE_VERSION = 2; /* Tagged object locator. */
+static const int LAKE_MODIFY_LOCATOR_VERSION = 2;
+static const int LAKE_MODIFY_PRIVATE_VERSION = 3; /* Locator ABI 2 plus numeric write estimates. */
 
 struct LakeSeenVersion { uint64 source; uint64 row_id; uint64 begin_snapshot; uint64 token; uint64 file_id; uint64 position; };
 struct LakeModifyState {
@@ -90,7 +105,293 @@ static bool LakeReturningHasSystemColumn(Node* node, void*)
     return expression_tree_walker(node, (bool (*)())LakeReturningHasSystemColumn, NULL);
 }
 
-static List* LakePlanForeignModifyImpl(PlannerInfo* root, ModifyTable* plan, Index, int subplanIndex)
+struct LakeWriteActions {
+    double inserted;
+    double updated;
+    double deleted;
+    double expressionCost;
+};
+
+static double LakeWriteCostValue(double value)
+{
+    const double limit = DBL_MAX / 1024.0;
+    return std::isfinite(value) ? Min(limit, Max(0.0, value)) : limit;
+}
+
+/* The parser builds an inner join for MATCHED-only MERGE, otherwise an
+ * outer join preserving the source. SEMI selectivity estimates the source
+ * rows with at least one match. Extra join output rows are matches too. */
+static double LakeMergeMatchedRows(PlannerInfo* root, const RelOptInfo* target, Plan* input, double rows)
+{
+    ListCell* cell = NULL;
+    bool outer = false;
+    foreach(cell, root->parse->mergeActionList) {
+        if (!((MergeAction*)lfirst(cell))->matched)
+            outer = true;
+    }
+    if (!outer)
+        return rows;
+    if (target != NULL && target->tuples == 0)
+        return 0;
+
+    double sourceRows = rows;
+    if (IsA(input, HashJoin) || IsA(input, MergeJoin) || IsA(input, NestLoop)) {
+        Join* join = (Join*)input;
+        if (join->jointype == JOIN_LEFT)
+            sourceRows = outerPlan(input)->plan_rows;
+        else if (join->jointype == JOIN_RIGHT)
+            sourceRows = innerPlan(input)->plan_rows;
+    }
+    /* If pull-up removed the join boundary we have no overlap statistics. */
+    double fraction = 0.5;
+    foreach(cell, root->join_info_list) {
+        SpecialJoinInfo* info = (SpecialJoinInfo*)lfirst(cell);
+        if (info->jointype != JOIN_LEFT || target == NULL ||
+            !bms_equal(target->relids, info->min_righthand))
+            continue;
+        SpecialJoinInfo semi = *info;
+        semi.jointype = JOIN_SEMI;
+        semi.varratio_cached = false;
+        fraction = clauselist_selectivity(root, semi.join_quals, 0, JOIN_SEMI, &semi, false, false);
+        break;
+    }
+    return rows - Min(rows, Max(0.0, sourceRows * (1.0 - fraction)));
+}
+
+static LakeWriteActions LakeEstimateWriteActions(PlannerInfo* root, ModifyTable* plan,
+    const RelOptInfo* target, Plan* input)
+{
+    LakeWriteActions result = {};
+    double rows = LakeWriteCostValue(input->plan_rows);
+    /* A constant-false Result still has one estimated row after clamping. */
+    if (IsA(input, Result)) {
+        Node* qual = ((Result*)input)->resconstantqual;
+        if (qual != NULL && IsA(qual, List) && list_length((List*)qual) == 1)
+            qual = (Node*)linitial((List*)qual);
+        if (qual != NULL && IsA(qual, Const) && ((Const*)qual)->consttype == BOOLOID &&
+            (((Const*)qual)->constisnull || !DatumGetBool(((Const*)qual)->constvalue)))
+            return result;
+    }
+    if (plan->operation == CMD_INSERT)
+        result.inserted = rows;
+    else if (plan->operation == CMD_UPDATE)
+        result.updated = rows;
+    else if (plan->operation == CMD_DELETE)
+        result.deleted = rows;
+    else if (plan->operation == CMD_MERGE) {
+        double matched = LakeMergeMatchedRows(root, target, input, rows);
+        double unmatched = rows - matched;
+        ListCell* cell = NULL;
+        foreach(cell, plan->mergeActionList) {
+            MergeAction* action = (MergeAction*)lfirst(cell);
+            double* remaining = action->matched ? &matched : &unmatched;
+            if (*remaining <= 0)
+                continue;
+            /* WHEN quals are implicit-AND lists after preprocess_expression. */
+            double selectivity = 1;
+            if (action->qual != NULL) {
+                selectivity = IsA(action->qual, List) ?
+                    clauselist_selectivity(root, (List*)action->qual, 0, JOIN_INNER, NULL, false, false) :
+                    clause_selectivity(root, action->qual, 0, JOIN_INNER, NULL, false, false, false);
+            }
+            double fired = *remaining * Max(0.0, Min(1.0, selectivity));
+            /* Single-node preprocess_targetlist keeps the WHEN expressions
+             * separate from the join output. ExecMerge evaluates the guard
+             * on surviving candidates, then projects only the selected arm.
+             * ON and the source projection are already in the child cost. */
+            if (IS_SINGLE_NODE) {
+                QualCost cost;
+                cost_qual_eval_node(&cost, action->qual, root);
+                result.expressionCost += cost.startup + *remaining * cost.per_tuple;
+                if (fired > 0 && (action->commandType == CMD_INSERT || action->commandType == CMD_UPDATE)) {
+                    cost_qual_eval(&cost, action->targetList, root);
+                    result.expressionCost += cost.startup + fired * cost.per_tuple;
+                }
+            }
+            *remaining -= fired;
+            if (action->commandType == CMD_INSERT)
+                result.inserted += fired;
+            else if (action->commandType == CMD_UPDATE)
+                result.updated += fired;
+            else if (action->commandType == CMD_DELETE)
+                result.deleted += fired;
+        }
+    }
+    return result;
+}
+
+struct LakeWriteIndexes {
+    int count;
+    int graphs;
+    double graph_cost;
+};
+
+/* INSERT has no target scan. Resolve only attached inline indexes by the
+ * host relation key. Building file segments is separate maintenance. */
+static LakeWriteIndexes LakeMaintainedIndexes(Oid relid, Plan* input, CmdType operation, double newRows)
+{
+    LakeWriteIndexes result = {};
+    if (!LakeHasInlineIndexVersion() || !OidIsValid(LakeMetadataOwner()))
+        return result;
+    (void)LakeIndexCatalog();
+    Oid type = OIDOID;
+    Datum arg = ObjectIdGetDatum(relid);
+    Snapshot snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
+    LakeMetaRows* rows = LakeMetadataQuery(
+        "SELECT d.type_oid,c.typmod,c.attnum FROM og_lake_internal.relation_binding r "
+        "JOIN og_lake_internal.index_definition d ON d.binding_id=r.binding_id "
+        "LEFT JOIN og_lake_internal.column_binding c ON c.binding_id=d.binding_id AND c.column_id=d.column_id "
+        "WHERE r.relation_oid=$1 AND d.state='ACTIVE' AND d.inline_index_oid IS NOT NULL",
+        1, &type, &arg, NULL, snapshot, true, SPI_OK_SELECT);
+    result.count = rows->count;
+    for (uint32 i = 0; i < rows->count; ++i) {
+        if (DatumGetObjectId(LakeMetadataValue(rows, i, 1, OIDOID)) != VECTOROID)
+            continue;
+        ++result.graphs;
+        bool absent = false;
+        int dim = DatumGetInt32(LakeMetadataValue(rows, i, 2, INT4OID, true, &absent));
+        int attnum = DatumGetInt32(LakeMetadataValue(rows, i, 3, INT4OID, true, &absent));
+        if (operation == CMD_INSERT && !absent && attnum > 0 && attnum <= list_length(input->targetlist)) {
+            auto* entry = (TargetEntry*)list_nth(input->targetlist, attnum - 1);
+            if (!entry->resjunk && entry->resno == attnum && IsA(entry->expr, Const) &&
+                ((Const*)entry->expr)->constisnull)
+                continue;
+        }
+        /* diskanninsert_internal links a vertex, unlike a scalar leaf
+         * insertion. Use the native default search breadth as a CPU proxy.
+         * Actual graph size, cache hits and future flushes are unknown. */
+        double distance = (1.0 + 0.015 * Max(1, dim)) * u_sess->attr.attr_sql.cpu_operator_cost;
+        result.graph_cost += newRows * (u_sess->attr.attr_sql.cpu_index_tuple_cost +
+            DISKANN_DEFAULT_INDEX_SIZE * distance);
+    }
+    return result;
+}
+
+static double LakeWriteWidth(Relation relation, Plan* input, CmdType operation)
+{
+    /* Non-INSERT inputs also contain locators, old rows and join columns. */
+    double width = getPartitionDataWidth(relation, NULL);
+    if (operation != CMD_INSERT)
+        return width;
+    /* A constant INSERT may have a zero-width Result. Inspect only literals,
+     * never evaluate an expression or fetch a TOAST value while planning. */
+    double literalBytes = 0;
+    ListCell* cell = NULL;
+    foreach(cell, input->targetlist) {
+        TargetEntry* item = (TargetEntry*)lfirst(cell);
+        if (item->resjunk)
+            continue;
+        if (!IsA(item->expr, Const))
+            return Max(width, (double)input->plan_width);
+        Const* value = (Const*)item->expr;
+        if (!value->constisnull)
+            literalBytes += datumGetSize(value->constvalue, value->constbyval, value->constlen);
+    }
+    return input->targetlist != NIL ? literalBytes : width;
+}
+
+static const char* const LAKE_WRITE_LABELS[] = {
+    "Lake Write Cost", "Lake Journal Cost", "Lake Row Lock Cost", "Lake Publish Cost",
+    "Lake Index Maintenance Cost", "Lake Partition Routing Cost", "Lake Insert Rows",
+    "Lake Update Rows", "Lake Delete Rows", "Lake Row Width", "Lake Maintained Indexes",
+    "Lake File Row Fraction", "Lake Latest Row Checks", "Lake Latest Row Check Cost", "Lake Graph Maintenance Cost"
+};
+
+static List* LakeCostModify(PlannerInfo* root, ModifyTable* plan, Index rti, int subplanIndex,
+    Relation relation, bool partitioned)
+{
+    Plan* input = (Plan*)list_nth(plan->plans, subplanIndex);
+    RelOptInfo* target = root->simple_rel_array != NULL && rti < (Index)root->simple_rel_array_size ?
+        root->simple_rel_array[rti] : NULL;
+    LakeWriteActions rows = LakeEstimateWriteActions(root, plan, target, input);
+    double newRows = rows.inserted + rows.updated;
+    double oldRows = rows.updated + rows.deleted;
+    double mutations = rows.inserted + oldRows;
+    double versions = 0;
+    double oneCheck = 0;
+    double fileRows = 0;
+    const LakeInlineBinding* binding = partitioned || target == NULL ? NULL :
+        LakePlanTargetBinding(target, &versions, &oneCheck);
+    bool leafCost = partitioned && target != NULL &&
+        LakePlanPartitionTargetCost(target, &versions, &fileRows, &oneCheck);
+    if (binding != NULL) {
+        for (int i = 0; i < binding->file_count; ++i)
+            fileRows += (double)binding->files[i].record_count;
+    }
+    double fileFraction = fileRows > 0 ? fileRows / Max(versions, fileRows) : 0;
+    double fileEnds = oldRows * fileFraction;
+    double inlineEnds = oldRows - fileEnds;
+    bool local = !partitioned && (binding != NULL ? binding->identity.kind == LAKE_TABLE_LOCAL :
+        LakeTxnFindCreatedTable(RelationGetRelid(relation), false) != NULL);
+    LakeWriteIndexes indexes = {};
+    if (!partitioned && !local)
+        indexes = LakeMaintainedIndexes(RelationGetRelid(relation), input, plan->operation, newRows);
+    double width = LakeWriteWidth(relation, input, plan->operation);
+    double columns = RelationGetDescr(relation)->natts;
+    double tuple = u_sess->attr.attr_sql.cpu_tuple_cost;
+    double op = u_sess->attr.attr_sql.cpu_operator_cost;
+    double index = u_sess->attr.attr_sql.cpu_index_tuple_cost;
+    double sequential = 0;
+    get_tablespace_page_costs(InvalidOid, NULL, &sequential);
+    /* One journal entry per action, payload only for live versions. Charge
+     * a tuple copy per page of memory, never a second read of the input. */
+    double payload = width + (double)SizeofHeapTupleHeader;
+    double journalBytes = mutations * (sizeof(LakeTxnRow) + sizeof(LakeTxnIdentity)) + newRows * payload;
+    double journal = LakeWriteCostValue(rows.expressionCost + mutations * (tuple + op) + newRows * columns * op +
+        journalBytes / BLCKSZ * tuple);
+    /* LakeTxnResolveLatestRow checks uniqueness to EOF for each committed
+     * locator even without a concurrent change. This is an additional read
+     * under a fresh snapshot, with no user quals, projection, or index path.
+     * A marked parent checks one leaf. Use the selected-leaf average there.
+     * Journal-only rows bypass the lock. Mixed private rows are unknown. */
+    double checks = oldRows > 0 && !local && LakeRowLocksEnabled() ? oldRows : 0;
+    if (checks > 0 && partitioned && !leafCost && target != NULL) {
+        double leaves = Max(1, target->partItrs);
+        oneCheck = (target->pages * sequential + target->tuples * (2 * tuple + 4 * op)) / leaves;
+    }
+    double checkCost = checks > 0 ? LakeWriteCostValue(checks * oneCheck) : 0;
+    /* Locator deduplication, ensure row head, then lock by logical ID.
+     * Blocking time, conflicts and EPQ retries cannot be predicted here. */
+    double locks = LakeWriteCostValue(oldRows * 2 * op + checks * 2 * (index + tuple + op) + checkCost);
+    /* Marginal publish work. Ending a delta row updates its MVCC tuple;
+     * a file row emits a compact (file, position, snapshot) delete. INSERT
+     * may switch to a direct file at transaction end, so estimate logical
+     * append bytes, not an assumed codec, flush, or a full commit per SQL. */
+    double versionBytes = payload + 3 * sizeof(int64);
+    double markBytes = SizeofHeapTupleHeader + 3 * sizeof(int64);
+    double publish = LakeWriteCostValue((newRows + oldRows) * tuple + oldRows * (index + 2 * op) +
+        ((newRows + inlineEnds) * versionBytes + fileEnds * markBytes) / BLCKSZ * sequential);
+    double maintenance = LakeWriteCostValue((newRows + inlineEnds) * (indexes.count - indexes.graphs) *
+        (index + op) + indexes.graph_cost);
+    double routing = partitioned ? LakeWriteCostValue(mutations * (tuple + op)) : 0;
+    double total = LakeWriteCostValue(journal + locks + publish + maintenance + routing);
+    plan->plan.total_cost += total;
+
+    /* Copyable plan data only. EXPLAIN must not query the catalogs again. */
+    const double values[] = {total, journal, locks, publish, maintenance, routing,
+        rows.inserted, rows.updated, rows.deleted, width, (double)indexes.count, fileFraction, checks, checkCost, indexes.graph_cost};
+    static_assert(lengthof(values) == lengthof(LAKE_WRITE_LABELS), "lake write estimate layout");
+    List* result = list_make1(makeInteger(LAKE_MODIFY_PRIVATE_VERSION));
+    for (Size i = 0; i < lengthof(values); ++i)
+        result = lappend(result, makeFloat(psprintf("%.17e", values[i])));
+    return result;
+}
+
+List* LakePlanPartitionModifyCost(PlannerInfo* root, ModifyTable* plan, Index rti, int subplanIndex)
+{
+    RangeTblEntry* rte = rt_fetch(rti, root->parse->rtable);
+    if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION || list_length(plan->plans) != 1 ||
+        (plan->operation != CMD_INSERT && plan->operation != CMD_UPDATE && plan->operation != CMD_DELETE))
+        return NIL;
+    Relation relation = heap_open(rte->relid, NoLock);
+    List* result = NIL;
+    if (LakeHasNativePartitionMarker(relation))
+        result = LakeCostModify(root, plan, rti, subplanIndex, relation, true);
+    heap_close(relation, NoLock);
+    return result;
+}
+
+static List* LakePlanForeignModifyImpl(PlannerInfo* root, ModifyTable* plan, Index rti, int subplanIndex)
 {
     LakeCheckQueryPermissions(root->parse);
     if ((plan->operation != CMD_INSERT && plan->operation != CMD_UPDATE && plan->operation != CMD_DELETE &&
@@ -102,7 +403,10 @@ static List* LakePlanForeignModifyImpl(PlannerInfo* root, ModifyTable* plan, Ind
     if (plan->returningLists != NIL &&
         LakeReturningHasSystemColumn((Node*)list_nth(plan->returningLists, subplanIndex), NULL))
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("native lake RETURNING does not expose heap system columns")));
-    return list_make1(makeInteger(LAKE_MODIFY_PRIVATE_VERSION)); /* locator ABI, never an execution pointer */
+    Relation relation = heap_open(getrelid(rti, root->parse->rtable), NoLock);
+    List* result = LakeCostModify(root, plan, rti, subplanIndex, relation, false);
+    heap_close(relation, NoLock);
+    return result;
 }
 
 static List* LakePlanForeignModify(PlannerInfo* root, ModifyTable* plan, Index rti, int subplanIndex)
@@ -121,6 +425,38 @@ static List* LakePlanForeignModify(PlannerInfo* root, ModifyTable* plan, Index r
     PG_END_TRY();
     LakeLeaveFastValidationScope(fastScope);
     return result;
+}
+
+static bool LakeHasWriteEstimate(List* data)
+{
+    if (list_length(data) != lengthof(LAKE_WRITE_LABELS) + 1 || linitial(data) == NULL ||
+        !IsA(linitial(data), Integer) || intVal(linitial(data)) != LAKE_MODIFY_PRIVATE_VERSION)
+        return false;
+    ListCell* cell = NULL;
+    for_each_cell(cell, lnext(list_head(data))) {
+        if (lfirst(cell) == NULL || !IsA(lfirst(cell), Float))
+            return false;
+    }
+    return true;
+}
+
+void LakeExplainModifyCost(ModifyTableState* state, ExplainState* es)
+{
+    ModifyTable* plan = (ModifyTable*)state->ps.plan;
+    ResultRelInfo* target = state->resultRelInfo;
+    if (target == NULL || list_length(plan->fdwPrivLists) != 1 || linitial(plan->fdwPrivLists) == NULL)
+        return;
+    if ((target->ri_FdwRoutine == NULL || target->ri_FdwRoutine->PlanForeignModify != LakePlanForeignModify) &&
+        !LakeHasNativePartitionMarker(target->ri_RelationDesc))
+        return;
+    List* data = (List*)linitial(plan->fdwPrivLists);
+    if (!LakeHasWriteEstimate(data))
+        return;
+    ListCell* cell = NULL;
+    int field = 0;
+    for_each_cell(cell, lnext(list_head(data))) {
+        ExplainPropertyFloat(LAKE_WRITE_LABELS[field++], floatVal(lfirst(cell)), 4, es);
+    }
 }
 
 static AttrNumber LakeFindJunk(List* targetlist, const char* name, Oid expectedType)
@@ -148,7 +484,9 @@ static void LakeBeginForeignModifyImpl(ModifyTableState* node, ResultRelInfo* in
     if (node->operation == CMD_MERGE && !LakeRowLocksEnabled())
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
             errmsg("native lake MERGE requires row-lock support")));
-    if (list_length(privateData) != 1 || intVal(linitial(privateData)) != LAKE_MODIFY_PRIVATE_VERSION)
+    bool legacyPlan = list_length(privateData) == 1 && linitial(privateData) != NULL &&
+        IsA(linitial(privateData), Integer) && intVal(linitial(privateData)) == LAKE_MODIFY_LOCATOR_VERSION;
+    if (!legacyPlan && !LakeHasWriteEstimate(privateData))
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("unsupported native lake modification plan version")));
     EState* estate = node->ps.state;
     LakeTxnTable* table = LakeTxnReadStatementTable(RelationGetRelid(info->ri_RelationDesc), estate->es_snapshot);

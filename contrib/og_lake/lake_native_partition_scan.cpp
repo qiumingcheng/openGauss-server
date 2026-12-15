@@ -5,8 +5,8 @@
 #include "lake_txn_private.h"
 #include "lake_inline_reader.h"
 #include "lake_cost.h"
-#include "utils/spccache.h"
 #include "access/og_lake.h"
+#include "access/og_lake_modify_cost.h"
 #include "access/heapam.h"
 #include "commands/explain.h"
 #include "executor/executor.h"
@@ -20,6 +20,7 @@
 #include "optimizer/cost.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/planmain.h"
+#include "optimizer/plancat.h"
 #include "optimizer/pruning.h"
 #include "optimizer/restrictinfo.h"
 #include "optimizer/stream_check.h"
@@ -29,7 +30,11 @@
 #include "utils/snapmgr.h"
 #include "utils/rel_gs.h"
 
-struct LakeNativeReadPlan { Cost startup,total; double physical; };
+struct LakeNativeReadPlan {
+    Cost startup, total;
+    double physical, file_rows, leaf_check;
+    List* display;
+};
 struct LakeNativeReadState {
     MemoryContext context;
     MemoryContext leaf_context;
@@ -57,7 +62,7 @@ static Snapshot LakeNativePlannerSnapshot(void)
  * ledger. pg_class equivalent pages are never used as heap I/O addresses or
  * as a claim about remote/object-store latency. */
 static LakeNativeReadPlan* LakeNativeAnalyzedCost(PlannerInfo* root,RelOptInfo* rel,Relation parent,
-    LakeInlineBinding** bindings,int count,double physical,double dataPages)
+    LakeInlineBinding** bindings,int count,double physical,double dataPages,const LakeDeltaSize& delta)
 {
     bool analyzed=parent->rd_rel->relpages>0&&parent->rd_rel->reltuples>=0;
     double visible=analyzed?(double)parent->rd_rel->reltuples:physical;
@@ -68,45 +73,44 @@ static LakeNativeReadPlan* LakeNativeAnalyzedCost(PlannerInfo* root,RelOptInfo* 
        (rte->isContainSubPartition&&OidIsValid(rte->subpartitionOid)))
         pseudo=PartitionPseudoPredicate(root,rel,rte);
     set_baserel_size_estimates(root,rel,pseudo);list_free_deep(pseudo);
-    double fileIo=0,inlineIo=0;int files=0;
+    int files=0;
     for(int i=0;i<count;++i){
         LakeInlineBinding* binding=bindings[i];
         if(binding->file_count<0||(Size)binding->file_count>MaxAllocSize/sizeof(LakeDataFile)-(Size)files)
             ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("native parent planner file inventory is too large")));
         files+=binding->file_count;
-        double localPage=u_sess->attr.attr_sql.seq_page_cost;
-        if(OidIsValid(binding->inline_oid)){
-            Relation carrier=heap_open(binding->inline_oid,AccessShareLock);
-            get_tablespace_page_costs(carrier->rd_rel->reltablespace,NULL,&localPage);heap_close(carrier,NoLock);
-        }
-        inlineIo+=LakeInlinePhysicalPages(binding)*localPage;
-        for(int f=0;f<binding->file_count;++f){
-            const LakeDataFile* file=&binding->files[f];
-            /* A restrictive predicate or lower visible count does not erase
-             * old physical versions, footer/data or deletion-object reads. */
-            fileIo+=ceil((double)file->file_bytes/BLCKSZ)*u_sess->attr.attr_sql.seq_page_cost;
-            if(file->deletes)fileIo+=ceil((double)file->deletes->file_bytes/BLCKSZ)*u_sess->attr.attr_sql.seq_page_cost;
-        }
     }
-    if(files<0||(Size)files>MaxAllocSize/sizeof(LakeDataFile))
-        ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("native parent planner file inventory is too large")));
     LakeInlineBinding merged={};merged.inline_oid=InvalidOid;merged.file_count=files;
     merged.files=(LakeDataFile*)palloc0(sizeof(LakeDataFile)*Max(1,files));
     int at=0;for(int i=0;i<count;++i)for(int f=0;f<bindings[i]->file_count;++f)merged.files[at++]=bindings[i]->files[f];
-    double startup=rel->baserestrictcost.startup;
-    double visibility=physical*(u_sess->attr.attr_sql.cpu_tuple_cost+3*u_sess->attr.attr_sql.cpu_operator_cost);
-    /* No leaf distribution is invented. Work is bounded by the selected
-     * physical estimate; output cardinality above uses the host statistics. */
-    double visibleWork=Min(visible,physical)*(u_sess->attr.attr_sql.cpu_tuple_cost+rel->baserestrictcost.per_tuple);
-    double target=0;
-    if(root->parse->is_flt_frame){startup+=rel->reltarget->cost.startup;target=rel->reltarget->cost.per_tuple*rel->rows;}
-    double total=startup+fileIo+inlineIo+visibility+visibleWork+target;
-    LakeCostLedger* ledger=LakeCostCreate(&merged,startup,total,visible,physical,visibility,visibleWork,target,0,
-        u_sess->attr.attr_sql.seq_page_cost,u_sess->attr.attr_sql.random_page_cost,
-        u_sess->attr.attr_sql.cpu_tuple_cost,u_sess->attr.attr_sql.cpu_operator_cost,false);
+    /* The partition bridge reads complete rows from the selected leaves.
+     * Parent statistics still control SQL cardinality after pruning. */
+    LakeCostInput input = {};
+    input.delta = delta;
+    input.inline_rows = delta.estimated_rows;
+    input.visible_rows = Min(visible, physical);
+    input.visible_cpu = input.visible_rows * (u_sess->attr.attr_sql.cpu_tuple_cost + rel->baserestrictcost.per_tuple);
+    input.total_columns = input.projected_columns = RelationGetDescr(parent)->natts;
+    input.projected_width = get_relation_data_width(RelationGetRelid(parent), InvalidOid, NULL);
+    input.startup = rel->baserestrictcost.startup;
+    if (root->parse->is_flt_frame) {
+        input.startup += rel->reltarget->cost.startup;
+        input.target_cpu = rel->reltarget->cost.per_tuple * rel->rows;
+    }
+    LakeCostLedger* ledger = LakeCostCreate(&merged, input);
     LakeCostResult full=LakeCostFinish(ledger);
     auto* result=(LakeNativeReadPlan*)palloc0(sizeof(LakeNativeReadPlan));
-    result->physical=physical;result->startup=full.startup;result->total=full.total;return result;
+    result->physical = physical;
+    result->file_rows = full.file_rows;
+    result->startup = full.startup;
+    result->total = full.total;
+    result->display = LakeCostDisplay(full);
+    /* Rechecking a locked row reads its one leaf without the SQL predicate
+     * or projection. No row-to-leaf distribution is known at planning time. */
+    double storage = full.delta_cost + full.file_cost - input.visible_cpu - input.target_cpu;
+    double compare = input.visible_rows * (u_sess->attr.attr_sql.cpu_tuple_cost + u_sess->attr.attr_sql.cpu_operator_cost);
+    result->leaf_check = count > 0 ? (Max(0.0, storage) + compare) / count : 0;
+    return result;
 }
 
 static void LakeNativeReadSize(PlannerInfo* root,RelOptInfo* rel,Oid relationOid)
@@ -126,27 +130,43 @@ static void LakeNativeReadSize(PlannerInfo* root,RelOptInfo* rel,Oid relationOid
     List* seqs=rel->pruning_result->ls_rangeSelectedPartitions;List* numbers=rel->pruning_result->ls_selectedPartitionnos;
     if(list_length(seqs)!=list_length(numbers)||list_length(seqs)>LakeNativePartitionLeafLimit())
         ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid native lake pruning result")));
-    rel->partItrs=list_length(seqs);double physical=0,pages=0;
+    rel->partItrs=list_length(seqs);double physical=0,filePages=0;
+    LakeDeltaSize delta = {};
     LakeInlineBinding* selected[LAKE_NATIVE_RANGE_LEAF_LIMIT]={};int selectedCount=0;
     ListCell* a=NULL;ListCell* b=NULL;
     forboth(a,seqs,b,numbers){int no=lfirst_int(b);Oid oid=getPartitionOidFromSequence(parent,lfirst_int(a),no);
         LakeNativePartitionIdentity key={relationOid,oid,no};LakeNativeLeafReadBinding leaf=LakeLoadNativePartitionLeaf(parent,&key,snapshot);
         selected[selectedCount++]=leaf.binding;
         for(int f=0;f<leaf.binding->file_count;++f){physical+=leaf.binding->files[f].record_count;
-            pages+=ceil((double)leaf.binding->files[f].file_bytes/BLCKSZ);}
-        physical+=LakeInlinePhysicalPages(leaf.binding)*Max(1.0,BLCKSZ/Max(1,rel->reltarget->width));
-        pages+=LakeInlinePhysicalPages(leaf.binding);
+            filePages+=ceil((double)leaf.binding->files[f].file_bytes/BLCKSZ);}
+        LakeMeasureDelta(leaf.binding, &delta);
     }
+    physical += delta.estimated_rows;
     if(LakeNativePartitionAnalyzeVersionEnabled()){
-        rel->fdw_private=LakeNativeAnalyzedCost(root,rel,parent,selected,selectedCount,physical,pages);
+        double pages = filePages + delta.heap_pages + delta.toast_pages;
+        rel->fdw_private=LakeNativeAnalyzedCost(root,rel,parent,selected,selectedCount,physical,pages,delta);
         heap_close(parent,NoLock);return;
     }
     QualCost qual;cost_qual_eval(&qual,rel->baserestrictinfo,root);
     LakeNativeReadPlan* cost=(LakeNativeReadPlan*)palloc0(sizeof(LakeNativeReadPlan));
     cost->physical=physical;cost->startup=qual.startup;
-    cost->total=cost->startup+pages*u_sess->attr.attr_sql.seq_page_cost+
+    cost->total=cost->startup+delta.io_cost+filePages*u_sess->attr.attr_sql.seq_page_cost+
         physical*(u_sess->attr.attr_sql.cpu_tuple_cost+qual.per_tuple);
     rel->rows=clamp_row_est(physical);rel->fdw_private=cost;heap_close(parent,NoLock);
+}
+
+bool LakePlanPartitionTargetCost(const RelOptInfo* rel, double* versions, double* fileRows, double* checkCost)
+{
+    if (!rel || !rel->fdw_private || !rel->fdwroutine ||
+        rel->fdwroutine->GetForeignRelSize != LakeNativeReadSize)
+        return false;
+    const auto* cost = (const LakeNativeReadPlan*)rel->fdw_private;
+    if (cost->display == NIL) /* older contract without per-source estimates */
+        return false;
+    *versions = cost->physical;
+    *fileRows = cost->file_rows;
+    *checkCost = cost->leaf_check;
+    return true;
 }
 
 static void LakeNativeReadPaths(PlannerInfo* root,RelOptInfo* rel,Oid)
@@ -168,6 +188,37 @@ static bool LakeNativeRejectSystemVar(Node* node,LakeNativeSystemVar* context)
     return expression_tree_walker(node,(bool(*)())LakeNativeRejectSystemVar,context);
 }
 
+/* Legacy layouts contain only the tag and optional locator positions.
+ * One trailing list carries diagnostics, never execution permissions. */
+LakeNativeReadKind LakeNativeReadLayout(List* data, List** costs)
+{
+    if (costs)
+        *costs = NIL;
+    if (!data || !IsA(data, List) || !linitial(data) || !IsA(linitial(data), Integer))
+        return LAKE_NATIVE_READ_INVALID;
+    int kind = intVal(linitial(data));
+    int fields = kind == LAKE_NATIVE_READ_COLUMNS ? 1 : kind == LAKE_NATIVE_READ_LOCATOR ? 3 : 0;
+    int length = list_length(data);
+    if (!fields || (length != fields && length != fields + 1))
+        return LAKE_NATIVE_READ_INVALID;
+    if (kind == LAKE_NATIVE_READ_LOCATOR && (!lsecond(data) || !IsA(lsecond(data), Integer) ||
+            !lthird(data) || !IsA(lthird(data), Integer)))
+        return LAKE_NATIVE_READ_INVALID;
+    if (length > fields) {
+        List* display = (List*)llast(data);
+        if (!display || !IsA(display, List))
+            return LAKE_NATIVE_READ_INVALID;
+        ListCell* cell = NULL;
+        foreach (cell, display) {
+            if (!lfirst(cell) || !IsA(lfirst(cell), Float))
+                return LAKE_NATIVE_READ_INVALID;
+        }
+        if (costs)
+            *costs = display;
+    }
+    return (LakeNativeReadKind)kind;
+}
+
 static ForeignScan* LakeNativeReadPlanNode(PlannerInfo* root,RelOptInfo* rel,Oid relationOid,ForeignPath*,List* target,List* clauses,Plan*)
 {
     LakeNativeSystemVar context={rel->relid};List* quals=extract_actual_clauses(clauses,false);
@@ -182,7 +233,7 @@ static ForeignScan* LakeNativeReadPlanNode(PlannerInfo* root,RelOptInfo* rel,Oid
             locator=entry->expr;
         }
     }
-    List* scanList=NIL;List* privateData=list_make1(makeInteger(1));
+    List* scanList=NIL;List* privateData=list_make1(makeInteger(LAKE_NATIVE_READ_COLUMNS));
     if(locator) {
         if(!LakeNativePartitionMutationVersionEnabled())
             ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("native parent locator scan is not activated")));
@@ -197,9 +248,12 @@ static ForeignScan* LakeNativeReadPlanNode(PlannerInfo* root,RelOptInfo* rel,Oid
         Var* whole=makeWholeRowVar(planner_rt_fetch(rel->relid,root),rel->relid,0,false);
         scanList=lappend(scanList,makeTargetEntry((Expr*)whole,descriptor->natts+1,pstrdup("og_lake_old_row"),false));
         scanList=lappend(scanList,makeTargetEntry((Expr*)copyObject(locator),descriptor->natts+2,pstrdup("og_lake_row_locator"),false));
-        privateData=list_make3(makeInteger(2),makeInteger(descriptor->natts+1),makeInteger(descriptor->natts+2));
+        privateData=list_make3(makeInteger(LAKE_NATIVE_READ_LOCATOR),makeInteger(descriptor->natts+1),makeInteger(descriptor->natts+2));
         heap_close(parent,NoLock);
     }
+    const auto* cost = (const LakeNativeReadPlan*)rel->fdw_private;
+    if (cost && cost->display != NIL)
+        privateData = lappend(privateData, copyObject(cost->display));
     return make_foreignscan(target,quals,rel->relid,NIL,privateData,scanList,NIL,NULL);
 }
 
@@ -272,9 +326,9 @@ static void LakeNativeReadBegin(ForeignScanState* node,int flags)
        u_sess->utils_cxt.XactIsoLevel!=XACT_READ_COMMITTED)
         ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("native lake parent scan requires serial row READ COMMITTED execution")));
     ForeignScan* plan=(ForeignScan*)node->ss.ps.plan;
-    bool business=list_length(plan->fdw_private)==1&&IsA(linitial(plan->fdw_private),Integer)&&intVal(linitial(plan->fdw_private))==1;
-    bool locator=list_length(plan->fdw_private)==3&&IsA(linitial(plan->fdw_private),Integer)&&intVal(linitial(plan->fdw_private))==2&&
-        IsA(lsecond(plan->fdw_private),Integer)&&IsA(lthird(plan->fdw_private),Integer)&&LakeNativePartitionMutationVersionEnabled();
+    LakeNativeReadKind layout = LakeNativeReadLayout(plan->fdw_private);
+    bool business = layout == LAKE_NATIVE_READ_COLUMNS;
+    bool locator = layout == LAKE_NATIVE_READ_LOCATOR && LakeNativePartitionMutationVersionEnabled();
     int columns=RelationGetDescr(node->ss.ss_currentRelation)->natts;
     if((!business&&!locator)||(business&&node->ss.ss_ScanTupleSlot->tts_tupleDescriptor->natts!=columns)||
        (locator&&(intVal(lsecond(plan->fdw_private))!=columns+1||intVal(lthird(plan->fdw_private))!=columns+2||
@@ -365,6 +419,11 @@ static void LakeNativeReadExplain(ForeignScanState* node,ExplainState* explain)
         else if(PartitionMapIsHash(parent->partMap))label="certified native HASH leaves";
     }
     ExplainPropertyText("Native Lake Parent",label,explain);
+    if (explain->verbose && explain->costs && node && node->ss.ps.plan) {
+        List* display = NIL;
+        if (LakeNativeReadLayout(((ForeignScan*)node->ss.ps.plan)->fdw_private, &display) != LAKE_NATIVE_READ_INVALID)
+            LakeExplainCosts(display, explain);
+    }
 }
 
 bool LakeIsNativePartitionRoutine(const FdwRoutine* routine)

@@ -2,6 +2,7 @@
 #include "postgres.h"
 #include "lake_column_layout.h"
 #include "lake_inline_sources.h"
+#include "lake_cost.h"
 #include "lake_autoanalyze.h"
 #include "knl/knl_variable.h"
 #include "lake_txn_private.h"
@@ -16,7 +17,11 @@
 #include "foreign/foreign.h"
 #include "miscadmin.h"
 #include "pgxc/pgxc.h"
+#include "optimizer/plancat.h"
 #include "storage/buf/bufmgr.h"
+#include "storage/buf/bufpage.h"
+#include "utils/spccache.h"
+#include <math.h>
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/rel_gs.h"
@@ -60,20 +65,45 @@ static void LakeAnalyzeAdmission(Relation relation, void* additionalData, bool e
     LakeTxnRejectBoundSnapshotWrite(GetForeignTable(RelationGetRelid(relation))->serverid);
 }
 
-/* Whole carrier data storage only. Indexes, VM/FSM and metadata are excluded.
- * The physical measurement is approximate during concurrent extension; it
- * does not control logical visibility or row counts. */
-BlockNumber LakeInlinePhysicalPages(const LakeInlineBinding* binding)
+/* The density belongs to the physical carrier, including ended versions and
+ * deletion markers. Its TOAST chunks and a query's projected width tell us
+ * nothing about the number of heap tuples. Follow plancat's width fallback. */
+static double LakeEstimateDeltaRows(Relation carrier, BlockNumber pages)
 {
-    if (LakeInlineReadSourceCount(binding)==0) return 0;
+    if (pages == 0)
+        return 0;
+    Form_pg_class stats = carrier->rd_rel;
+    if (stats->relpages > 0 && stats->reltuples > 0)
+        return (double)stats->reltuples * pages / stats->relpages;
+    double dataWidth = get_relation_data_width(RelationGetRelid(carrier), InvalidOid, NULL);
+    double width = dataWidth + sizeof(HeapTupleHeaderData) + sizeof(ItemPointerData);
+    return rint(pages * Max(1.0, (BLCKSZ - SizeOfPageHeaderData) / width));
+}
+
+static double LakeDeltaReadIo(Relation relation, BlockNumber pages)
+{
+    double sequential;
+    get_tablespace_page_costs(relation->rd_rel->reltablespace, NULL, &sequential);
+    return pages * sequential;
+}
+
+/* Accumulate one leaf, including historical carriers. Index, VM and FSM pages
+ * are excluded. Concurrent extension can change estimates, never visibility. */
+void LakeMeasureDelta(const LakeInlineBinding* binding, LakeDeltaSize* size, bool estimateRows)
+{
+    int sources = LakeInlineReadSourceCount(binding);
+    if (sources == 0) return;
     Relation volatile carrier = NULL;
     Relation volatile toast = NULL;
-    uint64 pages = 0;
     PG_TRY();
     {
-        for(int source=0;source<LakeInlineReadSourceCount(binding);++source){
-            carrier = heap_open(LakeInlineReadSourceOid(binding,source), AccessShareLock);
-            pages += RelationGetNumberOfBlocks((Relation)carrier);
+        for (int source = 0; source < sources; ++source) {
+            carrier = heap_open(LakeInlineReadSourceOid(binding, source), AccessShareLock);
+            BlockNumber pages = RelationGetNumberOfBlocks((Relation)carrier);
+            size->heap_pages += pages;
+            if (estimateRows)
+                size->estimated_rows += LakeEstimateDeltaRows((Relation)carrier, pages);
+            size->io_cost += LakeDeltaReadIo((Relation)carrier, pages);
             Oid toastOid = ((Relation)carrier)->rd_rel->reltoastrelid;
             if (OidIsValid(toastOid)) {
                 toast = heap_open(toastOid, AccessShareLock);
@@ -81,15 +111,14 @@ BlockNumber LakeInlinePhysicalPages(const LakeInlineBinding* binding)
                     ((Relation)toast)->rd_rel->relowner != ((Relation)carrier)->rd_rel->relowner)
                     ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
                         errmsg("native lake inline TOAST dependency is not trusted")));
-                pages += RelationGetNumberOfBlocks((Relation)toast);
+                BlockNumber toastPages = RelationGetNumberOfBlocks((Relation)toast);
+                size->toast_pages += toastPages;
+                size->io_cost += LakeDeltaReadIo((Relation)toast, toastPages);
                 heap_close((Relation)toast, NoLock);
                 toast = NULL;
             }
             heap_close((Relation)carrier, NoLock);
             carrier = NULL;
-            if (pages > (uint64)MaxBlockNumber)
-                ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-                    errmsg("native lake ANALYZE data size exceeds its page-count interface")));
         }
     }
     PG_CATCH();
@@ -99,6 +128,16 @@ BlockNumber LakeInlinePhysicalPages(const LakeInlineBinding* binding)
         PG_RE_THROW();
     }
     PG_END_TRY();
+}
+
+BlockNumber LakeInlinePhysicalPages(const LakeInlineBinding* binding)
+{
+    LakeDeltaSize delta = {};
+    LakeMeasureDelta(binding, &delta, false);
+    double pages = delta.heap_pages + delta.toast_pages;
+    if (pages > (double)MaxBlockNumber)
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+            errmsg("native lake ANALYZE data size exceeds its page-count interface")));
     return (BlockNumber)pages;
 }
 

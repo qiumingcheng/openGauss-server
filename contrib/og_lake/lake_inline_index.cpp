@@ -1,7 +1,8 @@
 /* Reuse the host B-tree builder and IndexAM for private inline carriers.
  * This is an index over physical versions, not a second lake row authority. */
 #include "postgres.h"
-#include "lake_cost.h"
+#include "lake_inline_cost.h"
+#include "lake_inline_sources.h"
 #include "knl/knl_variable.h"
 #include "lake_scalar_key.h"
 #include "lake_index_private.h"
@@ -24,6 +25,8 @@
 #include "catalog/pg_opclass.h"
 #include "catalog/pg_opfamily.h"
 #include "catalog/pg_type.h"
+#include "catalog/pg_statistic.h"
+#include "storage/buf/bufmgr.h"
 #include "access/skey.h"
 #include "commands/defrem.h"
 #include "executor/spi.h"
@@ -457,6 +460,73 @@ bool LakeInlineIndexAvailable(const LakeInlineBinding* binding,const char* uuid,
     return usable;
 }
 
+struct LakeDeltaBtree {
+    LakeDeltaPageCosts heap;
+    double pages, random, sequential, correlation, nullFraction, distinct;
+    bool searchArray, searchNulls;
+};
+
+static LakeDeltaBtree LakeDeltaBtreeStats(Relation index, Oid keyType)
+{
+    LakeDeltaBtree stats = {};
+    stats.heap = LakeDeltaHeapPrices(index->rd_index->indrelid);
+    stats.searchArray = index->rd_am->amsearcharray;
+    stats.searchNulls = index->rd_am->amsearchnulls;
+    double blocks = RelationGetNumberOfBlocks(index);
+    stats.pages = Max(1.0, blocks - 1.0); /* exclude metapage */
+    get_tablespace_page_costs(index->rd_rel->reltablespace, &stats.random, &stats.sequential);
+    stats.nullFraction = -1;
+    /* The carrier's physical column numbers differ from the SQL descriptor.
+     * Read only numeric statistics. Never run user operators on private data. */
+    HeapTuple tuple = SearchSysCache4(STATRELKINDATTINH, ObjectIdGetDatum(index->rd_index->indrelid),
+        CharGetDatum(STARELKIND_CLASS), Int16GetDatum(index->rd_index->indkey.values[0]), BoolGetDatum(false));
+    if (HeapTupleIsValid(tuple)) {
+        Form_pg_statistic column = (Form_pg_statistic)GETSTRUCT(tuple);
+        stats.nullFraction = column->stanullfrac;
+        stats.distinct = column->stadistinct;
+        Oid sortOp = get_opfamily_member(index->rd_opfamily[0], keyType, keyType, BTLessStrategyNumber);
+        float4* numbers = NULL;
+        int count = 0;
+        if (OidIsValid(sortOp) && get_attstatsslot(tuple, InvalidOid, 0, STATISTIC_KIND_CORRELATION,
+                sortOp, NULL, NULL, NULL, &numbers, &count)) {
+            if (count == 1 && fabs(numbers[0]) <= 1)
+                stats.correlation = numbers[0];
+            free_attstatsslot(InvalidOid, NULL, 0, numbers, count);
+        }
+        ReleaseSysCache(tuple);
+    }
+    return stats;
+}
+
+static void LakeCostDeltaBtree(PlannerInfo* root, LakeCostLedger* cost, const LakeDeltaBtree& index,
+    int nullMode, bool equality, double selectivity, double probes)
+{
+    double rows = cost->inline_rows;
+    if (index.nullFraction >= 0 && index.nullFraction <= 1) {
+        if (nullMode != 0)
+            selectivity = nullMode == 1 ? index.nullFraction : 1 - index.nullFraction;
+        else if (equality && index.distinct != 0) {
+            double distinct = index.distinct < 0 ? -index.distinct * rows : index.distinct;
+            selectivity = (1 - index.nullFraction) * Min(1.0, probes / Max(1.0, distinct));
+        }
+    }
+    double hits = Min(rows, ceil(rows * selectivity));
+    /* One root-to-leaf search per key. Upper levels and the first leaf are
+     * startup, subsequent leaves are sequential within each probe's range.
+     * Approximate fanout with a 32-byte pivot and half-full internal pages. */
+    double fanout = Max(2.0, BLCKSZ / 64.0);
+    double upper = Min(index.pages - 1, ceil(log(index.pages) / log(fanout)));
+    double leaves = Min(index.pages - upper, Max(probes, ceil((index.pages - upper) * selectivity)));
+    double randomLeaves = Min(leaves, probes);
+    double comparisons = ceil(log(Max(2.0, rows)) / log(2.0));
+    cost->inline_prepare += (upper + 1) * index.random + comparisons * cost->cpu_operator;
+    double io = (randomLeaves - 1) * index.random + (leaves - randomLeaves) * index.sequential +
+        LakeDeltaHeapIo(root, *cost, index.heap, index.pages, hits, index.correlation);
+    double cpu = (probes - 1) * comparisons * cost->cpu_operator +
+        hits * (u_sess->attr.attr_sql.cpu_index_tuple_cost + cost->cpu_operator);
+    LakeDeltaIndexRun(cost, hits, io, cpu);
+}
+
 void LakeAddInlineIndexPaths(PlannerInfo* root,RelOptInfo* relation,Oid relationOid,double startup,double total,const LakeCostLedger* ledger)
 {
     if(!LakeHasInlineIndexVersion() || root->parse->commandType!=CMD_SELECT ||
@@ -464,23 +534,7 @@ void LakeAddInlineIndexPaths(PlannerInfo* root,RelOptInfo* relation,Oid relation
     Snapshot snapshot=ActiveSnapshotSet()?GetActiveSnapshot():GetTransactionSnapshot();
     LakeInlineBinding* binding=LakeLoadInlineBinding(relationOid,snapshot);
     if((!LakeIxSmpExtendedVersionEnabled()&&(LakeBindingHasBinary(binding)||LakeBindingHasUuid(binding)||LakeBindingHasJson(binding)||LakeBindingHasNumeric(binding)))||binding->has_dropped_columns||binding->identity.kind!=LAKE_TABLE_PERMANENT||(!LakePartitionComboVersionEnabled()&&LakeIdentityPartitioned(binding)))return;
-    double seqCost=0,randomCost=0;get_tablespace_page_costs(InvalidOid,&randomCost,&seqCost);
-    double pages=0,inlineVersions=0;bool nativeCarrier=false;
-    if(OidIsValid(binding->inline_oid)){
-        Relation carrier=heap_open(binding->inline_oid,AccessShareLock);nativeCarrier=true;
-        get_tablespace_page_costs(carrier->rd_rel->reltablespace,&randomCost,&seqCost);
-        pages=(double)LakeInlinePhysicalPages(binding);
-        /* This is the carrier's own stored-version work, never the lake's
-         * visible reltuples. Ended lake versions are still ordinary carrier
-         * tuples. With stale/missing carrier statistics, data+TOAST pages and
-         * native descriptor width give a coarse, deliberately conservative
-         * estimate. No subtraction of live lake rows/file rows is valid. */
-        double width=Max(1,get_relation_data_width(binding->inline_oid,InvalidOid,NULL));
-        inlineVersions=pages*BLCKSZ/(width+sizeof(HeapTupleHeaderData));
-        if(carrier->rd_rel->relpages>0&&carrier->rd_rel->reltuples>=0)
-            inlineVersions=Max(inlineVersions,(double)carrier->rd_rel->reltuples);
-        heap_close(carrier,NoLock);
-    }
+    bool nativeCarrier=OidIsValid(binding->inline_oid);
     Oid type=UUIDOID;Datum arg=DirectFunctionCall1(uuid_in,CStringGetDatum(binding->binding_id));
     LakeMetaRows* definitions=LakeMetadataQuery("SELECT index_uuid::text,column_id,type_oid,inline_index_oid,"
         "COALESCE(definition->>'kind',''),COALESCE(definition->>'method',''),index_name::text FROM "
@@ -502,8 +556,21 @@ void LakeAddInlineIndexPaths(PlannerInfo* root,RelOptInfo* relation,Oid relation
         double coveredRows,coveredBytes,coveredGroups;int coveredFiles;
         LakeCostLedger* costLedger=ledger?LakeCostCopy(ledger):NULL;
         LakeScalarFileCoverageEstimate(binding,uuid,column+1,snapshot,&coveredRows,&coveredBytes,&coveredGroups,&coveredFiles,costLedger);
-        if(!inlineUsable&&coveredFiles==0)continue;
-        if(!inlineUsable)indexOid=InvalidOid;
+        if (!inlineUsable && coveredFiles == 0) {
+            LakeCostFree(costLedger);
+            continue;
+        }
+        LakeDeltaBtree indexStats = {};
+        if (inlineUsable) {
+            Relation index = LakeOpenInlineIndex(indexOid, binding, column + 1);
+            indexStats = LakeDeltaBtreeStats(index, keyType);
+            /* Prefer the host estimator's MCV/histogram when available.
+             * A uniform carrier NDV fallback must not erase a hot key. */
+            if (SearchSysCacheExists4(STATRELKINDATTINH, ObjectIdGetDatum(relationOid),
+                    CharGetDatum(STARELKIND_CLASS), Int16GetDatum(column + 1), BoolGetDatum(false)))
+                indexStats.distinct = 0;
+            index_close(index, NoLock);
+        } else indexOid=InvalidOid;
         ListCell* cell=NULL;
         foreach(cell,relation->baserestrictinfo) {
             RestrictInfo* restriction=(RestrictInfo*)lfirst(cell);
@@ -529,71 +596,42 @@ void LakeAddInlineIndexPaths(PlannerInfo* root,RelOptInfo* relation,Oid relation
             if(variable->varno!=relation->relid || variable->varlevelsup!=0 || variable->varattno!=column+1 ||
                variable->vartype!=keyType)continue;
             if(keyType==INT2OID&&arrayKey)continue;
+            int strategy=InvalidStrategy;
             if(nullMode==0) {
                 if(!OidIsValid(op))continue;
                 Oid argumentType=arrayKey?get_element_type(exprType(right)):exprType(right);
                 if(!LakeScalarArgumentType(keyType,argumentType))continue;
-                int strategy=get_op_opfamily_strategy(op,LakeScalarFamily(keyType));
+                strategy=get_op_opfamily_strategy(op,LakeScalarFamily(keyType));
                 if(strategy<1 || strategy>5 || (arrayKey && strategy!=BTEqualStrategyNumber) ||
                    get_opcode(op)>=FirstNormalObjectId)continue;
                 Oid leftType,rightType;
                 get_op_opfamily_properties(op,LakeScalarFamily(keyType),false,&strategy,&leftType,&rightType);
                 if(leftType!=keyType || rightType!=argumentType)continue;
             }
-            double indexPages=0;
-            if(inlineUsable){
-                Relation index=LakeOpenInlineIndex(indexOid,binding,column+1);
-                if((arrayKey && !index->rd_am->amsearcharray) || (nullMode && !index->rd_am->amsearchnulls)) {
-                    index_close(index,NoLock);continue;
-                }
-                indexPages=Max(1,index->rd_rel->relpages);index_close(index,NoLock);
-            }
+            if (inlineUsable && ((arrayKey && !indexStats.searchArray) || (nullMode && !indexStats.searchNulls)))
+                continue;
             double selectivity=clause_selectivity(root,(Node*)restriction,0,JOIN_INNER,NULL);
             selectivity=Max(0.0,Min(1.0,selectivity));
-            /* Replace only inline sequential I/O. File work, original quals,
-             * visibility and private after-image work remain in the baseline. */
             double probes=arrayKey?Max(1,estimate_array_length(right)):1;
-            double indexIo=inlineUsable?randomCost*(probes*ceil(log(indexPages+1)/log(2.0))+selectivity*indexPages+
-                Min(pages,Max(1.0,relation->tuples*selectivity))):pages*seqCost;
-            double fileSaving=0;
-            if(coveredFiles){
-                /* Conservative random row-group fetch upper estimate. The
-                 * catalog can affect cost, never execution coverage proof. */
-                double matched=coveredRows*selectivity;
-                double fetchFraction=Min(1.0,matched/Max(1.0,coveredGroups));
-                double indexCost;
-                if(bitmap){
-                    /* Prototype v1 validates/loads the entire bounded value
-                     * dictionary. Do not cost it as a sorted-page lookup.
-                     * Each posting needs at most two portable bytes plus
-                     * bounded per-key/container/Parquet metadata; this loose
-                     * full-read bound also charges full coverage validation.
-                     * Catalog estimates never authorize dropping a source. */
-                    double dictionaryRows=Min(coveredRows,coveredFiles*65536.0);
-                    double portableBytes=coveredRows*2.0+dictionaryRows*256.0+coveredFiles*4096.0;
-                    indexCost=randomCost*coveredFiles+seqCost*ceil(portableBytes/BLCKSZ)+
-                        coveredRows*(u_sess->attr.attr_sql.cpu_tuple_cost+3*u_sess->attr.attr_sql.cpu_operator_cost);
-                }else{
-                    double lookupPages=coveredFiles+ceil(ceil(coveredRows/4096.0)*128.0/BLCKSZ);
-                    double leafRows=Min(coveredRows,Max(1.0,matched)+2*4096.0*probes);
-                    indexCost=randomCost*(lookupPages+ceil(leafRows*24.0/BLCKSZ));
-                }
-                fileSaving=seqCost*ceil(coveredBytes/BLCKSZ)*(1-fetchFraction)+
-                    coveredRows*(1-selectivity)*(u_sess->attr.attr_sql.cpu_tuple_cost+3*u_sess->attr.attr_sql.cpu_operator_cost)-indexCost;
-            }
-            double cost=Max(startup,total-pages*seqCost+indexIo-fileSaving);
-            double pathStartup=startup;
+            double pathStartup=startup,cost=total;
+            List* details = NIL;
             LakeCostLedger* clauseLedger=costLedger?LakeCostCopy(costLedger):NULL;
-            if(clauseLedger){
-                /* Each clause gets its own image: one source cannot be charged
-                 * as both a full data scan and an indexed candidate scan. */
-                LakeCostScalar(clauseLedger,bitmap,selectivity,probes);
-                LakeCostResult priced=LakeCostFinish(clauseLedger,indexIo);
-                cost=priced.total;pathStartup=priced.startup;
+            if (clauseLedger) {
+                /* File work is shared. Only the serial path probes a native
+                 * index. Its root cannot discount other historical carriers. */
+                LakeCostScalar(clauseLedger, bitmap, selectivity, probes);
+                LakeCostLedger serial = *clauseLedger;
+                if (inlineUsable && LakeInlineReadSourceCount(binding) == 1)
+                    LakeCostDeltaBtree(root, &serial, indexStats, nullMode, strategy == BTEqualStrategyNumber,
+                        selectivity, probes);
+                LakeCostResult priced = LakeCostFinish(&serial);
+                cost = priced.total;
+                pathStartup = priced.startup;
+                details = LakeCostDisplay(priced);
             }
             /* Keep the business name even for a file-only path with no local index OID. */
-            List* display = list_make3(makeString(LakeMetadataText(definitions, d, 7)),
-                makeInteger(coveredFiles), makeInteger(binding->file_count));
+            List* display = list_make4(makeString(LakeMetadataText(definitions, d, 7)),
+                makeInteger(coveredFiles), makeInteger(binding->file_count), details);
             List* identity = list_make2(makeString(pstrdup(uuid)), display);
             List* data=list_make3(identity,makeInteger((int)indexOid),makeInteger(column+1));
             data=lappend(data,makeInteger((int)op));data=lappend(data,makeInteger((int)keyType));
@@ -601,31 +639,23 @@ void LakeAddInlineIndexPaths(PlannerInfo* root,RelOptInfo* relation,Oid relation
             add_path(root,relation,(Path*)create_foreignscan_path(root,relation,pathStartup,cost,NIL,NULL,NULL,data,1));
             int dop=LakeStreamPlanDop(root,relation,binding);
             if(dop>1&&coveredFiles>0){
-                /* Same bounded one-base-table admission as the full SMP path.
-                 * Inline is deliberately a complete native task in this slice.
-                 * Costs remain host units and uncalibrated; source assignment
-                 * is static and the largest input owner limits parallel work. */
-                double baseline=Max(startup,total-fileSaving),run=(baseline-startup)/dop;
-                int offset=OidIsValid(binding->inline_oid)?1:0;
-                double work[4]={0,0,0,0},fileRows=0;
-                for(int f=0;f<binding->file_count;++f)fileRows+=binding->files[f].record_count;
-                double physical=Max(1.0,fileRows+inlineVersions);
-                for(int f=0;f<binding->file_count;++f)
-                    work[(f+offset)%dop]+=(baseline-startup)*binding->files[f].record_count/physical;
-                if(offset)work[0]+=(baseline-startup)*inlineVersions/physical;
-                for(int i=0;i<dop;++i)run=Max(run,work[i]);
                 List* parallel=(List*)copyObject(data);
                 lsecond(parallel)=makeInteger((int)InvalidOid);
-                double parallelStartup=startup,parallelTotal=startup+run+u_sess->opt_cxt.smp_thread_cost*(dop-1);
-                if(clauseLedger){
-                    /* Inline remains a FULL task on owner0 even when the
-                     * serial alternative has a native inline index. */
-                    LakeCostResult priced=LakeCostFinish(clauseLedger,-1,dop,u_sess->opt_cxt.smp_thread_cost);
-                    parallelStartup=priced.startup;parallelTotal=priced.total;
+                double threads = u_sess->opt_cxt.smp_thread_cost * (dop - 1);
+                double parallelStartup = startup + threads, parallelTotal = total + threads;
+                if (clauseLedger) {
+                    /* Owner 0 runs a full inline scan, including private rows. */
+                    LakeCostResult priced = LakeCostFinish(clauseLedger, dop, u_sess->opt_cxt.smp_thread_cost);
+                    parallelStartup = priced.startup;
+                    parallelTotal = priced.total;
+                    List* parallelDisplay = (List*)lsecond((List*)linitial(parallel));
+                    lfourth(parallelDisplay) = LakeCostDisplay(priced);
                 }
                 add_path(root,relation,(Path*)create_foreignscan_path(root,relation,parallelStartup,
                     parallelTotal,NIL,NULL,NULL,parallel,dop));
             }
+            LakeCostFree(clauseLedger);
         }
+        LakeCostFree(costLedger);
     }
 }

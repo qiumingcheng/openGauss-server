@@ -87,9 +87,9 @@ static bool LakeNativeCheckReadPlan(Node* node,void* argument)
     if(IsA(node,ForeignScan)) {
         ForeignScan* scan=(ForeignScan*)node;
         if(bms_is_member(scan->scan.scanrelid,check->parents)) {
-            bool business=list_length(scan->fdw_private)==1&&IsA(linitial(scan->fdw_private),Integer)&&intVal(linitial(scan->fdw_private))==1;
-            bool locator=check->mutation&&list_length(scan->fdw_private)==3&&IsA(linitial(scan->fdw_private),Integer)&&
-                intVal(linitial(scan->fdw_private))==2&&IsA(lsecond(scan->fdw_private),Integer)&&IsA(lthird(scan->fdw_private),Integer);
+            LakeNativeReadKind layout = LakeNativeReadLayout(scan->fdw_private);
+            bool business = layout == LAKE_NATIVE_READ_COLUMNS;
+            bool locator = check->mutation && layout == LAKE_NATIVE_READ_LOCATOR;
             if(!scan->scan.isPartTbl||scan->scan.plan.dop>1||(!business&&!locator)||scan->fdw_exprs!=NIL)
                 ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("cached native parent plan requires replan")));
             check->seen=bms_add_member(check->seen,scan->scan.scanrelid);

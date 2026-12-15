@@ -110,6 +110,12 @@ extern LakeNativeLeafReadBinding LakeLoadNativePartitionLeaf(Relation parent,
 extern Oid LakeNativePartitionServer(Relation parent,Snapshot snapshot);
 extern FdwRoutine* LakeNativePartitionRoutine(Relation parent);
 extern bool LakeIsNativePartitionRoutine(const FdwRoutine* routine);
+enum LakeNativeReadKind {
+    LAKE_NATIVE_READ_INVALID = 0,
+    LAKE_NATIVE_READ_COLUMNS = 1,
+    LAKE_NATIVE_READ_LOCATOR = 2
+};
+extern LakeNativeReadKind LakeNativeReadLayout(List* data, List** costs = NULL);
 extern int LakeNativePartitionScanCount(ForeignScanState* state);
 extern void LakeNativePartitionIteratorSelect(ForeignScanState* state,int selected);
 extern LakeTxnTable* LakeTxnCreateQueryReadView(LakeInlineBinding*,Snapshot,TupleDesc);

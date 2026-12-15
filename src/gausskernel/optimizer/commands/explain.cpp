@@ -16,6 +16,7 @@
 #include "executor/node/nodeAnnIndexscan.h"
 #include "access/datavec/diskann.h"
 #include "access/og_lake_explain.h"
+#include "access/og_lake_modify_cost.h"
 #include "knl/knl_variable.h"
 
 #include "access/tableam.h"
@@ -2908,6 +2909,8 @@ static void ExplainNode(
             ModifyTable* mt = (ModifyTable*)plan;
             ListCell* elt = NULL;
             ListCell* lc = NULL;
+            if (IsA(plan, ModifyTable) && es->verbose && es->costs)
+                LakeExplainModifyCost((ModifyTableState*)planstate, es);
             if (mt->operation == CMD_MERGE) {
                 if (es->analyze) {
                     if (t_thrd.explain_cxt.explain_perf_mode != EXPLAIN_NORMAL && es->planinfo != NULL

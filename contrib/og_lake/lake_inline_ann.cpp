@@ -2,7 +2,8 @@
  * A graph entry is a physical candidate; lake visibility remains authoritative. */
 #include "postgres.h"
 #include "lake_version.h"
-#include "lake_cost.h"
+#include "lake_inline_cost.h"
+#include "lake_inline_sources.h"
 #include "knl/knl_variable.h"
 #include "lake_inline_ann.h"
 #include "lake_file_ann.h"
@@ -27,6 +28,7 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/cost.h"
 #include "optimizer/clauses.h"
+#include "nodes/params.h"
 #include "rewrite/rewriteManip.h"
 #include "optimizer/diskann_filter_path.h"
 #include "optimizer/pathnode.h"
@@ -39,6 +41,7 @@
 #include "utils/rel.h"
 #include "utils/relcache.h"
 #include "storage/lmgr.h"
+#include "storage/buf/bufmgr.h"
 #include "utils/rel_gs.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
@@ -450,6 +453,107 @@ enum LakeAnnJoinStrategy {
     LAKE_ANN_JOIN_PRESERVED
 };
 
+/* Only the price depends on a known parameter value. The original expression
+ * remains in the plan and the reader revalidates it on every execution. */
+static bool LakeAnnFullQuery(PlannerInfo* root, Node* argument, int metric)
+{
+    Datum datum;
+    if (IsA(argument, Const)) {
+        Const* value = (Const*)argument;
+        if (value->consttype != VECTOROID)
+            return false;
+        if (value->constisnull)
+            return true;
+        datum = value->constvalue;
+    } else if (IsA(argument, Param)) {
+        /* Never force lazy binding, an InitPlan or a paramFetch callback. */
+        Param* param = (Param*)argument;
+        ParamListInfo params = root->glob->boundParams;
+        if (!params || params->params_lazy_bind || params->params_need_process ||
+            param->paramkind != PARAM_EXTERN || param->paramid < 1 || param->paramid > params->numParams)
+            return false;
+        ParamExternData* value = &params->params[param->paramid - 1];
+        if (value->ptype != VECTOROID)
+            return false;
+        if (value->isnull)
+            return true;
+        datum = value->value;
+    } else {
+        return false;
+    }
+    if (metric != 3)
+        return false;
+    Vector* vector = DatumGetVector(datum);
+    bool zero = true;
+    for (int i = 0; i < vector->dim; ++i) {
+        if (vector->x[i] != 0) {
+            zero = false;
+            break;
+        }
+    }
+    if ((Pointer)vector != DatumGetPointer(datum))
+        pfree(vector);
+    return zero;
+}
+
+static void LakeCostDeltaAnn(PlannerInfo* root, LakeCostLedger* cost, Relation index, int dimension,
+    int route, int leaves, uint32 k, double selectivity)
+{
+    double rows = cost->inline_rows;
+    double pages = RelationGetNumberOfBlocks(index);
+    LakeDeltaPageCosts heap = LakeDeltaHeapPrices(index->rd_index->indrelid);
+    double random;
+    get_tablespace_page_costs(index->rd_rel->reltablespace, &random, NULL);
+    double probes = Max(1, u_sess->datavec_ctx.diskann_probes);
+    bool filtered = leaves > 0;
+    double first = filtered ? LakeAnnFilterBeam(k, u_sess->datavec_ctx.diskann_probes) : probes;
+    double beam = first;
+    /* Native ordered batches are drained by the host sort, not stopped at K.
+     * Filtered scans instead run one query graph with a fixed frontier. */
+    if (!filtered) {
+        for (int i = 1; i < MAX_SEARCH_ITERATION && beam < rows; ++i)
+            beam *= SEARCH_DOUBLE;
+    }
+    /* Estimate discoveries independently from the number of returned TIDs.
+     * Match the file graph's dimension scaling for tight native distance loops. */
+    double discovery = 4.0 * sqrt(rows);
+    double visited = Min(rows, beam + discovery);
+    double firstVisited = Min(visited, first + discovery);
+    double distance = (1.0 + Max(1, dimension) * 0.015) * cost->cpu_operator;
+    double nodeCpu = u_sess->attr.attr_sql.cpu_index_tuple_cost + distance;
+    double graphIo = Min(pages, 1 + visited) * random;
+    double firstIo = Min(pages, 1 + firstVisited) * random;
+    cost->inline_prepare += firstIo + firstVisited * nodeCpu + distance;
+    double io = graphIo - firstIo;
+    double cpu = (visited - firstVisited) * nodeCpu;
+    double hits = Min(rows, beam);
+    if (filtered) {
+        /* POST checks just the final frontier. IN and PRE consult the heap
+         * while discovering nodes. PRE additionally builds a visible TID set. */
+        double checks = route == DISKANN_FILTER_POST ? hits : visited;
+        double predicate = leaves * cost->cpu_operator;
+        if (route == DISKANN_FILTER_PRE) {
+            cost->inline_prepare += cost->inline_heap_pages * heap.sequential +
+                rows * (cost->cpu_tuple + predicate + selectivity * cost->cpu_operator);
+            predicate = cost->cpu_operator; /* membership lookup */
+        }
+        hits = Min(hits, ceil(checks * selectivity));
+        cost->inline_prepare += LakeDeltaHeapIo(root, *cost, heap, pages, checks) +
+            checks * (cost->cpu_tuple + predicate) + hits * distance;
+        /* Underfill starts a complete carrier scan, retaining the work already
+         * spent on the graph. Do not discount that second pass. */
+        if (hits < k) {
+            cost->inline_run += hits * cost->cpu_tuple;
+            return;
+        }
+    } else {
+        io += LakeDeltaHeapIo(root, *cost, heap, pages, hits);
+    }
+    /* The qualifying probes have already loaded filtered candidates' pages. */
+    cpu += hits * (1 + leaves) * cost->cpu_operator;
+    LakeDeltaIndexRun(cost, hits, io, cpu);
+}
+
 static void LakeAddInlineAnnInput(PlannerInfo* root,RelOptInfo* relation,Oid relationOid,double startup,double total,
     const LakeCostLedger* ledger,LakeAnnJoinStrategy strategy,ParamPathInfo* joinInput,Expr* membership=NULL)
 {
@@ -528,10 +632,11 @@ static void LakeAddInlineAnnInput(PlannerInfo* root,RelOptInfo* relation,Oid rel
     LakeInlineBinding* binding=LakeLoadInlineBinding(relationOid,snapshot);
     if((!LakeIxSmpExtendedVersionEnabled()&&(LakeBindingHasBinary(binding)||LakeBindingHasUuid(binding)||LakeBindingHasJson(binding)||LakeBindingHasNumeric(binding)))||binding->has_dropped_columns||(!LakePartitionComboVersionEnabled()&&LakeIdentityPartitioned(binding))||binding->identity.kind!=LAKE_TABLE_PERMANENT||var->varattno<=0||
         var->varattno>binding->column_count||binding->columns[var->varattno-1].type!=VECTOROID)return;
-    double seqCost,randomCost;get_tablespace_page_costs(InvalidOid,&randomCost,&seqCost);bool nativeCarrier=false;
+    bool fullQuery = completeInput || LakeAnnFullQuery(root, argument, metric);
+    bool nativeCarrier=false;
     if(OidIsValid(binding->inline_oid)){
         Relation carrier=heap_open(binding->inline_oid,AccessShareLock);nativeCarrier=!RelationIsUstoreFormat(carrier);
-        get_tablespace_page_costs(carrier->rd_rel->reltablespace,&randomCost,&seqCost);heap_close(carrier,NoLock);}
+        heap_close(carrier,NoLock);}
     Oid types[3]={UUIDOID,INT8OID,TEXTOID};const char* metrics[]={"l2","ip","cosine"};
     Datum args[3]={DirectFunctionCall1(uuid_in,CStringGetDatum(binding->binding_id)),
         Int64GetDatum(binding->columns[var->varattno-1].column_id),CStringGetTextDatum(metrics[metric-1])};
@@ -550,40 +655,12 @@ static void LakeAddInlineAnnInput(PlannerInfo* root,RelOptInfo* relation,Oid rel
         if((filter!=NIL&&!completeInlineFusion)||completeInput)inlineUsable=false;
         double coveredRows,coveredBytes,coveredGroups;int coveredFiles;
         LakeCostLedger* costLedger=ledger?LakeCostCopy(ledger):NULL;
-        LakeAnnFileCoverageEstimate(binding,uuid,var->varattno,snapshot,&coveredRows,&coveredBytes,&coveredGroups,&coveredFiles,costLedger);
-        if(!inlineUsable&&!completeInlineFusion&&coveredFiles==0)continue;
-        double indexPages=0;
-        if(inlineUsable){Relation index=LakeOpenInlineAnnIndex(indexOid,binding,var->varattno,metric);
-            indexPages=Max(1,index->rd_rel->relpages);index_close(index,NoLock);}else indexOid=InvalidOid;
-        double probes=Min(Max(1.0,relation->tuples),Max(100.0,(double)k*8));
-        /* Conservative, uncalibrated native units. All file and private work
-         * stays in the baseline; no invented fixed preference for ANN. */
-        double cost=Max(startup,total-(inlineUsable?LakeInlinePhysicalPages(binding)*seqCost:0))+
-            (inlineUsable?randomCost*(1+Min(indexPages,probes)):0)+
-            (inlineUsable?probes:0)*(u_sess->attr.attr_sql.cpu_tuple_cost+
-                binding->columns[var->varattno-1].typmod*u_sess->attr.attr_sql.cpu_operator_cost);
-        /* Retain baseline file cost until remote/page-cache calibration. This
-         * permits explicit diagnostic selection without claiming a speedup. */
-        if(coveredFiles)cost+=coveredFiles*randomCost*(1+Min(1000.0,coveredRows));
-        if(filter!=NIL)cost+=coveredRows*leaves*(u_sess->attr.attr_sql.cpu_tuple_cost+u_sess->attr.attr_sql.cpu_operator_cost);
-        double pathStartup=startup;
-        if(costLedger){
-            uint32 effCandidates=(filter!=NIL)?(uint32)Min((int64)1000,Max((int64)256,k*8))
-                :(uint32)Min((int64)1000,Max((int64)k+20,k*3));
-            if(fusion&&filter)effCandidates=LakeAnnFilterBeam((uint32)k,u_sess->datavec_ctx.diskann_probes);
-            LakeCostAnn(costLedger,effCandidates,binding->columns[var->varattno-1].typmod,filter!=NIL?leaves:0);
-            double inlineIo=inlineUsable?randomCost*(1+Min(indexPages,probes))+
-                probes*(u_sess->attr.attr_sql.cpu_tuple_cost+
-                    binding->columns[var->varattno-1].typmod*u_sess->attr.attr_sql.cpu_operator_cost):-1;
-            LakeCostResult priced=LakeCostFinish(costLedger,inlineIo);
-            cost=priced.total;pathStartup=priced.startup;
+        LakeAnnFileCoverageEstimate(binding,uuid,var->varattno,snapshot,&coveredRows,&coveredBytes,&coveredGroups,&coveredFiles,fullQuery?NULL:costLedger);
+        if (!inlineUsable && !completeInlineFusion && coveredFiles == 0) {
+            LakeCostFree(costLedger);
+            continue;
         }
-        List* display = list_make3(makeString(LakeMetadataText(definitions, i, 4)),
-            makeInteger(coveredFiles), makeInteger(binding->file_count));
-        List* identity = list_make2(makeString(pstrdup(uuid)), display);
-        List* data=list_make3(identity,makeInteger((int)indexOid),makeInteger(var->varattno));
-        data=lappend(data,makeInteger((int)distance->opno));data=lappend(data,makeInteger((int)VECTOROID));
-        data=lappend(data,makeInteger(10+metric));data=lappend(data,copyObject(argument));data=lappend(data,makeInteger((int)k));
+        if (!inlineUsable) indexOid = InvalidOid;
         int route=requestedMode;
         if(fusion&&filter&&route==DISKANN_FILTER_AUTO){
             /* POST pays for the unfiltered frontier; it needs enough surviving
@@ -592,7 +669,7 @@ static void LakeAddInlineAnnInput(PlannerInfo* root,RelOptInfo* relation,Oid rel
             double population=coveredRows;
             int sources=coveredFiles;
             if(inlineUsable){
-                population+=Max(0.0,relation->tuples-coveredRows);
+                if (ledger) population += ledger->inline_rows;
                 ++sources;
             }
             double graphCandidates=Min((double)LakeAnnFilterBeam((uint32)k,u_sess->datavec_ctx.diskann_probes),
@@ -604,6 +681,41 @@ static void LakeAddInlineAnnInput(PlannerInfo* root,RelOptInfo* relation,Oid rel
             else route=DISKANN_FILTER_IN;
         }
         if(completeInput)route=DISKANN_FILTER_POST;
+        double pathStartup = startup, cost = total;
+        List* details = NIL;
+        if (costLedger) {
+            int dimension = binding->columns[var->varattno - 1].typmod;
+            if (!fullQuery) {
+                /* Match LakeFileReaderUseAnn. The non-NULL vector check is
+                 * itself a residual SQL qualification when present. */
+                uint32 limit = (uint32)k;
+                bool residual = relation->baserestrictinfo != NIL || joinInput != NULL;
+                uint32 searchBeam = filter ? (fusion ? LakeAnnFilterBeam(limit,
+                    u_sess->datavec_ctx.diskann_probes) : 1000U) :
+                    (residual ? Min(1000U, Max(256U, limit * 8U)) : Min(1000U, Max(128U, limit * 6U)));
+                uint32 emitLimit = (filter || residual) ? searchBeam : Min(searchBeam, Max(limit + 20U, limit * 3U));
+                LakeFileAnnCost ann = {emitLimit, searchBeam, limit, dimension, filter ? leaves : 0,
+                    fusion ? route : (int)DISKANN_FILTER_AUTO, scalarSelectivity};
+                LakeCostAnn(costLedger, ann);
+            }
+            LakeCostLedger serial = *costLedger;
+            if (!fullQuery && inlineUsable && LakeInlineReadSourceCount(binding) == 1) {
+                Relation index = LakeOpenInlineAnnIndex(indexOid, binding, var->varattno, metric);
+                LakeCostDeltaAnn(root, &serial, index, dimension, route, filter ? leaves : 0, (uint32)k,
+                    scalarSelectivity);
+                index_close(index, NoLock);
+            }
+            LakeCostResult priced = LakeCostFinish(&serial);
+            cost = priced.total;
+            pathStartup = priced.startup;
+            details = LakeCostDisplay(priced);
+        }
+        List* display = list_make4(makeString(LakeMetadataText(definitions, i, 4)),
+            makeInteger(coveredFiles), makeInteger(binding->file_count), details);
+        List* identity = list_make2(makeString(pstrdup(uuid)), display);
+        List* data=list_make3(identity,makeInteger((int)indexOid),makeInteger(var->varattno));
+        data=lappend(data,makeInteger((int)distance->opno));data=lappend(data,makeInteger((int)VECTOROID));
+        data=lappend(data,makeInteger(10+metric));data=lappend(data,copyObject(argument));data=lappend(data,makeInteger((int)k));
         if(filter!=NIL||joined){
             data=lappend(data,copyObject(filter));
             if(fusion)data=lappend(data,makeInteger(route));
@@ -634,24 +746,19 @@ static void LakeAddInlineAnnInput(PlannerInfo* root,RelOptInfo* relation,Oid rel
             /* FDW does not truncate per-file candidates by SQL K; the host
              * may apply exact local Sort/Limit before the global merge.
              * Graph distances never become SQL order keys. */
-            double parallelStartup=startup,parallelCost=0;
-            if(costLedger){
-                /* Filtered ANN keeps complete inline scanning on owner0.
-                 * Charge each source on its actual lane; preserve the maximum
-                 * lane preparation in startup before LIMIT prorates run work. */
-                LakeCostResult priced=LakeCostFinish(costLedger,-1,dop,u_sess->opt_cxt.smp_thread_cost);
-                parallelStartup=priced.startup;parallelCost=priced.total;
-            }else{
-                /* Compatibility for a caller without the optional ledger. */
-                double fileRows=0;for(int f=0;f<binding->file_count;++f)fileRows+=binding->files[f].record_count;
-                double physical=Max(1.0,Max(relation->tuples,fileRows));double lane[2]={0,0};
-                int offset=OidIsValid(binding->inline_oid)?1:0;
-                for(int f=0;f<binding->file_count;++f)lane[(f+offset)%2]+=binding->files[f].record_count;
-                if(offset)lane[0]+=Max(0.0,physical-fileRows);
-                double share=Max(1.0/dop,Max(lane[0],lane[1])/physical);
-                parallelCost=startup+Max(0.0,cost-startup)*share+u_sess->opt_cxt.smp_thread_cost*(dop-1);
+            double threads = u_sess->opt_cxt.smp_thread_cost * (dop - 1);
+            double parallelStartup = startup + threads, parallelCost = total + threads;
+            List* parallelIdentity = (List*)copyObject(identity);
+            if (costLedger) {
+                /* The worker owning Delta scans it completely. File graph
+                 * preparation belongs to the actual worker owning that file. */
+                LakeCostResult priced = LakeCostFinish(costLedger, dop, u_sess->opt_cxt.smp_thread_cost);
+                parallelStartup = priced.startup;
+                parallelCost = priced.total;
+                List* parallelDisplay = (List*)lsecond(parallelIdentity);
+                lfourth(parallelDisplay) = LakeCostDisplay(priced);
             }
-            List* parallelData=list_make3(copyObject(identity),makeInteger((int)InvalidOid),makeInteger(var->varattno));
+            List* parallelData=list_make3(parallelIdentity,makeInteger((int)InvalidOid),makeInteger(var->varattno));
             parallelData=lappend(parallelData,makeInteger((int)distance->opno));parallelData=lappend(parallelData,makeInteger((int)VECTOROID));
             parallelData=lappend(parallelData,makeInteger(10+metric));parallelData=lappend(parallelData,copyObject(argument));parallelData=lappend(parallelData,makeInteger((int)k));
             if(filter!=NIL){
@@ -661,6 +768,7 @@ static void LakeAddInlineAnnInput(PlannerInfo* root,RelOptInfo* relation,Oid rel
             add_path(root,relation,(Path*)create_foreignscan_path(root,relation,parallelStartup,parallelCost,NIL,NULL,NULL,
                 parallelData,dop));
         }
+        LakeCostFree(costLedger);
     }
 }
 
