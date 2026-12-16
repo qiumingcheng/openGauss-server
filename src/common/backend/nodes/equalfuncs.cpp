@@ -839,6 +839,7 @@ static bool _equalInferenceElem(const InferenceElem* a, const InferenceElem* b)
 static bool _equalMergeAction(const MergeAction* a, const MergeAction* b)
 {
     COMPARE_SCALAR_FIELD(matched);
+    COMPARE_SCALAR_FIELD(bySource);
     COMPARE_NODE_FIELD(qual);
     COMPARE_SCALAR_FIELD(commandType);
     COMPARE_NODE_FIELD(targetList);
@@ -1171,6 +1172,8 @@ static bool _equalMergeStmt(const MergeStmt* a, const MergeStmt* b)
 static bool _equalMergeWhenClause(const MergeWhenClause* a, const MergeWhenClause* b)
 {
     COMPARE_SCALAR_FIELD(matched);
+    COMPARE_SCALAR_FIELD(bySource);
+    COMPARE_SCALAR_FIELD(isStar);
     COMPARE_SCALAR_FIELD(commandType);
     COMPARE_NODE_FIELD(condition);
     COMPARE_NODE_FIELD(targetList);

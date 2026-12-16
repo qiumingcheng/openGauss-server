@@ -2927,7 +2927,11 @@ static void ExplainNode(
                 foreach (lc, mt->mergeActionList) {
                     MergeAction* action = (MergeAction*)lfirst(lc);
 
-                    if (action->matched) {
+                    if (action->bySource) {
+                        ExplainPropertyText("When Not Matched By Source",
+                            action->commandType == CMD_DELETE ? "DELETE" : "UPDATE", es);
+                        show_scan_qual((List*)action->qual, "By Source Cond", planstate, ancestors, es, true);
+                    } else if (action->matched) {
                         if (mt->remote_update_plans) {
                             appendStringInfoSpaces(es->str, es->indent * 2);
                             appendStringInfo(es->str, "WHEN MATCHED\n");

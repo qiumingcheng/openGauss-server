@@ -3419,6 +3419,9 @@ static MergeAction* _readMergeAction(void)
     READ_LOCALS(MergeAction);
 
     READ_BOOL_FIELD(matched);
+    IF_EXIST(bySource) {
+        READ_BOOL_FIELD(bySource);
+    }
     READ_NODE_FIELD(qual);
     READ_ENUM_FIELD(commandType, CmdType);
     READ_NODE_FIELD(targetList);
@@ -4970,6 +4973,12 @@ static MergeWhenClause* _readMergeWhenClause(void)
     READ_LOCALS(MergeWhenClause);
 
     READ_BOOL_FIELD(matched);
+    IF_EXIST(bySource) {
+        READ_BOOL_FIELD(bySource);
+    }
+    IF_EXIST(isStar) {
+        READ_BOOL_FIELD(isStar);
+    }
     READ_ENUM_FIELD(commandType, CmdType);
     READ_NODE_FIELD(condition);
     READ_NODE_FIELD(targetList);

@@ -12,6 +12,7 @@
 #include "catalog/pg_type.h"
 #include "commands/explain.h"
 #include "executor/executor.h"
+#include "executor/exec/execMerge.h"
 #include "executor/spi.h"
 #include "funcapi.h"
 #include "nodes/makefuncs.h"
@@ -19,6 +20,7 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/cost.h"
 #include "optimizer/plancat.h"
+#include "optimizer/var.h"
 #include "parser/parsetree.h"
 #include "pgxc/pgxc.h"
 #include "utils/datum.h"
@@ -118,44 +120,34 @@ static double LakeWriteCostValue(double value)
     return std::isfinite(value) ? Min(limit, Max(0.0, value)) : limit;
 }
 
-/* The parser builds an inner join for MATCHED-only MERGE, otherwise an
- * outer join preserving the source. SEMI selectivity estimates the source
- * rows with at least one match. Extra join output rows are matches too. */
-static double LakeMergeMatchedRows(PlannerInfo* root, const RelOptInfo* target, Plan* input, double rows)
+/* Estimate the unmatched rows on each preserved side separately. Extra
+ * output from a many-to-many join is always matched. */
+static double LakeMergeUnmatchedRows(PlannerInfo* root, const RelOptInfo* target,
+    double sideRows, bool targetSide)
 {
-    ListCell* cell = NULL;
-    bool outer = false;
-    foreach(cell, root->parse->mergeActionList) {
-        if (!((MergeAction*)lfirst(cell))->matched)
-            outer = true;
-    }
-    if (!outer)
-        return rows;
-    if (target != NULL && target->tuples == 0)
-        return 0;
-
-    double sourceRows = rows;
-    if (IsA(input, HashJoin) || IsA(input, MergeJoin) || IsA(input, NestLoop)) {
-        Join* join = (Join*)input;
-        if (join->jointype == JOIN_LEFT)
-            sourceRows = outerPlan(input)->plan_rows;
-        else if (join->jointype == JOIN_RIGHT)
-            sourceRows = innerPlan(input)->plan_rows;
-    }
-    /* If pull-up removed the join boundary we have no overlap statistics. */
     double fraction = 0.5;
+    ListCell* cell = NULL;
     foreach(cell, root->join_info_list) {
         SpecialJoinInfo* info = (SpecialJoinInfo*)lfirst(cell);
-        if (info->jointype != JOIN_LEFT || target == NULL ||
-            !bms_equal(target->relids, info->min_righthand))
+        if ((info->jointype != JOIN_LEFT && info->jointype != JOIN_FULL) || target == NULL)
             continue;
         SpecialJoinInfo semi = *info;
+        /* FULL preserves the original target-left order. Estimate source
+         * coverage in the opposite direction for the INSERT actions. */
+        if (info->jointype == JOIN_FULL && !targetSide) {
+            semi.min_lefthand = info->min_righthand;
+            semi.min_righthand = info->min_lefthand;
+            semi.syn_lefthand = info->syn_righthand;
+            semi.syn_righthand = info->syn_lefthand;
+        }
+        if (!bms_equal(target->relids, targetSide ? semi.min_lefthand : semi.min_righthand))
+            continue;
         semi.jointype = JOIN_SEMI;
         semi.varratio_cached = false;
         fraction = clauselist_selectivity(root, semi.join_quals, 0, JOIN_SEMI, &semi, false, false);
         break;
     }
-    return rows - Min(rows, Max(0.0, sourceRows * (1.0 - fraction)));
+    return Max(0.0, sideRows * (1.0 - fraction));
 }
 
 static LakeWriteActions LakeEstimateWriteActions(PlannerInfo* root, ModifyTable* plan,
@@ -179,12 +171,46 @@ static LakeWriteActions LakeEstimateWriteActions(PlannerInfo* root, ModifyTable*
     else if (plan->operation == CMD_DELETE)
         result.deleted = rows;
     else if (plan->operation == CMD_MERGE) {
-        double matched = LakeMergeMatchedRows(root, target, input, rows);
-        double unmatched = rows - matched;
+        bool keepTarget = false;
+        bool keepSource = false;
         ListCell* cell = NULL;
         foreach(cell, plan->mergeActionList) {
             MergeAction* action = (MergeAction*)lfirst(cell);
-            double* remaining = action->matched ? &matched : &unmatched;
+            keepTarget |= action->bySource;
+            keepSource |= action->commandType == CMD_INSERT;
+        }
+        double sourceRows = rows;
+        if (IsA(input, HashJoin) || IsA(input, MergeJoin) || IsA(input, NestLoop)) {
+            JoinType type = ((Join*)input)->jointype;
+            if (type == JOIN_LEFT)
+                sourceRows = outerPlan(input)->plan_rows;
+            else if (type == JOIN_RIGHT)
+                sourceRows = innerPlan(input)->plan_rows;
+            else if (type == JOIN_FULL && target != NULL) {
+                /* Hash FULL joins may build on either side. At this point
+                 * Vars still carry the original relation indexes. */
+                Relids outerVars = pull_varnos((Node*)outerPlan(input)->targetlist);
+                sourceRows = bms_overlap(outerVars, target->relids) ?
+                    innerPlan(input)->plan_rows : outerPlan(input)->plan_rows;
+                bms_free(outerVars);
+            }
+        }
+        bool empty = target != NULL && target->tuples == 0;
+        double unmatched = !keepSource ? 0 : (empty ? rows :
+            LakeMergeUnmatchedRows(root, target, sourceRows, false));
+        double targetOnly = keepTarget && !empty ?
+            LakeMergeUnmatchedRows(root, target, target ? target->rows : rows, true) : 0;
+        /* A FULL join estimate can be smaller than the two independent
+         * estimates. Bound their sum without preferring one action group. */
+        if (unmatched + targetOnly > rows) {
+            double scale = rows / (unmatched + targetOnly);
+            unmatched *= scale;
+            targetOnly *= scale;
+        }
+        double matched = Max(0.0, rows - unmatched - targetOnly);
+        foreach(cell, plan->mergeActionList) {
+            MergeAction* action = (MergeAction*)lfirst(cell);
+            double* remaining = action->bySource ? &targetOnly : (action->matched ? &matched : &unmatched);
             if (*remaining <= 0)
                 continue;
             /* WHEN quals are implicit-AND lists after preprocess_expression. */
@@ -659,6 +685,45 @@ static void LakeRememberModifiedTarget(LakeModifyState* state)
         (void)hash_search(state->seen_rows, &locator->row_id, HASH_ENTER, NULL);
 }
 
+/* A FULL join can emit source-only rows before the injected target.
+ * Only a slot with a valid locator describes the latest target row. */
+static TupleTableSlot* LakeMergeNextTarget(EPQState* epqstate, AttrNumber locator)
+{
+    for (;;) {
+        TupleTableSlot* checked = EvalPlanQualNext(epqstate);
+        if (TupIsNull(checked))
+            return NULL;
+        bool missing = false;
+        (void)ExecGetJunkAttribute(checked, locator, &missing);
+        if (!missing)
+            return checked;
+    }
+}
+
+/* Reprobe the original statement snapshot. A target-only row has no
+ * source row mark, and a changed key may match a different source row. */
+static TupleTableSlot* LakeMergeProbeSource(EPQState* epqstate, Index target, AttrNumber locator)
+{
+    ListCell* cell = NULL;
+    foreach(cell, epqstate->arowMarks) {
+        Index rti = ((ExecAuxRowMark*)lfirst(cell))->rowmark->rti;
+        if (rti != target) {
+            EvalPlanQualSetTuple(epqstate, rti, NULL);
+            epqstate->estate->es_epqTupleSet[rti - 1] = false;
+        }
+    }
+    return LakeMergeNextTarget(epqstate, locator);
+}
+
+static bool LakeMergeHasSource(TupleTableSlot* slot, AttrNumber marker)
+{
+    if (TupIsNull(slot))
+        return false;
+    bool missing = false;
+    (void)ExecGetJunkAttribute(slot, marker, &missing);
+    return !missing;
+}
+
 /* The row head carries only synchronization. Its tuple and TM status never
  * substitute for fetching the latest lake business version and locator. */
 bool LakeRecheckModifyTarget(EState* estate, ResultRelInfo* info,
@@ -744,13 +809,39 @@ bool LakeRecheckModifyTarget(EState* estate, ResultRelInfo* info,
         MemoryContextSwitchTo(caller);
         volatile bool installed = false;
         TupleTableSlot* checked = NULL;
+        AttrNumber sourceMarker = node->operation == CMD_MERGE ?
+            info->ri_mergeState->sourceMarker : InvalidAttrNumber;
+        bool checkSource = AttributeNumberIsValid(sourceMarker);
+        bool targetOnly = checkSource && !LakeMergeHasSource(*planSlot, sourceMarker);
         PG_TRY();
         {
             EvalPlanQualBegin(epqstate, estate);
             EvalPlanQualSetTuple(epqstate, info->ri_RangeTableIndex, injected);
             installed = true;
-            EvalPlanQualFetchRowMarks(epqstate);
-            checked = EvalPlanQualNext(epqstate);
+            if (targetOnly) {
+                checked = LakeMergeProbeSource(epqstate, info->ri_RangeTableIndex, state->locator_attnum);
+            } else {
+                EvalPlanQualFetchRowMarks(epqstate);
+                checked = checkSource ? LakeMergeNextTarget(epqstate, state->locator_attnum) :
+                    EvalPlanQualNext(epqstate);
+            }
+            if (checkSource && (node->mt_merge_subcommands & MERGE_INSERT) &&
+                (targetOnly || !LakeMergeHasSource(checked, sourceMarker))) {
+                /* If the original match was lost, check the new key against
+                 * the entire source, not just the old partner. A source-only
+                 * INSERT for that key can already be in the private journal.
+                 * Restart the statement instead of publishing both rows. */
+                TupleTableSlot* probe = checked;
+                if (!targetOnly) {
+                    EvalPlanQualBegin(epqstate, estate);
+                    probe = LakeMergeProbeSource(epqstate, info->ri_RangeTableIndex, state->locator_attnum);
+                    checked = NULL;
+                }
+                if (LakeMergeHasSource(probe, sourceMarker))
+                    ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                        errmsg("concurrent target update changed the source match in native lake MERGE"),
+                        errhint("Retry the transaction with a fresh snapshot.")));
+            }
             if (!TupIsNull(checked)) (void)ExecMaterializeSlot(checked);
             EvalPlanQualSetTuple(epqstate, info->ri_RangeTableIndex, NULL);
             installed = false;
@@ -774,7 +865,9 @@ bool LakeRecheckModifyTarget(EState* estate, ResultRelInfo* info,
         if (node->operation == CMD_MERGE) {
             bool locator_is_null = false;
             (void)ExecGetJunkAttribute(checked, state->locator_attnum, &locator_is_null);
-            if (locator_is_null) {
+            /* Do not run a target-only action on a newly matched row. */
+            bool nowTargetOnly = checkSource && !LakeMergeHasSource(checked, sourceMarker);
+            if (locator_is_null || nowTargetOnly != targetOnly) {
                 if (latestTable != state->table) LakeTxnReleaseReadView(latestTable);
                 state->recheck_failed = true;
                 return false;

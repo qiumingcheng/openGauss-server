@@ -756,7 +756,7 @@ static List* transformUpdateTargetList(ParseState* pstate, List* origTlist)
  * buildJoinExpr -
  *  Create a JOIN between the target and the source relation.
  */
-static JoinExpr* buildJoinExpr(MergeStmt* stmt, AclMode targetPerms)
+static JoinExpr* buildJoinExpr(MergeStmt* stmt, AclMode targetPerms, bool bySource)
 {
     JoinExpr* joinexpr = makeNode(JoinExpr);
     joinexpr->isNatural = false;
@@ -766,24 +766,16 @@ static JoinExpr* buildJoinExpr(MergeStmt* stmt, AclMode targetPerms)
     joinexpr->larg = (Node*)stmt->relation;
     joinexpr->rarg = (Node*)stmt->source_relation;
 
-    /*
-     * Simplify the MERGE query as much as possible
-     *
-     * These seem like things that could go into Optimizer, but they are
-     * semantic simplifications rather than optimizations, per se.
-     *
-     * If there are no INSERT actions we won't be using the non-matching
-     * candidate rows for anything, so no need for an outer join. We do still
-     * need an inner join for UPDATE and DELETE actions.
-     */
-    if (targetPerms & ACL_INSERT)
-        joinexpr->jointype = JOIN_RIGHT;
+    /* The target is on the left. Preserve unmatched target rows only
+     * for BY SOURCE, and unmatched source rows only for INSERT. */
+    if (bySource)
+        joinexpr->jointype = (targetPerms & ACL_INSERT) ? JOIN_FULL : JOIN_LEFT;
     else
-        joinexpr->jointype = JOIN_INNER;
+        joinexpr->jointype = (targetPerms & ACL_INSERT) ? JOIN_RIGHT : JOIN_INNER;
     return joinexpr;
 }
 
-static void checkUnsupportedCases(ParseState* pstate, MergeStmt* stmt)
+static void checkUnsupportedCases(ParseState* pstate, MergeStmt* stmt, bool lakeActions)
 {
     Relation targetrel = (Relation)linitial(pstate->p_target_relation);
     /**
@@ -820,6 +812,14 @@ static void checkUnsupportedCases(ParseState* pstate, MergeStmt* stmt)
     /* Check unsupported relation kind. Only a native lake foreign target has
      * the complete MERGE planner and executor contract in this branch. */
     bool foreign_merge_target = LakeIsNativeForeignRelation(targetrel);
+#ifdef ENABLE_MULTIPLE_NODES
+    bool allowLakeActions = false;
+#else
+    bool allowLakeActions = foreign_merge_target;
+#endif
+    if (lakeActions && !allowLakeActions)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("MERGE BY SOURCE and star actions require a single-node native lake target")));
     if (!(RelationIsCUFormat(targetrel) || RelationIsRowFormat(targetrel) || foreign_merge_target))
         ereport(ERROR,
             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -914,6 +914,52 @@ List* get_varnamespace(ParseState* pstate, int idx = 0)
 }
 
 /*
+ * Lower star actions to ordinary, qualified assignments before coercion and
+ * permission checks. Resolve against the exposed source names, not physical
+ * positions. Extra source columns are harmless. A missing or ambiguous
+ * name must fail even when no row would take this action.
+ */
+static void expandMergeStar(MergeWhenClause* clause, Relation target, RangeTblEntry* source)
+{
+    TupleDesc desc = RelationGetDescr(target);
+    if (clause->bySource)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_COLUMN_REFERENCE),
+            errmsg("UPDATE SET * requires a source row in MERGE")));
+
+    for (int i = 0; i < desc->natts; i++) {
+        Form_pg_attribute attr = TupleDescAttr(desc, i);
+        if (attr->attisdropped || GetGeneratedCol(desc, i))
+            continue;
+
+        char* name = NameStr(attr->attname);
+        int matches = 0;
+        ListCell* lc = NULL;
+        foreach (lc, source->eref->colnames) {
+            if (strcmp(strVal(lfirst(lc)), name) == 0)
+                matches++;
+        }
+        if (matches == 0)
+            ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN),
+                errmsg("MERGE source lacks column \"%s\" required by star action", name)));
+        if (matches > 1)
+            ereport(ERROR, (errcode(ERRCODE_AMBIGUOUS_COLUMN),
+                errmsg("MERGE source column \"%s\" is ambiguous in star action", name)));
+
+        ResTarget* col = makeNode(ResTarget);
+        col->name = pstrdup(name);
+        col->location = -1;
+        Node* value = (Node*)makeColumnRef(source->eref->aliasname, col->name, -1);
+        if (clause->commandType == CMD_INSERT) {
+            clause->cols = lappend(clause->cols, col);
+            clause->values = lappend(clause->values, value);
+        } else {
+            col->val = value;
+            clause->targetList = lappend(clause->targetList, col);
+        }
+    }
+}
+
+/*
  * transformMergeStmt -
  *	  transforms a MERGE statement
  */
@@ -922,7 +968,9 @@ Query* transformMergeStmt(ParseState* pstate, MergeStmt* stmt)
     Query* qry = makeNode(Query);
     ListCell* l = NULL;
     AclMode targetPerms = ACL_NO_RIGHTS;
-    bool is_terminal[2];
+    bool is_terminal[3] = {false, false, false};
+    bool bySource = false;
+    bool hasStar = false;
     JoinExpr* joinexpr = NULL;
     List* mergeActionList = NIL;
     List* join_var_list = NIL;
@@ -938,13 +986,16 @@ Query* transformMergeStmt(ParseState* pstate, MergeStmt* stmt)
     /* set io state for backend status for the thread, we will use it to check user space */
     pgstat_set_io_state(IOSTATE_WRITE);
 
-    /* Check WHEN clauses for permissions and sanity */
-    is_terminal[0] = false;
-    is_terminal[1] = false;
+    foreach (l, stmt->mergeWhenClauses) {
+        MergeWhenClause* clause = (MergeWhenClause*)lfirst(l);
+        bySource |= clause->bySource;
+        hasStar |= clause->isStar;
+    }
 
+    /* Check WHEN clauses for permissions and sanity. */
     foreach (l, stmt->mergeWhenClauses) {
         MergeWhenClause* mergeWhenClause = (MergeWhenClause*)lfirst(l);
-        int when_type = (mergeWhenClause->matched ? 0 : 1);
+        int when_type = mergeWhenClause->bySource ? 2 : (mergeWhenClause->matched ? 0 : 1);
 
         /* Collect action types so we can check Target permissions */
         switch (mergeWhenClause->commandType) {
@@ -963,14 +1014,14 @@ Query* transformMergeStmt(ParseState* pstate, MergeStmt* stmt)
                 ereport(ERROR, (errcode(ERRCODE_UNEXPECTED_NODE_STATE), errmsg("unknown action in MERGE WHEN clause")));
         }
 
-        /* Check for unreachable WHEN clauses */
-        if (mergeWhenClause->condition == NULL) {
-            is_terminal[when_type] = true;
-        } else if (is_terminal[when_type]) {
+        /* Preserve legacy treatment of repeated unconditional clauses.
+         * Extended statements reject all unreachable branches. */
+        if (is_terminal[when_type] && (bySource || hasStar || mergeWhenClause->condition != NULL)) {
             ereport(ERROR,
                 (errcode(ERRCODE_SYNTAX_ERROR),
                     errmsg("unreachable WHEN clause specified after unconditional WHEN clause")));
         }
+        is_terminal[when_type] = mergeWhenClause->condition == NULL;
     }
 
     /*
@@ -979,18 +1030,15 @@ Query* transformMergeStmt(ParseState* pstate, MergeStmt* stmt)
      *		  ,relation.tableoid	--junk attribute
      * 		  ,source_relation.<somecols>
      * 		  ,relation.<somecols>
-     *  FROM relation RIGHT JOIN source_relation
+     *  FROM relation [INNER | RIGHT | LEFT | FULL] JOIN source_relation
      *  ON  join_condition; -- no WHERE clause - all conditions are applied in
      * executor
      *
      * stmt->relation is the target relation, given as a RangeVar
      * stmt->source_relation is a RangeVar or subquery
      *
-     * We specify the join as a RIGHT JOIN as a simple way of forcing the
-     * first (larg) RTE to refer to the target table.
-     *
-     * The MERGE query's join can be tuned in some cases, see below for these
-     * special case tweaks.
+     * The target is always the first RTE. buildJoinExpr chooses the
+     * preservation of each side from the requested actions.
      *
      * We set QSRC_PARSER to show query constructed in parse analysis
      *
@@ -1037,14 +1085,15 @@ Query* transformMergeStmt(ParseState* pstate, MergeStmt* stmt)
         true,
         targetPerms);
 
-    checkUnsupportedCases(pstate, stmt);
+    checkUnsupportedCases(pstate, stmt, bySource || hasStar);
 
     qry->mergeTarget_relation = linitial_int(qry->resultRelations);
 
     if (stmt->is_insert_update)
         fix_merge_stmt_for_insert_update(pstate, stmt);
 
-    joinexpr = buildJoinExpr(stmt, targetPerms);
+    targetrel = (Relation)linitial(pstate->p_target_relation);
+    joinexpr = buildJoinExpr(stmt, targetPerms, bySource);
 
     /*
      * We use a special purpose transformation here because the normal
@@ -1123,7 +1172,6 @@ Query* transformMergeStmt(ParseState* pstate, MergeStmt* stmt)
      * pseudo-relation for INSERT ON CONFLICT.
      */
     mergeActionList = NIL;
-    targetrel = (Relation)linitial(pstate->p_target_relation);
     rte = (RangeTblEntry*)linitial(pstate->p_target_rangetblentry);
     foreach (l, stmt->mergeWhenClauses) {
         MergeWhenClause* mergeWhenClause = (MergeWhenClause*)lfirst(l);
@@ -1131,6 +1179,17 @@ Query* transformMergeStmt(ParseState* pstate, MergeStmt* stmt)
 
         action->commandType = mergeWhenClause->commandType;
         action->matched = mergeWhenClause->matched;
+        action->bySource = mergeWhenClause->bySource;
+        List* outerRelNamespace = pstate->p_relnamespace;
+        List* outerVarNamespace = pstate->p_varnamespace;
+        if (mergeWhenClause->isStar)
+            expandMergeStar(mergeWhenClause, targetrel, rt_fetch(qry->mergeTarget_relation + 1, qry->rtable));
+        if (action->bySource) {
+            /* Restrict both qualified and unqualified names, including
+             * the RHS of UPDATE and correlated references in subqueries. */
+            pstate->p_relnamespace = get_varnamespace(pstate, 1);
+            pstate->p_varnamespace = pstate->p_relnamespace;
+        }
 
         /* Transform target lists and WHEN conditions for each action. */
         switch (action->commandType) {
@@ -1266,7 +1325,7 @@ Query* transformMergeStmt(ParseState* pstate, MergeStmt* stmt)
                 List* set_clause_list_copy = mergeWhenClause->targetList;
 
                 List* save_varnamespace = NIL;
-                List* tmp_varnamespace = get_varnamespace(pstate);
+                List* tmp_varnamespace = get_varnamespace(pstate, action->bySource ? 1 : 0);
                 save_varnamespace = pstate->p_varnamespace;
                 pstate->p_varnamespace = tmp_varnamespace;
                 pstate->use_level = true;
@@ -1290,7 +1349,10 @@ Query* transformMergeStmt(ParseState* pstate, MergeStmt* stmt)
 
                 /* check if update cols are leagal */
                 checkUpdateOnDistributeKey(rte, action->targetList);
-                checkUpdateOnJoinKey(pstate, mergeWhenClause, join_var_list, stmt->is_insert_update);
+                /* Star assigns every writable column, including ON keys.
+                 * Keep the existing restriction for explicit MATCHED SET. */
+                if (!mergeWhenClause->isStar && !action->bySource)
+                    checkUpdateOnJoinKey(pstate, mergeWhenClause, join_var_list, stmt->is_insert_update);
 
             } break;
             case CMD_DELETE:
@@ -1305,7 +1367,7 @@ Query* transformMergeStmt(ParseState* pstate, MergeStmt* stmt)
                         rt_fetch(list_length(pstate->p_rtable) - 1, pstate->p_rtable);
                     pstate->p_relnamespace = list_make1(makeNamespaceItem(sourceRelRTE, false, true));
                     pstate->p_varnamespace = get_varnamespace(pstate, 2);
-                } else {
+                } else if (!action->bySource) {
                     pstate->p_varnamespace = get_varnamespace(pstate);
                 }
 
@@ -1318,6 +1380,8 @@ Query* transformMergeStmt(ParseState* pstate, MergeStmt* stmt)
                 ereport(ERROR, (errcode(ERRCODE_UNEXPECTED_NODE_STATE), errmsg("unknown action in MERGE WHEN clause")));
         }
 
+        pstate->p_relnamespace = outerRelNamespace;
+        pstate->p_varnamespace = outerVarNamespace;
         mergeActionList = lappend(mergeActionList, action);
     }
 #ifdef ENABLE_MULTIPLE_NODES

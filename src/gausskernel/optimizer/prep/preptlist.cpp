@@ -32,6 +32,7 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/prep.h"
+#include "optimizer/placeholder.h"
 #include "optimizer/streamplan.h"
 #include "optimizer/tlist.h"
 #include "parser/parsetree.h"
@@ -93,6 +94,7 @@ List* preprocess_targetlist(PlannerInfo* root, List* tlist)
     if (command_type == CMD_MERGE) {
         ListCell* l = NULL;
         bool is_qual_expanded = false;
+        bool needSourceMarker = false;
 
         /*
          * For MERGE, add any junk column(s) needed to allow the executor to
@@ -108,6 +110,7 @@ List* preprocess_targetlist(PlannerInfo* root, List* tlist)
          */
         foreach (l, parse->mergeActionList) {
             MergeAction* action = (MergeAction*)lfirst(l);
+            needSourceMarker |= action->bySource;
 
             switch (action->commandType) {
                 case CMD_INSERT:
@@ -137,6 +140,21 @@ List* preprocess_targetlist(PlannerInfo* root, List* tlist)
                 /* make action's qual and targetlist refer to plan's targetlist */
                 action->qual = substitute_var(action->qual, parse->targetList);
             }
+        }
+
+        if (needSourceMarker) {
+            /* Force TRUE to be evaluated below the null-extending join,
+             * even for a pulled-up source or an all-NULL source row. Do
+             * not expose this attribute in either SQL namespace. */
+            Relids source = get_relids_in_jointree((Node*)parse->jointree, false);
+            source = bms_del_member(source, parse->mergeTarget_relation);
+            if (bms_is_empty(source))
+                ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                    errmsg("MERGE BY SOURCE requires a source relation")));
+            PlaceHolderVar* present = make_placeholder_expr(root, (Expr*)makeBoolConst(true, false), source);
+            TargetEntry* marker = makeTargetEntry((Expr*)present, list_length(tlist) + 1,
+                pstrdup("merge_source_present"), true);
+            tlist = lappend(tlist, marker);
         }
 
         if (!IS_PGXC_DATANODE && !IS_STREAM_PLAN && !IS_SINGLE_NODE) {

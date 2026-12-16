@@ -40,7 +40,7 @@
 
 static void ExecMergeNotMatched(ModifyTableState* mtstate, EState* estate, TupleTableSlot* slot, char* partExprKeyStr = NULL);
 static bool ExecMergeMatched(ModifyTableState* mtstate, EState* estate, TupleTableSlot* slot, JunkFilter* junkfilter,
-    ItemPointer tupleid, HeapTupleHeader oldtuple, Oid oldPartitionOid, int2 bucketid, char* partExprKeyStr = NULL);
+    ItemPointer tupleid, HeapTupleHeader oldtuple, Oid oldPartitionOid, int2 bucketid, char* partExprKeyStr, bool targetOnly);
 static LockTupleMode ExecUpdateLockMode(EState *estate, ResultRelInfo *relinfo);
 
 #define GET_ALL_UPDATED_COLUMNS(relinfo, estate)                                     \
@@ -207,8 +207,17 @@ void ExecMerge(ModifyTableState* mtstate, EState* estate, TupleTableSlot* slot, 
      * from ExecMergeNotMatched to ExecMergeMatched, there is no risk of a
      * livelock.
      */
-    if (matched)
-        matched = ExecMergeMatched(mtstate, estate, slot, junkfilter, tupleid, oldtuple, oldPartitionOid, bucketid, partExprKeyStr);
+    if (matched) {
+        MergeState* state = resultRelInfo->ri_mergeState;
+        bool targetOnly = false;
+        if (AttributeNumberIsValid(state->sourceMarker))
+            (void)ExecGetJunkAttribute(slot, state->sourceMarker, &targetOnly);
+        matched = ExecMergeMatched(mtstate, estate, slot, junkfilter, tupleid, oldtuple,
+            oldPartitionOid, bucketid, partExprKeyStr, targetOnly);
+        /* A disappeared target-only row has no source to insert. */
+        if (targetOnly)
+            return;
+    }
 
     /*
      * Either we were dealing with a NOT MATCHED tuple or ExecMergeNotMatched()
@@ -384,7 +393,7 @@ TupleTableSlot* ExecMergeProjQual(ModifyTableState* mtstate, List* mergeMatchedA
  * that a NOT MATCHED action must now be executed for the current source tuple.
  */
 static bool ExecMergeMatched(ModifyTableState* mtstate, EState* estate, TupleTableSlot* slot, JunkFilter* junkfilter,
-    ItemPointer tupleid, HeapTupleHeader oldtuple, Oid oldPartitionOid, int2 bucketid, char* partExprKeyStr)
+    ItemPointer tupleid, HeapTupleHeader oldtuple, Oid oldPartitionOid, int2 bucketid, char* partExprKeyStr, bool targetOnly)
 {
     ExprContext* econtext = mtstate->ps.ps_ExprContext;
     List* mergeMatchedActionStates = NIL;
@@ -396,7 +405,8 @@ static bool ExecMergeMatched(ModifyTableState* mtstate, EState* estate, TupleTab
 
     saved_resultRelInfo = resultRelInfo;
     estate->es_result_relation_info = resultRelInfo;
-    mergeMatchedActionStates = resultRelInfo->ri_mergeState->matchedActionStates;
+    mergeMatchedActionStates = targetOnly ? resultRelInfo->ri_mergeState->bySourceActionStates :
+        resultRelInfo->ri_mergeState->matchedActionStates;
     if (mergeMatchedActionStates == NIL) {
         estate->es_result_relation_info = saved_resultRelInfo;
         return true;
@@ -653,8 +663,7 @@ void ExecInitMerge(ModifyTableState* mtstate, EState* estate, ResultRelInfo* res
 {
     ListCell* l = NULL;
     ExprContext* econtext = NULL;
-    List* mergeMatchedActionStates = NIL;
-    List* mergeNotMatchedActionStates = NIL;
+    MergeState* state = resultRelInfo->ri_mergeState;
     TupleDesc relationDesc = resultRelInfo->ri_RelationDesc->rd_att;
     ModifyTable* node = (ModifyTable*)mtstate->ps.plan;
 
@@ -680,8 +689,7 @@ void ExecInitMerge(ModifyTableState* mtstate, EState* estate, ResultRelInfo* res
 
     /*
      * Create a MergeActionState for each action on the mergeActionList
-     * and add it to either a list of matched actions or not-matched
-     * actions.
+     * and group it by match kind.
      */
     foreach (l, node->mergeActionList) {
         MergeAction* action = (MergeAction*)lfirst(l);
@@ -723,15 +731,13 @@ void ExecInitMerge(ModifyTableState* mtstate, EState* estate, ResultRelInfo* res
         else
             action_state->proj = NULL;
 
-        /*
-         * We create two lists - one for WHEN MATCHED actions and one
-         * for WHEN NOT MATCHED actions - and stick the
-         * MergeActionState into the appropriate list.
-         */
-        if (action_state->matched)
-            mergeMatchedActionStates = lappend(mergeMatchedActionStates, action_state);
+        /* Preserve the SQL order independently for each match kind. */
+        if (action->bySource)
+            state->bySourceActionStates = lappend(state->bySourceActionStates, action_state);
+        else if (action_state->matched)
+            state->matchedActionStates = lappend(state->matchedActionStates, action_state);
         else
-            mergeNotMatchedActionStates = lappend(mergeNotMatchedActionStates, action_state);
+            state->notMatchedActionStates = lappend(state->notMatchedActionStates, action_state);
 
         switch (action->commandType) {
             case CMD_INSERT:
@@ -751,8 +757,12 @@ void ExecInitMerge(ModifyTableState* mtstate, EState* estate, ResultRelInfo* res
                 Assert(0);
                 break;
         }
+    }
 
-        resultRelInfo->ri_mergeState->matchedActionStates = mergeMatchedActionStates;
-        resultRelInfo->ri_mergeState->notMatchedActionStates = mergeNotMatchedActionStates;
+    if (state->bySourceActionStates != NIL) {
+        Plan* input = (Plan*)linitial(node->plans);
+        state->sourceMarker = ExecFindJunkAttributeInTlist(input->targetlist, "merge_source_present");
+        if (!AttributeNumberIsValid(state->sourceMarker))
+            elog(ERROR, "missing source presence marker for MERGE BY SOURCE");
     }
 }

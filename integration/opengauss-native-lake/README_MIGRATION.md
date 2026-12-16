@@ -238,3 +238,31 @@ SDK6 隔离 SQL 可以由 openGauss FastCheck 调度。在已配置源码树执�
 各组的实际安装、构建回执、历史夹具和逐脚本参数见
 [原生湖 FastCheck 配置](fastcheck/README.md)。从 `.og_lake_smoke` 开始核对本机环境。
 缺少前置条件时调度会报失败并保留明细。已有原生断言与固定输入由原驱动执行。
+
+## SQL 0.75 湖表 MERGE 全量同步
+
+单节点普通原生湖表可以按列名更新和插入。下例假设 `src` 是完整快照，`dst` 是目标湖表。
+
+```sql
+MERGE INTO dst t USING src s ON (t.id = s.id)
+WHEN MATCHED THEN UPDATE SET *
+WHEN NOT MATCHED THEN INSERT *
+WHEN NOT MATCHED BY SOURCE THEN DELETE;
+```
+
+**源表为空时，最后一个分支会删除目标表的全部记录。** 增量批次通常应省略这个分支。
+只在目标表存在的行也可以用 `WHEN NOT MATCHED BY SOURCE AND t.flag = 1 THEN UPDATE SET flag = 0` 处理。
+这个分支只能引用目标列。星号按目标可写列名查找源列，包含可写的匹配键，忽略多余源列，缺列或重名会报错。
+并发改键导致匹配关系变化并返回 `40001` 时，使用新快照重试整个事务。
+新语法暂不支持直接使用原生湖分区父表。需要全连接时，连接条件须支持哈希连接或归并连接。
+
+复测前准备独立的单节点实例，安装 SQL 0.75 和从 0.35 升级所需的脚本。配置本机套接字目录
+`PGHOST`、`PGPORT`、`PGUSER` 和 `PGDATA`。账号需要建库、创建角色及安装扩展的权限。
+从产品仓根目录使用装有 psycopg2 的 Python 执行[专项脚本](tests/native_merge_sync.py)。
+脚本保留本次新建的数据库、角色和存储目录，方便核对结果。
+
+```bash
+case_dir=$(mktemp -d)
+python3 -B integration/opengauss-native-lake/tests/native_merge_sync.py \
+  --work "$case_dir" --output "$case_dir/results.json"
+```

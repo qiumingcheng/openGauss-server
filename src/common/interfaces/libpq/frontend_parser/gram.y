@@ -7422,6 +7422,22 @@ merge_when_clause:
 
 					$$ = (Node *) $6;
 				}
+			| WHEN NOT MATCHED BY SOURCE_P opt_merge_when_condition THEN merge_update opt_merge_where_condition
+				{
+					$8->matched = true;
+					$8->bySource = true;
+					$8->commandType = CMD_UPDATE;
+					$8->condition = makeMergeWhenCondition($6, $9);
+					$$ = (Node *) $8;
+				}
+			| WHEN NOT MATCHED BY SOURCE_P opt_merge_when_condition THEN merge_delete opt_merge_where_condition
+				{
+					$8->matched = true;
+					$8->bySource = true;
+					$8->commandType = CMD_DELETE;
+					$8->condition = makeMergeWhenCondition($6, $9);
+					$$ = (Node *) $8;
+				}
 			;
 
 opt_merge_when_condition:
@@ -7464,6 +7480,12 @@ merge_update:
 
 					$$ = n;
 				}
+			| UPDATE SET '*'
+				{
+					MergeWhenClause *n = makeNode(MergeWhenClause);
+					n->isStar = true;
+					$$ = n;
+				}
 			;
 
 merge_insert:
@@ -7488,6 +7510,12 @@ merge_insert:
 					MergeWhenClause *n = makeNode(MergeWhenClause);
 					n->cols = NIL;
 					n->values = NIL;
+					$$ = n;
+				}
+			| INSERT '*'
+				{
+					MergeWhenClause *n = makeNode(MergeWhenClause);
+					n->isStar = true;
 					$$ = n;
 				}
 			;
@@ -12879,11 +12907,7 @@ makeMergeWhenCondition(Node *when_condition, Node *where_condition)
 		return where_condition;
 	if (where_condition == NULL)
 		return when_condition;
-	BoolExpr *condition = makeNode(BoolExpr);
-	condition->boolop = AND_EXPR;
-	condition->args = list_make2(when_condition, where_condition);
-	condition->location = -1;
-	return (Node *)condition;
+	return (Node *)makeA_Expr(AEXPR_AND, NIL, when_condition, where_condition, -1);
 }
 
 /* check_qualified_name --- check the result of qualified_name production

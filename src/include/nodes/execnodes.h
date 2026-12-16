@@ -336,6 +336,9 @@ typedef struct MergeState {
     List* matchedActionStates;
     /* List of MERGE NOT MATCHED action states */
     List* notMatchedActionStates;
+    /* Target-only actions and source presence marker in the join output. */
+    List* bySourceActionStates;
+    AttrNumber sourceMarker;
 } MergeState;
 
 /* ----------------------------------------------------------------
@@ -1520,7 +1523,7 @@ typedef struct ResultState {
  */
 typedef struct MergeActionState {
     NodeTag type;
-    bool matched;           /* true=MATCHED, false=NOT MATCHED */
+    bool matched;           /* action needs a target row */
     ExprState* whenqual;    /* WHEN AND conditions */
     CmdType commandType;    /* INSERT/UPDATE/DELETE/DO NOTHING */
     ProjectionInfo* proj;   /* tuple projection info */
