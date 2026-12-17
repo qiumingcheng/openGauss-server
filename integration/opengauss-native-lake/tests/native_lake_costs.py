@@ -327,6 +327,71 @@ def write_cases(c, mixed):
             c.check(name + ' keeps input cost', abs(extra) < 0.02, extra)
 
 
+def merge_overlap_cases(c):
+    """Equal distinct counts need not imply matching keys on both sides of a FULL join."""
+    db = c.database
+    create = ("CREATE FOREIGN TABLE {} (id int,val int) SERVER lake_srv "
+              "OPTIONS(binding_mode 'create',lake_schema 'main')")
+    sql(db, create.format('cost_dst'))
+    sql(db, 'INSERT INTO cost_dst VALUES (1,10),(2,20)')
+    sql(db, "SELECT og_lake.flush('cost_dst'::regclass)")
+    sql(db, 'INSERT INTO cost_dst VALUES (3,30)')
+    sql(db, 'ANALYZE cost_dst')
+
+    update = 'WHEN MATCHED THEN UPDATE SET val=s.val '
+    insert = 'WHEN NOT MATCHED THEN INSERT (id,val) VALUES (s.id,s.val) '
+    delete = 'WHEN NOT MATCHED BY SOURCE THEN DELETE'
+    sync = insert + delete
+    for i, ids in enumerate([(1, 2, 3), (2, 3, 4), (1, 9, 99), (4, 5, 6), (3, 7), (2, 9, None)]):
+        source = f'cost_src_{i}'
+        sql(db, create.format(source))
+        values = ','.join('(NULL,0)' if k is None else f'({k},{k * 100})' for k in ids)
+        sql(db, f'INSERT INTO {source} VALUES {values}')
+        on = 't.id=s.id' if len(ids) == 3 else 's.id=t.id'
+        merge = f'MERGE INTO cost_dst t USING {source} s ON ({on}) '
+        if i == 0:
+            plan = c.plan('merge before source analyze', merge + sync)
+            c.check('merge fallback without source stats', numbers(plan, ACTION_ROWS + ('Lake Write Cost',)),
+                    'merge before source analyze')
+        sql(db, 'ANALYZE ' + source)
+        matched = len({1, 2, 3}.intersection(ids))
+        for with_update in (False, True):
+            name = f'merge overlap {ids} ' + ('with update' if with_update else 'sync only')
+            query = merge + (update if with_update else '') + sync
+            plan = c.plan(name, query + ';\nROLLBACK', prefix='BEGIN; ', analyze=True)
+            expected = [len(ids) - matched, matched if with_update else 0, 3 - matched]
+            join = plan['Plans'][0]
+            c.check(name + ' join cardinality', join['Plan Rows'] == join['Actual Rows'] == len(ids) + 3 - matched,
+                    [join['Plan Rows'], join['Actual Rows']])
+            estimates = [plan[k] for k in ACTION_ROWS]
+            actual = [plan[k] for k in ('Merge Inserted', 'Merge Updated', 'Merge Deleted')]
+            c.check(name + ' action counts', estimates == actual == expected,
+                    dict(estimated=estimates, actual=actual, expected=expected))
+            cost = plan['Lake Write Cost']
+            c.check(name + ' write cost', (cost > 0 if any(expected) else cost == 0)
+                    and abs(cost - sum(plan[k] for k in WRITE_PARTS)) < 0.001, name)
+        if ids == (2, 3, 4):
+            for name, actions, expected in [('left', update + delete, [0, 2, 1]),
+                                            ('right', update + insert, [1, 2, 0]),
+                                            ('full', update + sync, [1, 2, 1])]:
+                plan = c.plan('merge estimate ' + name, merge + actions)
+                counts = [plan[k] for k in ACTION_ROWS]
+                c.check('plain EXPLAIN ' + name, counts == expected, counts)
+
+    # More keys than histogram bounds. The bigint ranges cross zero.
+    for table, start in [('cost_dense_t', -250), ('cost_dense_s', -150)]:
+        sql(db, create.format(table).replace('id int', 'id bigint'))
+        sql(db, f'INSERT INTO {table} SELECT i,i FROM generate_series({start},{start + 399}) i')
+        sql(db, 'ANALYZE ' + table)
+    dense = 'MERGE INTO cost_dense_t t USING cost_dense_s s ON (t.id=s.id) ' + update + sync
+    plan = c.plan('merge dense keys', dense + ';\nROLLBACK', prefix='BEGIN; ', analyze=True)
+    counts = [plan[k] for k in ACTION_ROWS]
+    actual = [plan[k] for k in ('Merge Inserted', 'Merge Updated', 'Merge Deleted')]
+    c.check('dense ranges with bucketed histograms', counts == actual == [100, 300, 100], [counts, actual])
+    c.check('dense full join', plan['Plans'][0]['Plan Rows'] == plan['Plans'][0]['Actual Rows'] == 500,
+            'merge dense keys')
+
+
 def vector_cases(c):
     inserted = []
     for name, value in [('vector', "'[1,2,3]'"), ('null', 'NULL')]:
@@ -504,6 +569,7 @@ def main():
         checks = CostChecks(db, report)
         mixed = storage_cases(checks)
         write_cases(checks, mixed)
+        merge_overlap_cases(checks)
         vector_cases(checks)
         pruning_cases(checks)
         skew_cases(checks)

@@ -232,6 +232,7 @@ static const char* LakeInlineAccessLabel(Oid indexOid, bool summary = false)
 
 /* Planner estimates only: they never select or suppress business rows. */
 struct LakeInlineEstimate {
+    LakeMergeCardinality merge;
     const char* row_source;
     LakeInlineBinding* smp_binding;
     double visible_rows;
@@ -425,12 +426,25 @@ static void LakeInlineGetForeignRelSize(PlannerInfo* root, RelOptInfo* baserel, 
     LakeLeaveFastValidationScope(fastScope);
 }
 
-const LakeInlineBinding* LakePlanTargetBinding(const RelOptInfo* rel, double* physicalVersions, double* checkCost)
+static LakeInlineEstimate* LakeTargetEstimate(const RelOptInfo* rel)
 {
     if (!rel || !rel->fdw_private || !rel->fdwroutine ||
         rel->fdwroutine->GetForeignRelSize != LakeInlineGetForeignRelSize)
         return NULL;
-    const auto* estimate = (const LakeInlineEstimate*)rel->fdw_private;
+    return (LakeInlineEstimate*)rel->fdw_private;
+}
+
+LakeMergeCardinality* LakePlanMergeCardinality(const RelOptInfo* target)
+{
+    LakeInlineEstimate* estimate = LakeTargetEstimate(target);
+    return estimate ? &estimate->merge : NULL;
+}
+
+const LakeInlineBinding* LakePlanTargetBinding(const RelOptInfo* rel, double* physicalVersions, double* checkCost)
+{
+    const LakeInlineEstimate* estimate = LakeTargetEstimate(rel);
+    if (!estimate)
+        return NULL;
     *physicalVersions = estimate->physical_versions;
     /* Row locking resolves the latest version with an independent unfiltered
      * reader. Charge neither the statement's predicates nor its target list. */

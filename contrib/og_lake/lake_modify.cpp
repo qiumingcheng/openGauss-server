@@ -6,9 +6,12 @@
 #include "lake_row_lock.h"
 #include "lake_native_partition.h"
 #include "access/heapam.h"
+#include "access/transam.h"
 #include "access/datavec/diskann.h"
 #include "access/og_lake.h"
 #include "access/og_lake_modify_cost.h"
+#include "catalog/pg_collation.h"
+#include "catalog/pg_statistic.h"
 #include "catalog/pg_type.h"
 #include "commands/explain.h"
 #include "executor/executor.h"
@@ -24,9 +27,12 @@
 #include "parser/parsetree.h"
 #include "pgxc/pgxc.h"
 #include "utils/datum.h"
+#include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/selfuncs.h"
 #include "utils/snapmgr.h"
 #include "utils/spccache.h"
+#include "utils/typcache.h"
 #include <cmath>
 #include <cfloat>
 
@@ -120,6 +126,145 @@ static double LakeWriteCostValue(double value)
     return std::isfinite(value) ? Min(limit, Max(0.0, value)) : limit;
 }
 
+/* An ANALYZE histogram excludes MCVs and normally contains only bucket
+ * boundaries. Its length alone is not the number of distinct keys. */
+struct LakeMergeKeys {
+    Datum* values;
+    int count;
+    double rows;
+    double nonnull;
+};
+
+static bool LakeReadMergeKeys(PlannerInfo* root, Var* var, Oid sortOp, LakeMergeKeys* keys)
+{
+    RelOptInfo* rel = root->simple_rel_array[var->varno];
+    RangeTblEntry* rte = planner_rt_fetch(var->varno, root);
+    if (rte->rtekind != RTE_RELATION || rte->inh || rte->tablesample || rte->timecapsule ||
+        rte->ispartrel || rte->securityQuals || rel->reloptkind != RELOPT_BASEREL ||
+        rel->baserestrictinfo || rel->rows != rel->tuples || rel->rows < 2)
+        return false;
+
+    VariableStatData data;
+    examine_variable(root, (Node*)var, 0, &data);
+    bool usable = false;
+    if (data.acl_ok && HeapTupleIsValid(data.statsTuple)) {
+        Form_pg_statistic stats = (Form_pg_statistic)GETSTRUCT(data.statsTuple);
+        double nonnull = rint(rel->rows * (1.0 - stats->stanullfrac));
+        if (nonnull >= 2 && nonnull <= rel->rows && rint(-stats->stadistinct * rel->rows) == nonnull &&
+            !get_attstatsslot(data.statsTuple, data.atttype, data.atttypmod, STATISTIC_KIND_MCV,
+                InvalidOid, NULL, NULL, NULL, NULL, NULL) &&
+            get_attstatsslot(data.statsTuple, data.atttype, data.atttypmod, STATISTIC_KIND_HISTOGRAM,
+                sortOp, NULL, &keys->values, &keys->count, NULL, NULL)) {
+            keys->rows = rel->rows;
+            keys->nonnull = nonnull;
+            usable = keys->count >= 2 && keys->count <= nonnull;
+        }
+    }
+    ReleaseVariableStats(data);
+    return usable;
+}
+
+/* Widen the endpoints before subtraction. Unsigned distance also handles
+ * a bigint interval crossing zero without signed overflow. */
+static double LakeIntegerSpan(int64 low, int64 high)
+{
+    return high < low ? 0 : (double)((uint64)high - (uint64)low) + 1;
+}
+
+static int64 LakeIntegerKey(Oid type, Datum value)
+{
+    if (type == INT8OID)
+        return DatumGetInt64(value);
+    return type == INT4OID ? DatumGetInt32(value) : DatumGetInt16(value);
+}
+
+static bool LakeMergeOverlap(const LakeMergeKeys& a, const LakeMergeKeys& b,
+    Oid type, Oid coll, double* matched)
+{
+    if (a.count != a.nonnull || b.count != b.nonnull) {
+        /* Even with fewer buckets, distinct integer keys can fill the
+         * entire range. Do not interpolate across holes in a sparse set. */
+        if (type != INT2OID && type != INT4OID && type != INT8OID)
+            return false;
+        int64 amin = LakeIntegerKey(type, a.values[0]);
+        int64 amax = LakeIntegerKey(type, a.values[a.count - 1]);
+        int64 bmin = LakeIntegerKey(type, b.values[0]);
+        int64 bmax = LakeIntegerKey(type, b.values[b.count - 1]);
+        if (LakeIntegerSpan(amin, amax) != a.nonnull || LakeIntegerSpan(bmin, bmax) != b.nonnull)
+            return false;
+        *matched = LakeIntegerSpan(Max(amin, bmin), Min(amax, bmax));
+        return true;
+    }
+
+    /* Each sorted histogram contains all its non-null values exactly once. */
+    FmgrInfo* cmp = &lookup_type_cache(type, TYPECACHE_CMP_PROC_FINFO)->cmp_proc_finfo;
+    int common = 0;
+    for (int i = 0, j = 0; i < a.count && j < b.count;) {
+        int order = DatumGetInt32(FunctionCall2Coll(cmp, coll, a.values[i], b.values[j]));
+        if (order == 0)
+            ++common;
+        if (order <= 0)
+            ++i;
+        if (order >= 0)
+            ++j;
+    }
+    *matched = common;
+    return true;
+}
+
+/* Equal distinct counts do not imply equal sets. Compute the intersection
+ * once, before costing join paths, and keep only the three row counts. */
+void LakeEstimateMergeJoinRows(PlannerInfo* root, RelOptInfo* join, SpecialJoinInfo* info)
+{
+    int target = root->parse->mergeTarget_relation;
+    if (target <= 0 || !bms_is_member(target, join->relids) || !bms_equal(join->relids, root->all_baserels) ||
+        bms_num_members(join->relids) != 2 || list_length(info->join_quals) != 1 ||
+        !IsA(linitial(info->join_quals), OpExpr))
+        return;
+    LakeMergeCardinality* counts = LakePlanMergeCardinality(root->simple_rel_array[target]);
+    if (!counts)
+        return;
+    OpExpr* eq = (OpExpr*)linitial(info->join_quals);
+    if (eq->opno >= FirstNormalObjectId || list_length(eq->args) != 2 ||
+        !IsA(linitial(eq->args), Var) || !IsA(lsecond(eq->args), Var))
+        return;
+    Var* a = (Var*)linitial(eq->args);
+    Var* b = (Var*)lsecond(eq->args);
+    if (a->varlevelsup || b->varlevelsup || a->varattno <= 0 || b->varattno <= 0 || a->varno == b->varno ||
+        !bms_is_member(a->varno, join->relids) || !bms_is_member(b->varno, join->relids) ||
+        a->vartype != b->vartype || a->vartype >= FirstNormalObjectId ||
+        a->varcollid != eq->inputcollid || b->varcollid != eq->inputcollid)
+        return;
+    /* ANALYZE sorts with the default collation. Only call the verified
+     * built-in comparator for the same strict equality and ordering. */
+    if (OidIsValid(eq->inputcollid) && eq->inputcollid != DEFAULT_COLLATION_OID)
+        return;
+    TypeCacheEntry* type = lookup_type_cache(a->vartype, TYPECACHE_EQ_OPR | TYPECACHE_LT_OPR | TYPECACHE_CMP_PROC);
+    if (type->btree_opf >= FirstNormalObjectId || eq->opno != type->eq_opr ||
+        !OidIsValid(type->lt_opr) || type->lt_opr >= FirstNormalObjectId ||
+        !OidIsValid(type->cmp_proc) || type->cmp_proc >= FirstNormalObjectId ||
+        get_opcode(eq->opno) >= FirstNormalObjectId || !op_strict(eq->opno))
+        return;
+
+    Var* targetKey = a->varno == (Index)target ? a : b;
+    Var* sourceKey = targetKey == a ? b : a;
+    LakeMergeKeys dst = {}, src = {};
+    double matched;
+    if (LakeReadMergeKeys(root, targetKey, type->lt_opr, &dst) &&
+        LakeReadMergeKeys(root, sourceKey, type->lt_opr, &src) &&
+        LakeMergeOverlap(dst, src, a->vartype, eq->inputcollid, &matched)) {
+        bool full = info->jointype == JOIN_FULL;
+        bool preserveTarget = bms_is_member(target, info->syn_lefthand);
+        counts->matched = matched;
+        counts->targetOnly = (full || preserveTarget) ? dst.rows - matched : 0;
+        counts->sourceOnly = (full || !preserveTarget) ? src.rows - matched : 0;
+        counts->valid = true;
+        join->rows = counts->matched + counts->targetOnly + counts->sourceOnly;
+    }
+    free_attstatsslot(targetKey->vartype, dst.values, dst.count, NULL, 0);
+    free_attstatsslot(sourceKey->vartype, src.values, src.count, NULL, 0);
+}
+
 /* Estimate the unmatched rows on each preserved side separately. Extra
  * output from a many-to-many join is always matched. */
 static double LakeMergeUnmatchedRows(PlannerInfo* root, const RelOptInfo* target,
@@ -150,6 +295,53 @@ static double LakeMergeUnmatchedRows(PlannerInfo* root, const RelOptInfo* target
     return Max(0.0, sideRows * (1.0 - fraction));
 }
 
+static LakeMergeCardinality LakeMergeInputRows(PlannerInfo* root, ModifyTable* plan,
+    const RelOptInfo* target, Plan* input, double rows)
+{
+    const LakeMergeCardinality* counts = LakePlanMergeCardinality(target);
+    if (counts && counts->valid)
+        return *counts;
+
+    bool keepTarget = false;
+    bool keepSource = false;
+    ListCell* cell = NULL;
+    foreach(cell, plan->mergeActionList) {
+        MergeAction* action = (MergeAction*)lfirst(cell);
+        keepTarget |= action->bySource;
+        keepSource |= action->commandType == CMD_INSERT;
+    }
+    double sourceRows = rows;
+    if (IsA(input, HashJoin) || IsA(input, MergeJoin) || IsA(input, NestLoop)) {
+        JoinType type = ((Join*)input)->jointype;
+        if (type == JOIN_LEFT)
+            sourceRows = outerPlan(input)->plan_rows;
+        else if (type == JOIN_RIGHT)
+            sourceRows = innerPlan(input)->plan_rows;
+        else if (type == JOIN_FULL && target != NULL) {
+            /* Hash FULL joins may build on either side. At this point
+             * Vars still carry the original relation indexes. */
+            Relids outerVars = pull_varnos((Node*)outerPlan(input)->targetlist);
+            sourceRows = bms_overlap(outerVars, target->relids) ?
+                innerPlan(input)->plan_rows : outerPlan(input)->plan_rows;
+            bms_free(outerVars);
+        }
+    }
+    bool empty = target != NULL && target->tuples == 0;
+    double unmatched = !keepSource ? 0 : (empty ? rows :
+        LakeMergeUnmatchedRows(root, target, sourceRows, false));
+    double targetOnly = keepTarget && !empty ?
+        LakeMergeUnmatchedRows(root, target, target ? target->rows : rows, true) : 0;
+    /* A FULL join estimate can be smaller than the two independent
+     * estimates. Bound their sum without preferring one action group. */
+    if (unmatched + targetOnly > rows) {
+        double scale = rows / (unmatched + targetOnly);
+        unmatched *= scale;
+        targetOnly *= scale;
+    }
+    double matched = Max(0.0, rows - unmatched - targetOnly);
+    return {true, matched, unmatched, targetOnly};
+}
+
 static LakeWriteActions LakeEstimateWriteActions(PlannerInfo* root, ModifyTable* plan,
     const RelOptInfo* target, Plan* input)
 {
@@ -171,46 +363,12 @@ static LakeWriteActions LakeEstimateWriteActions(PlannerInfo* root, ModifyTable*
     else if (plan->operation == CMD_DELETE)
         result.deleted = rows;
     else if (plan->operation == CMD_MERGE) {
-        bool keepTarget = false;
-        bool keepSource = false;
+        LakeMergeCardinality candidates = LakeMergeInputRows(root, plan, target, input, rows);
         ListCell* cell = NULL;
         foreach(cell, plan->mergeActionList) {
             MergeAction* action = (MergeAction*)lfirst(cell);
-            keepTarget |= action->bySource;
-            keepSource |= action->commandType == CMD_INSERT;
-        }
-        double sourceRows = rows;
-        if (IsA(input, HashJoin) || IsA(input, MergeJoin) || IsA(input, NestLoop)) {
-            JoinType type = ((Join*)input)->jointype;
-            if (type == JOIN_LEFT)
-                sourceRows = outerPlan(input)->plan_rows;
-            else if (type == JOIN_RIGHT)
-                sourceRows = innerPlan(input)->plan_rows;
-            else if (type == JOIN_FULL && target != NULL) {
-                /* Hash FULL joins may build on either side. At this point
-                 * Vars still carry the original relation indexes. */
-                Relids outerVars = pull_varnos((Node*)outerPlan(input)->targetlist);
-                sourceRows = bms_overlap(outerVars, target->relids) ?
-                    innerPlan(input)->plan_rows : outerPlan(input)->plan_rows;
-                bms_free(outerVars);
-            }
-        }
-        bool empty = target != NULL && target->tuples == 0;
-        double unmatched = !keepSource ? 0 : (empty ? rows :
-            LakeMergeUnmatchedRows(root, target, sourceRows, false));
-        double targetOnly = keepTarget && !empty ?
-            LakeMergeUnmatchedRows(root, target, target ? target->rows : rows, true) : 0;
-        /* A FULL join estimate can be smaller than the two independent
-         * estimates. Bound their sum without preferring one action group. */
-        if (unmatched + targetOnly > rows) {
-            double scale = rows / (unmatched + targetOnly);
-            unmatched *= scale;
-            targetOnly *= scale;
-        }
-        double matched = Max(0.0, rows - unmatched - targetOnly);
-        foreach(cell, plan->mergeActionList) {
-            MergeAction* action = (MergeAction*)lfirst(cell);
-            double* remaining = action->bySource ? &targetOnly : (action->matched ? &matched : &unmatched);
+            double* remaining = action->bySource ? &candidates.targetOnly :
+                (action->matched ? &candidates.matched : &candidates.sourceOnly);
             if (*remaining <= 0)
                 continue;
             /* WHEN quals are implicit-AND lists after preprocess_expression. */

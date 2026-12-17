@@ -11,6 +11,18 @@ struct ModifyTable;
 struct ModifyTableState;
 struct PlannerInfo;
 struct RelOptInfo;
+struct SpecialJoinInfo;
+
+/* Planner-local, shared by the join paths and the eventual ModifyTable. */
+struct LakeMergeCardinality {
+    bool valid;
+    double matched;
+    double sourceOnly;
+    double targetOnly;
+};
+
+extern LakeMergeCardinality* LakePlanMergeCardinality(const RelOptInfo* target);
+extern void LakeEstimateMergeJoinRows(PlannerInfo* root, RelOptInfo* join, SpecialJoinInfo* info);
 
 extern const LakeInlineBinding* LakePlanTargetBinding(const RelOptInfo* rel, double* physicalVersions, double* checkCost);
 extern bool LakePlanPartitionTargetCost(const RelOptInfo* rel, double* versions, double* fileRows, double* checkCost);
