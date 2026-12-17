@@ -15,14 +15,18 @@ import secrets
 import tempfile
 import time
 import traceback
+import xml.etree.ElementTree as ET
 
 import psycopg2
+from psycopg2.extras import register_default_json
+
+from native_cost_ledger import unique_object
 
 SHAPE = '(id int, txt text, flag int)'
 OPTIONS = " SERVER lake_srv OPTIONS(binding_mode 'create',lake_schema 'main')"
 STAR = ' WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *'
 SYNC = STAR + ' WHEN NOT MATCHED BY SOURCE THEN DELETE'
-CASES = ['basic', 'actions', 'mapping', 'nulls', 'errors', 'legacy', 'epq', 'mixed', 'partition', 'batch',
+CASES = ['basic', 'actions', 'explain', 'mapping', 'nulls', 'errors', 'legacy', 'epq', 'mixed', 'partition', 'batch',
          'micro', 'large']
 
 
@@ -225,6 +229,80 @@ class Suite:
                     '42601')
         self.check('failed statements leave target intact', self.rows('guard'), [(1,'safe',0)])
 
+    def explain(self):
+        q = self.q
+        self.lake('plan_dst')
+        self.lake('plan_src')
+        q("INSERT INTO plan_dst VALUES (1,'a',10),(2,'b',20)")
+        q("SELECT og_lake.flush('plan_dst'::regclass)")
+        q("INSERT INTO plan_dst VALUES (3,'c',30)")
+        q("INSERT INTO plan_src VALUES (2,'B',200),(3,'C',300),(4,'D',400)")
+        q('ANALYZE plan_dst')
+        q('ANALYZE plan_src')
+        before = self.rows('plan_dst')
+        merge = 'MERGE INTO plan_dst t USING plan_src s ON (t.id=s.id)'
+        sync = merge + ' WHEN NOT MATCHED THEN INSERT * WHEN NOT MATCHED BY SOURCE THEN DELETE'
+
+        def actions(plan):
+            return [line.strip() for line, in plan if line.strip().startswith('Merge Action:')]
+
+        simple = ['Merge Action: WHEN NOT MATCHED THEN INSERT',
+                  'Merge Action: WHEN NOT MATCHED BY SOURCE THEN DELETE']
+        self.check('unconditional actions', actions(q('EXPLAIN ' + sync)), simple)
+        q('BEGIN')
+        plan = q('EXPLAIN (ANALYZE, VERBOSE) ' + sync)
+        self.check('analyzed actions', actions(plan), simple)
+        self.check('actual writes independent of estimates',
+                   [s.strip() for s, in plan if s.strip().startswith(('Merge Inserted:', 'Merge Deleted:'))],
+                   ['Merge Inserted: 1', 'Merge Deleted: 1'])
+        self.check('actual insert and delete', self.rows('plan_dst'), [(2,'b',20),(3,'c',30),(4,'D',400)])
+        q('ROLLBACK')
+        self.check('analyzed sync rolled back', self.rows('plan_dst'), before)
+
+        mixed = merge + """
+            WHEN MATCHED AND s.id=3 THEN DELETE
+            WHEN NOT MATCHED BY SOURCE AND t.flag>0 THEN UPDATE SET flag=0 WHERE t.id=1
+            WHEN MATCHED AND t.flag=20 THEN DO NOTHING
+            WHEN NOT MATCHED AND s.id=9 THEN DO NOTHING
+            WHEN MATCHED THEN UPDATE SET * WHERE s.id<=6
+            WHEN NOT MATCHED BY SOURCE THEN DELETE
+            WHEN NOT MATCHED THEN INSERT *"""
+        expected = [
+            dict(Match='MATCHED', Condition='(s.id = 3)', Action='DELETE'),
+            dict(Match='NOT MATCHED BY SOURCE', Condition='((t.flag > 0) AND (t.id = 1))', Action='UPDATE'),
+            dict(Match='MATCHED', Condition='(t.flag = 20)', Action='DO NOTHING'),
+            dict(Match='NOT MATCHED', Condition='(s.id = 9)', Action='DO NOTHING'),
+            dict(Match='MATCHED', Condition='(s.id <= 6)', Action='UPDATE'),
+            dict(Match='NOT MATCHED BY SOURCE', Action='DELETE'),
+            dict(Match='NOT MATCHED', Action='INSERT')]
+        text = ['Merge Action: WHEN ' + a['Match'] + (' AND ' + a['Condition'] if 'Condition' in a else '') +
+                ' THEN ' + a['Action'] for a in expected]
+        for opts in ['', '(VERBOSE)', '(COSTS OFF)']:
+            self.check('ordered WHEN clauses ' + opts, actions(q(f'EXPLAIN {opts} ' + mixed)), text)
+
+        # Reject duplicate keys before psycopg2 can silently keep just the last value.
+        register_default_json(self.conn, loads=lambda raw: json.loads(raw, object_pairs_hook=unique_object))
+        q('BEGIN')
+        root = q('EXPLAIN (ANALYZE, VERBOSE, TIMING OFF, FORMAT JSON) ' + mixed)[0][0][0]['Plan']
+        self.check('ordered JSON actions', root['Merge Actions'], expected)
+        self.check('skip contributes no writes', [root['Merge ' + k] for k in ('Inserted','Updated','Deleted')]
+                   + [root['Actual Rows']], [1,1,1,3])
+        q('ROLLBACK')
+        self.check('mixed rollback', self.rows('plan_dst'), before)
+        skip = merge + ' WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN DO NOTHING'
+        root = q('EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) ' + skip)[0][0][0]['Plan']
+        self.check('unconditional skips', root['Merge Actions'],
+                   [dict(Match=m, Action='DO NOTHING') for m in ('MATCHED', 'NOT MATCHED')])
+        self.check('all skipped', [root['Merge ' + k] for k in ('Inserted','Updated','Deleted')], [0,0,0])
+
+        xml = ET.fromstring(q('EXPLAIN (FORMAT XML) ' + mixed)[0][0])
+        self.check('ordered XML actions', [unique_object((f.tag.split('}')[-1], f.text) for f in arm)
+                   for arm in xml.findall('.//{*}Merge-Actions/{*}Merge-Action')], expected)
+        yaml = q('EXPLAIN (FORMAT YAML) ' + mixed)[0][0]
+        self.check('ordered YAML actions', [s.strip() for s in yaml.splitlines()
+                   if s.strip().startswith(('- Match:', 'Condition:', 'Action:'))],
+                   [('- ' if k == 'Match' else '') + k + ': ' + json.dumps(v) for a in expected for k,v in a.items()])
+
     def legacy(self):
         q = self.q
         self.lake('old_lake')
@@ -233,6 +311,13 @@ class Suite:
         for name in ['old_heap', 'old_lake']:
             q(f"INSERT INTO {name} VALUES (1,'old',0),(2,'old',0)")
             merge = f'MERGE INTO {name} t USING old_src s ON (t.id=s.id)'
+            plan = q('EXPLAIN ' + merge + ' WHEN MATCHED AND t.flag<s.flag THEN UPDATE SET txt=s.txt'
+                     ' WHEN NOT MATCHED AND s.id>0 THEN INSERT VALUES(s.id,s.txt,s.flag)')
+            labels = [s.strip() for s, in plan if s.strip().startswith(('Update Cond:', 'Insert Cond:', 'Merge Action:'))]
+            self.check(name + ' explicit conditional plan', labels,
+                       ['Update Cond: (t.flag < s.flag)', 'Insert Cond: (s.id > 0)'] if name == 'old_heap' else
+                       ['Merge Action: WHEN MATCHED AND (t.flag < s.flag) THEN UPDATE',
+                        'Merge Action: WHEN NOT MATCHED AND (s.id > 0) THEN INSERT'])
             q(merge + ' WHEN MATCHED THEN UPDATE SET txt=s.txt, flag=s.flag'
                       ' WHEN NOT MATCHED THEN INSERT VALUES(s.id,s.txt,s.flag)')
             self.check(name + ' explicit actions', self.rows(name), [(1,'old',0),(2,'fresh',2),(3,'fresh',3)])

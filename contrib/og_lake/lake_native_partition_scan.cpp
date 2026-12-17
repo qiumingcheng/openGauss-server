@@ -4,6 +4,8 @@
 #include "lake_native_partition.h"
 #include "lake_txn_private.h"
 #include "lake_inline_reader.h"
+#include "lake_inline_sources.h"
+#include "lake_source_stats.h"
 #include "lake_cost.h"
 #include "access/og_lake.h"
 #include "access/og_lake_modify_cost.h"
@@ -47,6 +49,7 @@ struct LakeNativeReadState {
     bool prepared;
     bool selected_ready;
     LakeInlineReader* reader;
+    LakeSourceStats* stats;
     CommandId command_limit;
     AttrNumber whole_row_slot,locator_slot;
     int64 returned;
@@ -99,6 +102,9 @@ static LakeNativeReadPlan* LakeNativeAnalyzedCost(PlannerInfo* root,RelOptInfo* 
     }
     LakeCostLedger* ledger = LakeCostCreate(&merged, input);
     LakeCostResult full=LakeCostFinish(ledger);
+    /* The merged file inventory has no carrier of its own. */
+    for (int i = 0; i < count; ++i)
+        full.delta_present |= LakeInlineReadSourceCount(bindings[i]) > 0;
     auto* result=(LakeNativeReadPlan*)palloc0(sizeof(LakeNativeReadPlan));
     result->physical = physical;
     result->file_rows = full.file_rows;
@@ -337,6 +343,10 @@ static void LakeNativeReadBegin(ForeignScanState* node,int flags)
     MemoryContext context=AllocSetContextCreate(node->ss.ps.state->es_query_cxt,"Native lake parent read",ALLOCSET_DEFAULT_SIZES);
     LakeNativeReadState* state=(LakeNativeReadState*)MemoryContextAllocZero(context,sizeof(LakeNativeReadState));
     state->context=context;state->node=node;state->requested=-1;node->fdw_state=state;
+    if (node->ss.ps.state->es_top_eflags & EXEC_FLAG_EXPLAIN_VERBOSE) {
+        state->stats = (LakeSourceStats*)MemoryContextAllocZero(context, sizeof(LakeSourceStats));
+        state->stats->timing = (node->ss.ps.state->es_instrument & INSTRUMENT_TIMER) != 0;
+    }
     state->command_limit=node->ss.ps.state->es_snapshot->curcid;
     if(locator){state->whole_row_slot=columns+1;state->locator_slot=columns+2;}
     /* PortalStart calls Begin during DECLARE using the portal's owner. Pin
@@ -357,6 +367,10 @@ static void LakeNativeReadBegin(ForeignScanState* node,int flags)
 static void LakeNativeReadReScan(ForeignScanState* node)
 {
     LakeNativeReadState* state=(LakeNativeReadState*)node->fdw_state;if(!state)return;
+    if (state->stats) {
+        state->stats->recordOutput(node->ss.ps.instrument, false);
+        state->stats->rescan();
+    }
     LakeNativeReadCloseLeaf(state);
     if(!state->selected_ready)return;
     MemoryContext caller=MemoryContextSwitchTo(state->context);
@@ -368,6 +382,8 @@ static void LakeNativeReadReScan(ForeignScanState* node)
     LakeTxnTable* view=state->selected_views[state->requested];
     if(!view)ereport(ERROR,(errcode(ERRCODE_INTERNAL_ERROR),errmsg("native parent statement leaf view is missing")));
     state->reader=LakeInlineReaderOpen(view,state->command_limit);MemoryContextSwitchTo(caller);
+    if (state->stats)
+        LakeInlineReaderSetStats(state->reader, state->stats);
 }
 
 static TupleTableSlot* LakeNativeReadNext(ForeignScanState* node)
@@ -377,7 +393,15 @@ static TupleTableSlot* LakeNativeReadNext(ForeignScanState* node)
     if(!state||!state->selected_ready||!state->reader)
         ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("native lake parent read requires explicit PartIterator leaf selection")));
     LakeInlineRowIdentity identity={};
-    if(!LakeInlineReaderNext(state->reader,slot->tts_values,slot->tts_isnull,&identity))return slot;
+    if (unlikely(state->stats != NULL))
+        state->stats->recordOutput(node->ss.ps.instrument, false);
+    bool found = LakeInlineReaderNext(state->reader, slot->tts_values, slot->tts_isnull, &identity);
+    if (unlikely(state->stats != NULL)) {
+        state->stats->pause();
+        state->stats->fileRow = identity.source == LAKE_LOCATOR_FILE;
+    }
+    if (!found)
+        return slot;
     if(state->locator_slot) {
         LakeTxnTable* view=state->selected_views[state->requested];
         HeapTuple business=heap_form_tuple(view->descriptor,slot->tts_values,slot->tts_isnull);
@@ -419,10 +443,14 @@ static void LakeNativeReadExplain(ForeignScanState* node,ExplainState* explain)
         else if(PartitionMapIsHash(parent->partMap))label="certified native HASH leaves";
     }
     ExplainPropertyText("Native Lake Parent",label,explain);
-    if (explain->verbose && explain->costs && node && node->ss.ps.plan) {
+    if (explain->verbose && node && node->ss.ps.plan) {
         List* display = NIL;
-        if (LakeNativeReadLayout(((ForeignScan*)node->ss.ps.plan)->fdw_private, &display) != LAKE_NATIVE_READ_INVALID)
-            LakeExplainCosts(display, explain);
+        if (LakeNativeReadLayout(((ForeignScan*)node->ss.ps.plan)->fdw_private, &display) != LAKE_NATIVE_READ_INVALID) {
+            LakeNativeReadState* state = (LakeNativeReadState*)node->fdw_state;
+            LakeExplainSources(node, explain, display, state ? state->stats : NULL);
+            if (explain->costs)
+                LakeExplainCosts(display, explain);
+        }
     }
 }
 

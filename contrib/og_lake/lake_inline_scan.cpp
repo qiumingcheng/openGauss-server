@@ -9,6 +9,7 @@
 #include "lake_scalar_key.h"
 #include "lake_txn_private.h"
 #include "lake_inline_reader.h"
+#include "lake_source_stats.h"
 #include "lake_partition_prune.h"
 #include "lake_stream.h"
 #include "optimizer/stream_check.h"
@@ -69,6 +70,7 @@ struct LakeInlineScanState {
     LakeInlineBinding* binding;
     LakeTxnTable* transaction_table;
     LakeInlineReader* reader;
+    LakeSourceStats* stats;
     LakePartitionPrune* partition_prune;
     bool partition_pending;
     bool* last_partition_skipped;
@@ -1018,6 +1020,14 @@ static void LakeInlineBeginImpl(ForeignScanState* node, int eflags)
         state->partition_prune=state->binding->bound_snapshot_read?NULL:LakePartitionPruneCreate(node,state->binding);
         state->partition_pending=state->partition_prune!=NULL;
         state->reader = LakeInlineReaderOpen(state->transaction_table,state->command_limit,false,false,expectedVersions,state->partition_pending);
+        if (streamScan)
+            state->stats = LakeStreamWorkerStats(state->stream_worker);
+        else if ((estate->es_top_eflags & EXEC_FLAG_EXPLAIN_VERBOSE) && plan->scan.plan.dop <= 1) {
+            state->stats = (LakeSourceStats*)palloc0(sizeof(LakeSourceStats));
+            state->stats->timing = (estate->es_instrument & INSTRUMENT_TIMER) != 0;
+        }
+        if (state->stats)
+            LakeInlineReaderSetStats(state->reader, state->stats);
         LakeStreamWorkerReady(state->stream_worker);
         List* indexData=LakeInlinePlanIndex(plan);
         if(indexData!=NIL) {
@@ -1216,6 +1226,90 @@ static void LakeInlineFinishSlot(LakeInlineScanState* state, TupleTableSlot* slo
     ExecStoreVirtualTuple(slot);
 }
 
+/* Pause at every FDW return, so an upper node's work or wait time never
+ * becomes reader time. Count a visit once even if a scan switches from
+ * inline to file and back to a private transaction row. */
+void LakeSourceStats::enter(LakeSourceActual* source)
+{
+    if (active == source)
+        return;
+    pause();
+    active = source;
+    if (!source->visited) {
+        source->visited = true;
+        ++source->loops;
+    }
+    if (timing)
+        INSTR_TIME_SET_CURRENT(start);
+}
+
+void LakeSourceStats::pause()
+{
+    if (active && timing) {
+        instr_time end;
+        INSTR_TIME_SET_CURRENT(end);
+        INSTR_TIME_SUBTRACT(end, start);
+        double elapsed = INSTR_TIME_GET_MILLISEC(end);
+        active->total += elapsed;
+        if (!active->produced)
+            active->startup += elapsed;
+    }
+    active = NULL;
+}
+
+/* ExecScan applies residual quals and projection after IterateForeignScan.
+ * On re-entry, the node's cumulative output tells us how many rows really
+ * passed. Set-returning projections can produce several rows per input. */
+void LakeSourceStats::recordOutput(const Instrumentation* instr, bool vector)
+{
+    if (instr != NULL) {
+        instrumented = true;
+        double emitted = instr->ntuples - delta.rows - parquet.rows;
+        if (emitted > 0) {
+            double files = vector ? Max(0.0, Min(emitted, (double)fileEnd) - fileBegin) :
+                (fileRow ? emitted : 0.0);
+            delta.rows += emitted - files;
+            parquet.rows += files;
+            delta.produced |= emitted > files;
+            parquet.produced |= files > 0;
+        }
+    }
+    fileBegin = fileEnd = 0;
+}
+
+void LakeSourceStats::rescan()
+{
+    delta.visited = delta.produced = false;
+    parquet.visited = parquet.produced = false;
+}
+
+void LakeSourceStats::fileRange(int first, int end)
+{
+    if (fileEnd == 0)
+        fileBegin = first;
+    fileEnd = end;
+}
+
+static VectorBatch* LakeInlineIterateVector(VecForeignScanState* node);
+
+void LakeExplainVectorSelection(ForeignScanState* node, const bool* selected)
+{
+    if (node->fdwroutine == NULL || node->fdwroutine->VecIterateForeignScan != LakeInlineIterateVector)
+        return;
+    LakeInlineScanState* state = (LakeInlineScanState*)node->fdw_state;
+    if (state == NULL || !state->stats || !state->stats->fileEnd)
+        return;
+    /* Remap the file range before Pack overwrites the selection mask. */
+    LakeSourceStats* stats = state->stats;
+    int before = 0, files = 0;
+    for (int i = 0; i < stats->fileBegin; ++i)
+        before += selected[i];
+    for (int i = stats->fileBegin; i < stats->fileEnd; ++i)
+        files += selected[i];
+    stats->fileBegin = before;
+    stats->fileEnd = before + files;
+}
+
 static TupleTableSlot* LakeInlineIterate(ForeignScanState* node)
 {
     LakeInlineScanState* state = (LakeInlineScanState*)node->fdw_state;
@@ -1248,10 +1342,16 @@ static TupleTableSlot* LakeInlineIterate(ForeignScanState* node)
         LakeInlineRowIdentity identity;
         Datum* values=(Datum*)palloc(sizeof(Datum)*state->binding->column_count);
         bool* nulls=(bool*)palloc(sizeof(bool)*state->binding->column_count);
+        if (unlikely(state->stats != NULL))
+            state->stats->recordOutput(node->ss.ps.instrument, false);
         if (LakeInlineReaderNext(state->reader, values, nulls, &identity)){
+            if (unlikely(state->stats != NULL))
+                state->stats->fileRow = identity.source == LAKE_LOCATOR_FILE;
             LakeScatterHostValues(state->binding,state->transaction_table->descriptor,values,nulls,slot->tts_values,slot->tts_isnull);
             LakeInlineFinishSlot(state, slot, &identity);
         }
+        if (unlikely(state->stats != NULL))
+            state->stats->pause();
         pfree(values);pfree(nulls);
         MemoryContextSwitchTo(previous);
     }
@@ -1307,6 +1407,8 @@ static VectorBatch* LakeInlineIterateVector(VecForeignScanState* node)
     LakeInlineScanState* state=(LakeInlineScanState*)node->fdw_state;
     VectorBatch* batch=node->m_pScanBatch;
     if(state==NULL)return NULL;
+    if (unlikely(state->stats != NULL))
+        state->stats->recordOutput(node->ss.ps.instrument, true);
     if(state->vector_row_context==NULL||state->vector_pending_context==NULL||
        state->locator_slot!=InvalidAttrNumber||state->inline_key!=NULL||
        batch->m_cols!=state->binding->column_count||
@@ -1352,6 +1454,8 @@ static VectorBatch* LakeInlineIterateVector(VecForeignScanState* node)
                     state->vector_has_varlena?state->vector_col_batch_bytes:NULL,
                     &needFallback,&eos);
                 if(filled>0){
+                    if (unlikely(state->stats != NULL))
+                        state->stats->fileRange(batch->m_rows - filled, batch->m_rows);
                     if(unlikely(state->stream_worker!=NULL&&!state->vector_first_row)){
                         LakeStreamWorkerFirstRow(state->stream_worker);
                         state->vector_first_row=true;
@@ -1386,6 +1490,8 @@ static VectorBatch* LakeInlineIterateVector(VecForeignScanState* node)
                 state->vector_first_row=true;
             }
             const int row=batch->m_rows;
+            if (unlikely(state->stats != NULL) && identity.source == LAKE_LOCATOR_FILE)
+                state->stats->fileRange(row, row + 1);
             const int ncols=batch->m_cols;
             if(!state->vector_has_varlena){
                 for(int i=0;i<ncols;++i){
@@ -1434,6 +1540,8 @@ static VectorBatch* LakeInlineIterateVector(VecForeignScanState* node)
         ++state->vector_batches;
         state->vector_peak_bytes=Max(state->vector_peak_bytes,(uint64)payload);
     }
+    if (unlikely(state->stats != NULL))
+        state->stats->pause();
     return batch->m_rows==0?NULL:batch;
 }
 
@@ -1444,6 +1552,10 @@ static void LakeInlineReScan(ForeignScanState* node)
     LakeInlineScanState* state = (LakeInlineScanState*)node->fdw_state;
     ExecClearTuple(node->ss.ss_ScanTupleSlot);
     if(state!=NULL) {
+        if (unlikely(state->stats != NULL)) {
+            state->stats->recordOutput(node->ss.ps.instrument, IsA(node->ss.ps.plan, VecForeignScan));
+            state->stats->rescan();
+        }
         if(state->vector_row_context){MemoryContextReset(state->vector_row_context);++state->vector_rescans;}
         if(state->vector_pending_context)MemoryContextReset(state->vector_pending_context);
         state->vector_pending=NULL;
@@ -1460,7 +1572,10 @@ static void LakeInlineReScan(ForeignScanState* node)
 
 static void LakeInlineEnd(ForeignScanState* node)
 {
-    LakeInlineClose((LakeInlineScanState*)node->fdw_state);
+    LakeInlineScanState* state = (LakeInlineScanState*)node->fdw_state;
+    if (state && state->stream_scan && state->stats)
+        state->stats->recordOutput(node->ss.ps.instrument, IsA(node->ss.ps.plan, VecForeignScan));
+    LakeInlineClose(state);
     node->fdw_state = NULL;
 }
 
@@ -1547,6 +1662,102 @@ bool LakeGetExplainScanInfo(ForeignScanState* node, LakeExplainScanInfo* info)
         }
     }
     return true;
+}
+
+static const char* LakeExplainIndexPath(const char* method, const char* name)
+{
+    return name[0] ? psprintf("%s using %s", method, quote_identifier(name)) : method;
+}
+
+static const char* LakeExplainParquetPath(const LakeSourceEstimate& files, const char* name)
+{
+    const char* index = files.diskann ? "DiskANN Index Scan" : files.bitmap ? "Bitmap Index Scan" :
+        files.sorted ? "Sorted Index Scan" : NULL;
+    if (!index)
+        return files.full ? "Seq Scan" : files.present ? "Pruned" : "None";
+    const char* path = LakeExplainIndexPath(index, name);
+    return files.full ? psprintf("%s + Seq Scan", path) : path;
+}
+
+/* Components of one ForeignScan, not independent plan nodes. The projection
+ * (including DML junk columns) is shared by both sources. */
+static void LakeExplainSource(ExplainState* es, const char* label, const char* path, int width,
+    const LakeSourceEstimate& plan, const LakeSourceActual* actual)
+{
+    if (es->format == EXPLAIN_FORMAT_TEXT) {
+        StringInfoData line;
+        initStringInfo(&line);
+        appendStringInfoString(&line, path);
+        if (es->costs)
+            appendStringInfo(&line, "  (cost=%.2f..%.2f rows=%.0f width=%d)", plan.startup, plan.total, plan.rows, width);
+        if (actual && actual->loops) {
+            appendStringInfoString(&line, " (actual ");
+            if (es->timing)
+                appendStringInfo(&line, "time=%.3f..%.3f ", actual->startup, actual->total);
+            appendStringInfo(&line, "rows=%.0f loops=%lu)", actual->rows, (unsigned long)actual->loops);
+        } else if (actual) {
+            appendStringInfoString(&line, " (never executed)");
+        }
+        ExplainPropertyText(label, line.data, es);
+        pfree(line.data);
+        return;
+    }
+
+    ExplainPropertyText(psprintf("%s Plan Access", label), path, es);
+    if (es->costs) {
+        ExplainPropertyFloat(psprintf("%s Startup Cost", label), plan.startup, 2, es);
+        ExplainPropertyFloat(psprintf("%s Total Cost", label), plan.total, 2, es);
+        ExplainPropertyFloat(psprintf("%s Plan Rows", label), plan.rows, 0, es);
+        ExplainPropertyInteger(psprintf("%s Plan Width", label), width, es);
+    }
+    if (actual) {
+        ExplainPropertyFloat(psprintf("%s Actual Loops", label), actual->loops, 0, es);
+        if (actual->loops) {
+            ExplainPropertyFloat(psprintf("%s Actual Rows", label), actual->rows, 0, es);
+            if (es->timing) {
+                ExplainPropertyFloat(psprintf("%s Actual Startup Time", label), actual->startup, 3, es);
+                ExplainPropertyFloat(psprintf("%s Actual Total Time", label), actual->total, 3, es);
+            }
+        }
+    }
+}
+
+void LakeExplainSources(ForeignScanState* node, ExplainState* es, List* costs, LakeSourceStats* stats,
+    List* index, const char* name)
+{
+    Plan* plan = node->ss.ps.plan;
+    LakeSourceEstimate delta, files;
+    if (!LakeSourceEstimates(costs, plan->plan_rows, &delta, &files))
+        return;
+    Oid oid = index != NIL && list_length(index) != 10 ? (Oid)intVal(lsecond(index)) : InvalidOid;
+    const char* deltaPath = !delta.present ? "None" : OidIsValid(oid) ?
+        LakeExplainIndexPath(LakeInlineAccessLabel(oid, true), name) : "Seq Scan";
+    LakeSourceStats totals = {};
+    if (es->analyze && plan->dop > 1) {
+        stats = LakeStreamSourceTotals(node, &totals) ? &totals : NULL;
+    } else if (stats) {
+        /* LIMIT can stop without requesting another row from the FDW. */
+        stats->recordOutput(node->ss.ps.instrument, IsA(plan, VecForeignScan));
+        if (!delta.present && stats->delta.loops)
+            deltaPath = "Transaction-local Scan";
+    }
+    LakeExplainSource(es, "Delta", deltaPath, plan->plan_width, delta, stats ? &stats->delta : NULL);
+    LakeExplainSource(es, "Parquet", LakeExplainParquetPath(files, name), plan->plan_width,
+        files, stats ? &stats->parquet : NULL);
+    if (es->costs) {
+        /* The core planner may charge target expressions or initplans after
+         * the FDW priced its path. Parallel costs follow the slowest lane
+         * instead of the sum, so no additive remainder exists there. */
+        double other = plan->total_cost - (delta.total + files.total);
+        if (plan->dop <= 1 && other >= 0.00005)
+            ExplainPropertyFloat("Other Scan Cost", other, 4, es);
+        ExplainPropertyText("Source Row Estimate", "scan output split by estimated live rows after pruning", es);
+    }
+    if (stats && es->timing)
+        ExplainPropertyText("Source Timing", plan->dop > 1 ? "sum of worker reader times in ms" :
+            "cumulative reader time in ms, excluding shared setup and executor quals", es);
+    if (!stats && es->analyze && plan->dop > 1)
+        ExplainPropertyText("Source Actuals", "unavailable across parallel workers", es);
 }
 
 static void LakeExplainPlanDetails(ForeignScanState* node, ExplainState* explain, List* indexPlan, List* estimates)
@@ -1685,10 +1896,19 @@ static void LakeInlineExplain(ForeignScanState* node, ExplainState* explain)
                 ExplainPropertyText("Planned File Coverage", psprintf("%d of %d", covered, total), explain);
         }
     }
+    LakeInlineScanState* state = (LakeInlineScanState*)node->fdw_state;
+    if (explain->verbose && list_length(estimates) == 11) {
+        List* display = (List*)list_nth(estimates, 10);
+        if (list_length(display) == 4)
+            LakeExplainSources(node, explain, (List*)lfourth(display), state ? state->stats : NULL,
+                index, strVal(linitial(display)));
+    }
     if (details)
         LakeExplainPlanDetails(node, explain, index, estimates);
+    /* The leader's placeholder has no local rows or coverage. */
+    if (explain->verbose && node->ss.ps.plan->dop > 1)
+        return;
     bool vectorPlan = IsA(node->ss.ps.plan, VecForeignScan);
-    LakeInlineScanState* state = (LakeInlineScanState*)node->fdw_state;
     if (state == NULL || state->binding == NULL)
         return;
     /* BeginForeignScan can open indexes even beneath LIMIT 0. */

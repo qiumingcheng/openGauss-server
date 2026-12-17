@@ -16,5 +16,7 @@ struct LakeExplainScanInfo {
 
 /* Other FDWs and native partition parents do not use this plan layout. */
 extern bool LakeGetExplainScanInfo(ForeignScanState* node, LakeExplainScanInfo* info);
+/* Pack discards the mapping from selected rows to the original batch. */
+extern void LakeExplainVectorSelection(ForeignScanState* node, const bool* selected);
 
 #endif

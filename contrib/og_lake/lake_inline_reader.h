@@ -9,6 +9,8 @@ struct LakeScalarFileSources;
 struct LakeTxnTable;
 struct LakeInlineBinding;
 struct LakeInlineReader;
+struct LakeSourceStats;
+extern void LakeInlineReaderSetStats(LakeInlineReader* reader, LakeSourceStats* stats);
 struct LakeAnnScalarExpr;
 struct LakeAnnFileSources;
 struct LakeInlineRowIdentity {

@@ -150,6 +150,7 @@ lake_inline_index.o: $(srcdir)/lake_file_ann_catalog.h
 # Shared stream, sample and reader ABI dependencies without --enable-depend.
 $(OBJS): $(srcdir)/lake_txn_private.h $(srcdir)/lake_inline_reader.h $(srcdir)/lake_file_reader.h
 lake_stream.o lake_inline_scan.o lake_file_reader.o: $(srcdir)/lake_stream.h
+lake_stream.o lake_inline_scan.o lake_inline_reader.o lake_native_partition_scan.o: $(srcdir)/lake_source_stats.h
 lake_analyze.o lake_sample.o lake_native_partition_analyze.o: $(srcdir)/lake_sample.h
 
 # Background task metadata/algorithm adapters share an explicit internal ABI.

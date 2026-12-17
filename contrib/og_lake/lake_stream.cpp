@@ -7,6 +7,7 @@
 #include "lake_types.h"
 #include "knl/knl_variable.h"
 #include "lake_stream.h"
+#include "lake_source_stats.h"
 #include "lake_version.h"
 #include "lake_nullability.h"
 #include "lake_file_reader.h"
@@ -56,6 +57,7 @@ struct LakeStreamEntry {
     int scalar_files[4],bitmap_files[4],fallback_files[4],ann_files[4];
     int64 ann_candidates[4];
     uint64 rows[4]; /* one writer per claimed participant; read after join */
+    LakeSourceStats* source_stats;
     LakeStreamEntry* next;
 };
 struct LakeStreamRegistry {
@@ -543,6 +545,11 @@ static bool LakeStreamBindNode(Node* node,void* pointer)
         auto* e=(LakeStreamEntry*)palloc0(sizeof(LakeStreamEntry));e->main_view=view;e->next=walk->registry->entries;walk->registry->entries=e;
         e->node_id=scan->scan.plan.plan_node_id;e->cursor_level=scan->scan.plan.cursor_expr_level;e->cursor_owner=scan->scan.plan.cursor_owner_node_id;
         e->boundary=walk->boundary->scan.plan.plan_node_id;e->participants=walk->participants;
+        if (walk->estate->es_top_eflags & EXEC_FLAG_EXPLAIN_VERBOSE) {
+            e->source_stats = (LakeSourceStats*)palloc0(e->participants * sizeof(LakeSourceStats));
+            for (int i = 0; i < e->participants; ++i)
+                e->source_stats[i].timing = (walk->estate->es_instrument & INSTRUMENT_TIMER) != 0;
+        }
         e->database=u_sess->proc_cxt.MyDatabaseId;e->user=GetUserId();e->outer=GetOuterUserId();
         e->guc_smp=u_sess->attr.attr_sql.enable_lake_smp;e->guc_ann=u_sess->attr.attr_sql.enable_lake_ann;
         e->guc_reuse=u_sess->attr.attr_sql.ann_orderby_distance_reuse;
@@ -753,6 +760,42 @@ static LakeStreamEntry* LakeStreamFind(const Plan* plan)
     for(auto* e=registry->entries;e;e=e->next)if(e->node_id==plan->plan_node_id&&e->cursor_level==plan->cursor_expr_level&&e->cursor_owner==plan->cursor_owner_node_id)return e;
     return NULL;
 }
+LakeSourceStats* LakeStreamWorkerStats(LakeStreamWorker* worker)
+{
+    return worker->entry->source_stats ? &worker->entry->source_stats[worker->participant] : NULL;
+}
+
+static void LakeSumSource(LakeSourceActual* sum, const LakeSourceActual& part)
+{
+    sum->rows += part.rows;
+    sum->startup += part.startup;
+    sum->total += part.total;
+    sum->loops += part.loops;
+}
+
+/* Workers own disjoint slots. Only the top consumer after syncQuit may
+ * read them. Do not show a partial total after a cancelled/short scan. */
+bool LakeStreamSourceTotals(ForeignScanState* node, LakeSourceStats* totals)
+{
+    if (!StreamTopConsumerAmI() || !u_sess->stream_cxt.enter_sync_point)
+        return false;
+    const Plan* plan = node->ss.ps.plan;
+    LakeStreamEntry* entry = LakeStreamFind(plan);
+    if (!entry || !entry->source_stats || entry->participants != plan->dop)
+        return false;
+    auto* registry = (LakeStreamRegistry*)u_sess->stream_cxt.global_obj->m_lakeScanBindings;
+    if (registry->nonce != node->ss.ps.state->es_plannedstmt->queryId)
+        return false;
+    for (int i = 0; i < entry->participants; ++i) {
+        if (!entry->started[i] || !entry->claimed[i] || !entry->reader_ready[i] || entry->done[i] != 1 ||
+            !entry->source_stats[i].instrumented)
+            return false;
+        LakeSumSource(&totals->delta, entry->source_stats[i].delta);
+        LakeSumSource(&totals->parquet, entry->source_stats[i].parquet);
+    }
+    return true;
+}
+
 static void LakeStreamWorkerReset(std::shared_ptr<void> pointer)
 {
     auto* worker=(LakeStreamWorker*)pointer.get();

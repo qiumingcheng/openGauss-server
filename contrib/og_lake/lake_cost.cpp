@@ -60,7 +60,8 @@ LakeCostLedger* LakeCostCreate(const LakeInlineBinding* binding, const LakeCostI
     double live = ledger->inline_rows;
     for (int f = 0; f < ledger->files; ++f) {
         ledger->physical_rows += binding->files[f].record_count;
-        live += LakeFileLiveWeight(binding->files[f]);
+        ledger->source[f].live_weight = LakeFileLiveWeight(binding->files[f]);
+        live += ledger->source[f].live_weight;
     }
     double population = live > 0 ? live : Max(1.0, ledger->physical_rows);
     double visibilityUnit = ledger->cpu_tuple + 3 * ledger->cpu_operator;
@@ -78,7 +79,7 @@ LakeCostLedger* LakeCostCreate(const LakeInlineBinding* binding, const LakeCostI
         source->read_groups = source->groups;
         source->pruned_serial = input.serial_skips && input.serial_skips[f];
         source->explicit_identity = file->row_id_start_null || file->partial_max >= 0;
-        double share = (live > 0 ? LakeFileLiveWeight(*file) : source->physical_rows) / population;
+        double share = (live > 0 ? source->live_weight : source->physical_rows) / population;
         /* One file open/footer page is random. Do not bill it again as data.
          * A missing row-group count means a single indivisible read. */
         source->full_io = Max(0.0, LakeCostPages(source->bytes) - 1) * ledger->seq_page;
@@ -263,6 +264,7 @@ LakeCostResult LakeCostFinish(const LakeCostLedger* ledger,int dop,double thread
     double lane[4]={0,0,0,0},prepare[4]={0,0,0,0};
     int participants=dop==2||dop==4?dop:1;
     double inlineRun=ledger->inline_run;
+    result.delta_present = ledger->inline_offset != 0;
     result.delta_rows = ledger->inline_rows;
     result.delta_cost = LakeCostSum(inlineRun, ledger->inline_prepare);
     result.projected_columns = ledger->projected_columns;
@@ -287,6 +289,8 @@ LakeCostResult LakeCostFinish(const LakeCostLedger* ledger,int dop,double thread
             lane[0] = LakeCostSum(lane[0], source->output);
             continue;
         }
+        result.file_live_weight += source->live_weight;
+        result.file_access_mask |= 1U << source->access;
         result.projected_bytes += source->bytes;
         double footer = Min(source->bytes, (double)BLCKSZ);
         result.read_bytes += footer + (source->bytes - footer) * source->read_groups / source->groups;
@@ -326,31 +330,90 @@ static const char* const LakeCostLabels[] = {
     "Parquet Row Groups", "Estimated Read Row Groups", "Estimated Pruned Files", "Estimated Parquet Read Bytes"
 };
 
+/* Keep the original public fields in place. The trailing Floats are
+ * private inputs to the source breakdown, never separate EXPLAIN keys. */
+enum LakeCostDisplayField {
+    LAKE_DELTA_PHYSICAL = 0, LAKE_FILE_PHYSICAL = 1,
+    LAKE_DELTA_TOTAL = 6, LAKE_FILE_TOTAL = 7, LAKE_FILE_STARTUP = 8, LAKE_DELTA_STARTUP = 15,
+    LAKE_PRUNED_FILES = 18,
+    LAKE_FILE_LIVE_WEIGHT = lengthof(LakeCostLabels), LAKE_FILE_ACCESS_MASK, LAKE_DELTA_PRESENT,
+    LAKE_COST_FIELD_COUNT
+};
+
 List* LakeCostDisplay(const LakeCostResult& result)
 {
     const double values[] = {result.delta_rows, result.file_rows, result.projected_columns, result.total_columns,
         result.projected_bytes, result.stats_files, result.delta_cost, result.file_cost, result.file_prepare,
         result.decode, result.delete_work, (double)result.covered, result.thread_cost,
         result.delta_heap_pages, result.delta_toast_pages, result.delta_prepare, result.file_groups,
-        result.read_groups, (double)result.pruned, result.read_bytes};
-    static_assert(lengthof(values) == lengthof(LakeCostLabels), "inconsistent lake scan cost fields");
+        result.read_groups, (double)result.pruned, result.read_bytes,
+        result.file_live_weight, (double)result.file_access_mask, (double)result.delta_present};
+    static_assert(lengthof(values) == LAKE_COST_FIELD_COUNT, "inconsistent lake scan cost fields");
     List* display = NIL;
     for (Size i = 0; i < lengthof(values); ++i)
         display = lappend(display, makeFloat(psprintf("%.17e", LakeCostValue(values[i]))));
     return display;
 }
 
-void LakeExplainCosts(List* costs, ExplainState* es)
+static bool LakeReadCostDisplay(List* costs, double* values)
 {
-    if (costs == NIL)
-        return;
-    if (!IsA(costs, List) || list_length(costs) != lengthof(LakeCostLabels))
+    if (!IsA(costs, List) || (list_length(costs) != lengthof(LakeCostLabels) &&
+        list_length(costs) != LAKE_COST_FIELD_COUNT))
         ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("invalid lake scan cost display")));
     ListCell* cell = NULL;
     int i = 0;
     foreach (cell, costs) {
         if (!lfirst(cell) || !IsA(lfirst(cell), Float))
             ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("invalid lake scan cost value")));
-        ExplainPropertyFloat(LakeCostLabels[i++], floatVal(lfirst(cell)), 4, es);
+        values[i++] = floatVal(lfirst(cell));
     }
+    return i == LAKE_COST_FIELD_COUNT;
+}
+
+bool LakeSourceEstimates(List* costs, double planRows, LakeSourceEstimate* delta, LakeSourceEstimate* parquet)
+{
+    double values[LAKE_COST_FIELD_COUNT];
+    /* Older plans lack the population remaining after pruning. */
+    if (costs == NIL || !LakeReadCostDisplay(costs, values) || !std::isfinite(planRows))
+        return false;
+
+    double mask = values[LAKE_FILE_ACCESS_MASK];
+    if (!(mask >= 0 && mask < (1U << (LAKE_COST_ANN_PQ + 1)) && mask == floor(mask)))
+        ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("invalid lake file access mask")));
+    uint32 access = (uint32)mask;
+    *delta = {};
+    *parquet = {};
+    delta->startup = values[LAKE_DELTA_STARTUP];
+    delta->total = values[LAKE_DELTA_TOTAL];
+    delta->physical = values[LAKE_DELTA_PHYSICAL];
+    delta->present = values[LAKE_DELTA_PRESENT] != 0;
+    parquet->startup = values[LAKE_FILE_STARTUP];
+    parquet->total = values[LAKE_FILE_TOTAL];
+    parquet->physical = values[LAKE_FILE_PHYSICAL];
+    parquet->present = access != 0 || values[LAKE_PRUNED_FILES] > 0;
+    parquet->full = access & (1U << LAKE_COST_FULL);
+    parquet->sorted = access & (1U << LAKE_COST_SORTED);
+    parquet->bitmap = access & (1U << LAKE_COST_BITMAP);
+    parquet->diskann = access & ((1U << LAKE_COST_ANN_CONSERVATIVE) | (1U << LAKE_COST_ANN_PQ));
+
+    /* Use the same live weights as the planner, excluding pruned files.
+     * Split the rounded scan estimate without rounding both halves.
+     * Empty inputs do not inherit the planner's one-row floor. */
+    double population = delta->physical + values[LAKE_FILE_LIVE_WEIGHT];
+    if (population > 0) {
+        double rows = std::rint(Max(0.0, planRows));
+        delta->rows = std::round(rows * (delta->physical / population));
+        parquet->rows = rows - delta->rows;
+    }
+    return true;
+}
+
+void LakeExplainCosts(List* costs, ExplainState* es)
+{
+    if (costs == NIL)
+        return;
+    double values[LAKE_COST_FIELD_COUNT];
+    (void)LakeReadCostDisplay(costs, values);
+    for (Size i = 0; i < lengthof(LakeCostLabels); ++i)
+        ExplainPropertyFloat(LakeCostLabels[i], values[i], 4, es);
 }

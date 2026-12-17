@@ -28,6 +28,7 @@ enum LakeCostAccess { LAKE_COST_FULL, LAKE_COST_SORTED, LAKE_COST_BITMAP,
 struct LakeCostSource {
     int64 file_id;
     double physical_rows,bytes,groups,full_io,full_cpu;
+    double live_weight;
     double read_groups;
     double decode, visibility, delete_work, fixed, output;
     bool pruned_serial;
@@ -53,9 +54,20 @@ struct LakeCostResult {
     double delta_heap_pages,delta_toast_pages,delta_prepare,file_groups,read_groups;
     double delta_rows,file_rows,delta_cost,file_cost,file_prepare,decode,delete_work;
     double projected_bytes,projected_columns,total_columns,stats_files,thread_cost;
+    /* EXPLAIN only. File weights and access exclude pruned files. */
+    double file_live_weight;
+    uint32 file_access_mask;
+    bool delta_present;
+};
+struct LakeSourceEstimate {
+    double startup, total, physical, rows;
+    bool present; /* A carrier or file exists, even if it has no live rows. */
+    /* Parquet only. A partially indexed scan can use multiple methods. */
+    bool full, sorted, bitmap, diskann;
 };
 extern LakeCostLedger* LakeCostCreate(const LakeInlineBinding*, const LakeCostInput&);
 extern List* LakeCostDisplay(const LakeCostResult&);
+extern bool LakeSourceEstimates(List* costs, double planRows, LakeSourceEstimate* delta, LakeSourceEstimate* parquet);
 extern void LakeExplainCosts(List* costs, ExplainState* es);
 extern void LakeCostFree(LakeCostLedger*);
 extern LakeCostLedger* LakeCostCopy(const LakeCostLedger*);

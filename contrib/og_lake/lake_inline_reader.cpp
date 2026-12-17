@@ -11,6 +11,7 @@
 #include "lake_temporal.h"
 #include "lake_txn_private.h"
 #include "lake_inline_reader.h"
+#include "lake_source_stats.h"
 #include "lake_inline_sources.h"
 #include "lake_vector_codec.h"
 #include "lake_file_reader.h"
@@ -48,6 +49,7 @@ struct LakeInlineGraph {
 
 struct LakeInlineReader {
     LakeTxnTable* table;
+    LakeSourceStats* stats;
     LakeTxnRow* cursor;
     CommandId command_limit;
     uint64 last_token;
@@ -485,20 +487,37 @@ static Datum LakeAnnInlineValue(void* argument,AttrNumber column,bool* isnull)
     return row->values[index];
 }
 
+void LakeInlineReaderSetStats(LakeInlineReader* reader, LakeSourceStats* stats)
+{
+    reader->stats = stats;
+    stats->readFiles = reader->table->binding->file_count > 0;
+}
+
 bool LakeInlineReaderNext(LakeInlineReader* reader, Datum* values,
     bool* nulls, LakeInlineRowIdentity* identity)
 {
     LakeTxnRequireActiveTable(reader->table);
     LakeFileReaderRequireAdmitted(reader->files);
     LakeInlineBinding* binding = reader->table->binding;
+    LakeSourceStats* stats = reader->stats;
+    if (unlikely(stats != NULL) && !reader->base_done)
+        stats->enter(&stats->delta);
     for (;;) {
         CHECK_FOR_INTERRUPTS();
         if (reader->for_analyze) vacuum_delay_point();
         if (reader->base_done) {
+            if (unlikely(stats != NULL) && stats->readFiles)
+                stats->enter(&stats->parquet);
             if(LakeFileReaderNext(reader->files,values,nulls,identity))return true;
+            if (unlikely(stats != NULL) && stats->readFiles) {
+                stats->pause();
+                stats->readFiles = false;
+            }
             LakeTxnRow* row = LakeTxnNextRow(reader->table, &reader->cursor,
                 &reader->last_token, &reader->journal_generation, reader->command_limit);
             if (row == NULL) return false;
+            if (unlikely(stats != NULL))
+                stats->enter(&stats->delta);
             HeapTuple payload=LakeTxnMaterializeRow(row);
             LakeGatherHostTuple(binding, reader->table->descriptor, payload, values, nulls);
             if(reader->scalar_predicate){
@@ -817,6 +836,15 @@ void LakeInlineReaderApplyFilePruning(LakeInlineReader* reader,const bool* skipp
 {
     if(!reader)ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),errmsg("lake inline reader is not initialized")));
     LakeFileReaderApplyPruning(reader->files,skipped,fileCount);
+    if (unlikely(reader->stats != NULL)) {
+        reader->stats->readFiles = false;
+        for (int i = 0; i < fileCount; ++i) {
+            if (!skipped[i]) {
+                reader->stats->readFiles = true;
+                break;
+            }
+        }
+    }
 }
 
 void LakeInlineReaderSetProjected(LakeInlineReader* reader, const bool* projected, int count)
@@ -851,6 +879,8 @@ int LakeInlineReaderFillVectorBatch(LakeInlineReader* reader, VectorBatch* batch
         if (eos) *eos = false;
         return 0;
     }
+    if (unlikely(reader->stats != NULL) && reader->stats->readFiles)
+        reader->stats->enter(&reader->stats->parquet);
     return LakeFileReaderFillVectorBatch(reader->files, batch, reader->projected,
         payloadBytes, payloadLimit, colBatchBytes, needFallback, eos);
 }
@@ -858,6 +888,8 @@ int LakeInlineReaderFillVectorBatch(LakeInlineReader* reader, VectorBatch* batch
 void LakeInlineReaderReScan(LakeInlineReader* reader)
 {
     LakeTxnRequireActiveTable(reader->table);
+    if (unlikely(reader->stats != NULL))
+        reader->stats->readFiles = reader->table->binding->file_count > 0;
     LakeFileReaderReScan(reader->files);
     bool restartSources=reader->table->binding->inline_sources_loaded;
     if(restartSources){

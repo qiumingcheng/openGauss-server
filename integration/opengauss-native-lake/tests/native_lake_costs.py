@@ -107,6 +107,115 @@ class CostChecks(Checks):
         return write
 
 
+def source_cases(c, partial):
+    """Distinguish physical work, planned output and rows returned after all filters."""
+    sources = ('Delta', 'Parquet')
+    update = 'UPDATE cost_facts SET grp=grp+10 WHERE grp=1'
+    probe = PROBE.format(table='cost_facts')
+    c.receipt['active_case'] = 'source detail'
+    plain = sql(c.database, 'EXPLAIN ' + update)
+    verbose = sql(c.database, 'EXPLAIN (VERBOSE) ' + update)
+    c.check('default UPDATE keeps a single compact scan', plain.count('Lake Seq Scan') == 1 and
+            all(s + ':' not in plain for s in sources), plain)
+    lines = [line for line in verbose.splitlines() if line.strip().startswith(('Delta:', 'Parquet:'))]
+    c.check('verbose UPDATE expands source estimates', len(lines) == 2 and
+            all(any(s + ': Seq Scan' in line and all(k in line for k in ('cost=', 'rows=', 'width='))
+                    and 'actual' not in line for line in lines) for s in sources), verbose)
+    actual = sql(c.database, settings('exact') + 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) ' + probe)
+    lines = [line for line in actual.splitlines() if line.strip().startswith(('Delta:', 'Parquet:'))]
+    c.check('verbose text retains actuals and index name with costs off', len(lines) == 2 and
+            all('cost_id_idx' in line and 'cost=' not in line and 'actual time=' in line and 'loops=1' in line
+                for line in lines), actual)
+
+    def detail(name, query, options='ANALYZE, VERBOSE', prefix='', rollback=False):
+        c.receipt['active_case'] = name
+        statement = 'SET query_dop=1; SET enable_vector_engine=off; '
+        if rollback:
+            statement += 'BEGIN; '
+        statement += prefix + f'EXPLAIN ({options}, FORMAT JSON) ' + query
+        if rollback:
+            statement += ';\nROLLBACK'
+        root = json.loads(sql(c.database, statement), object_pairs_hook=unique_object)[0]['Plan']
+        c.receipt['plans'][name] = dict(sql=statement, plan=root)
+        scan, = (p for p in nodes(root) if 'Lake Batch Delivery' in p)
+        return scan
+
+    brief = detail('brief analysis', probe, 'ANALYZE')
+    c.check('ANALYZE without VERBOSE keeps coverage only', 'Indexed Files' in brief and
+            all(s + ' Plan Access' not in brief and s + ' Actual Rows' not in brief for s in sources),
+            'brief analysis')
+    silent = detail('rows only', probe, 'ANALYZE, VERBOSE, TIMING OFF, COSTS OFF')
+    for s, rows, method in [('Delta', 1, 'B-tree Index Scan'), ('Parquet', 2, 'Sorted Index Scan')]:
+        access = partial.get(s + ' Plan Access', '')
+        c.check(s + ' planned index path', method in access and (s == 'Delta' or 'Seq Scan' in access), access)
+        fields = ('Startup Cost', 'Total Cost', 'Plan Rows', 'Plan Width', 'Actual Rows',
+                  'Actual Loops', 'Actual Startup Time', 'Actual Total Time')
+        c.check(s + ' typed plan and execution metrics', numbers(partial, [s + ' ' + k for k in fields]) and
+                partial[s + ' Startup Cost'] <= partial[s + ' Total Cost'] and
+                partial[s + ' Actual Startup Time'] <= partial[s + ' Actual Total Time'] and
+                partial[s + ' Plan Width'] == partial['Plan Width'] and partial[s + ' Actual Loops'] == 1 and
+                partial[s + ' Actual Rows'] == rows, 'partial lookup')
+        c.check(s + ' costs and timing disabled', silent.get(s + ' Actual Rows') == rows and
+                silent.get(s + ' Actual Loops') == 1 and s + ' Plan Access' in silent and
+                all(s + ' ' + k not in silent for k in fields if k not in ('Actual Rows', 'Actual Loops')), 'rows only')
+    c.check('source metrics reconcile with one scan', all(sum(partial[s + ' ' + k] for s in sources) == partial[k]
+            for k in ('Plan Rows', 'Actual Rows')) and abs(sum(partial[s + ' Total Cost'] for s in sources) +
+            partial['Base Planner Startup Cost'] - partial['Total Cost']) < 0.02, 'partial lookup')
+
+    for limit in (0, 1):
+        name = f'source LIMIT {limit}'
+        scan = detail(name, f'SELECT id FROM cost_facts LIMIT {limit}')
+        skipped = sources if limit == 0 else ('Parquet',)
+        c.check(name + ' skips untouched inputs', all(scan.get(s + ' Actual Loops') == 0 and
+                all(s + ' Actual ' + k not in scan for k in ('Rows', 'Startup Time', 'Total Time')) for s in skipped)
+                and (limit == 0 or scan.get('Delta Actual Rows') == 1), name)
+    empty = detail('filtered all', 'SELECT id FROM cost_facts WHERE length(payload)=0')
+    c.check('visited but filtered inputs show zero rows', all(empty.get(s + ' Actual Loops') == 1 and
+            empty.get(s + ' Actual Rows') == 0 for s in sources), 'filtered all')
+    # Four different outer keys. Each key has one Delta and 192 Parquet matches.
+    repeat = detail('source rescans', 'SELECT d.grp,(SELECT count(*) FROM cost_facts f WHERE f.grp=d.grp) '
+                    "FROM dimension d WHERE d.tag='first'")
+    c.check('source rescans accumulate all outputs', repeat.get('Delta Actual Loops') ==
+            repeat.get('Parquet Actual Loops') == repeat['Actual Loops'] == 4 and
+            repeat.get('Delta Actual Rows') == 4 and repeat.get('Parquet Actual Rows') == 768 and
+            repeat['Actual Rows'] == 772, 'source rescans')
+
+    # grp=1 matches one Delta row (4001), 192 Parquet rows and, in
+    # the transaction-local case, one unflushed row after the files.
+    filtered = 'SELECT id FROM cost_facts WHERE grp=1'
+    batch = detail('mixed vector batch', filtered,
+                   prefix="SET enable_vector_engine=on; SET try_vector_engine_strategy='force'; ")
+    c.check('mixed vector batch uses the vector engine', batch.get('Lake Vector Batches', 0) > 0,
+            'mixed vector batch')
+    workers = 'SET query_dop=2; SET enable_lake_smp=on; SET enable_force_smp=on; '
+    parallel = detail('parallel files', filtered, prefix=workers)
+    parallel_vec = detail('parallel batches', filtered, prefix=workers +
+                          "SET enable_vector_engine=on; SET try_vector_engine_strategy='force'; ")
+    for name, scan in [('parallel files', parallel), ('parallel batches', parallel_vec)]:
+        c.check(name + ' worker totals', scan.get('Lake SMP Planned DOP') == 2 and
+                scan.get('Actual Total Rows') == 193 and scan.get('Delta Actual Loops') == 1 and
+                scan.get('Parquet Actual Loops') == 2 and 'Actual Inline Access' not in scan and
+                ('VecForeignScan' in scan['Lake Batch Delivery']) == (name == 'parallel batches'), name)
+    private = detail('private after-image', filtered, rollback=True,
+                     prefix="INSERT INTO cost_facts VALUES (5001,1,'txn'); ")
+    for name, plan, expected in [('mixed vector batch', batch, 1), ('parallel files', parallel, 1),
+                                 ('parallel batches', parallel_vec, 1),
+                                 ('private after-image', private, 2)]:
+        c.check(name + ' rows after filtering', plan.get('Delta Actual Rows') == expected and
+                plan.get('Parquet Actual Rows') == 192, name)
+
+    # Exercise the real write path and leave the shared fixture untouched.
+    before = sql(c.database, 'SELECT count(*) FROM cost_facts WHERE grp=1')
+    scan = detail('update actuals', update, rollback=True)
+    c.check('UPDATE counts only matched rows', scan.get('Delta Actual Rows') == 1 and
+            scan.get('Parquet Actual Rows') == 192 and scan['Actual Rows'] == 193, 'update actuals')
+    c.check('UPDATE includes expression cost exactly once', scan.get('Other Scan Cost', 0) > 0 and
+            abs(scan['Delta Scan Cost'] + scan['Parquet Scan Cost'] + scan['Other Scan Cost'] -
+                scan['Total Cost']) < 0.01, 'update actuals')
+    c.check('UPDATE was rolled back', before == '193' and
+            sql(c.database, 'SELECT count(*) FROM cost_facts WHERE grp=1') == before, 'update actuals')
+
+
 def storage_cases(c):
     db = c.database
     shape = '(id int,grp int,payload text)'
@@ -118,6 +227,8 @@ def storage_cases(c):
     before = c.scan('delta before analyze')
     sql(db, 'ANALYZE cost_facts')
     delta = c.scan('delta analyzed')
+    c.check('no file never read', delta.get('Parquet Plan Access') == 'None' and
+            delta.get('Parquet Actual Loops') == 0 and delta.get('Delta Actual Rows') == 2048, 'delta analyzed')
     c.check('delta only', delta['Delta Physical Rows'] > 0 and delta['Delta Scan Cost'] > 0 and
             delta['Parquet Physical Rows'] == delta['Parquet Scan Cost'] == 0, 'delta analyzed')
     c.check('analyzed live rows', delta['Visible Row Baseline'] == delta['Actual Rows'] == 2048 and
@@ -172,6 +283,7 @@ def storage_cases(c):
             'partial lookup')
     c.check_rows('natural lookup', PROBE + ' ORDER BY id')
     c.check_rows('partial lookup', PROBE + ' ORDER BY id', settings('exact'))
+    source_cases(c, partial)
     return mixed
 
 
@@ -228,6 +340,8 @@ def vector_cases(c):
     for mode in ('exact', 'pre', 'in', 'post'):
         name = 'vector ' + mode
         plan = c.scan(name, SCALAR, settings(mode), 'lake_vectors')
+        c.check(name + ' filtered output reconciles', plan.get('Delta Actual Rows', -1) +
+                plan.get('Parquet Actual Rows', -1) == plan['Actual Rows'], name)
         c.check_rows(name, SCALAR, settings(mode), 'lake_vectors', 'heap_vectors')
         c.check(name + ' ANN coverage', plan['Verified ANN File Coverage'] == (0 if mode == 'exact' else 2), name)
         if mode != 'exact':
@@ -335,6 +449,9 @@ def partition_cases(c):
         c.check(name + ' finite work', numbers(scan, SCAN_FIELDS) and cost_pair(scan)[1] > 0, name)
         c.check_rows(name, query + ' ORDER BY id', prefix, parent, heap)
     low, high, both = scans['low'], scans['high'], scans['all']
+    c.check('partition source totals', both.get('Delta Actual Rows') == 32 and
+            both.get('Parquet Actual Rows') == 128 and high.get('Parquet Actual Loops') == 0 and
+            low.get('Parquet Actual Rows') == 128, 'partition scan all')
     c.check('low file excluded from high scan', low['Parquet Physical Rows'] == both['Parquet Physical Rows'] == 128
             and low['Parquet Scan Cost'] > 0 and high['Parquet Physical Rows'] == high['Parquet Scan Cost'] == 0,
             'partition scan high')
