@@ -2336,7 +2336,9 @@ typedef struct MergeStmt {
 
 typedef struct MergeWhenClause {
     NodeTag type;
-    bool matched;        /* true=MATCHED, false=NOT MATCHED */
+    bool matched;        /* action needs a target row (including BY SOURCE) */
+    bool bySource;       /* WHEN NOT MATCHED BY SOURCE */
+    bool isStar;         /* raw UPDATE SET * or INSERT * */
     CmdType commandType; /* INSERT/UPDATE/DELETE */
     Node *condition;     /* WHERE conditions (raw parser) */
     List *targetList;    /* INSERT/UPDATE targetlist */
@@ -2350,7 +2352,8 @@ typedef struct MergeWhenClause {
  */
 typedef struct MergeAction {
     NodeTag type;
-    bool matched;        /* true=MATCHED, false=NOT MATCHED */
+    bool matched;        /* action needs a target row (including BY SOURCE) */
+    bool bySource;       /* WHEN NOT MATCHED BY SOURCE */
     Node *qual;          /* transformed WHERE conditions */
     CmdType commandType; /* INSERT/UPDATE/DELETE */
     List *targetList;    /* the target list (of ResTarget) */

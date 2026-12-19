@@ -1064,6 +1064,12 @@ static void _outMergeWhenClause(StringInfo str, const MergeWhenClause* node)
     WRITE_NODE_TYPE("MERGEWHENCLAUSE");
 
     WRITE_BOOL_FIELD(matched);
+    if (node->bySource) {
+        WRITE_BOOL_FIELD(bySource);
+    }
+    if (node->isStar) {
+        WRITE_BOOL_FIELD(isStar);
+    }
     WRITE_ENUM_FIELD(commandType, CmdType);
     WRITE_NODE_FIELD(condition);
     WRITE_NODE_FIELD(targetList);
@@ -3509,6 +3515,9 @@ static void _outMergeAction(StringInfo str, const MergeAction* node)
     WRITE_NODE_TYPE("MERGEACTION");
 
     WRITE_BOOL_FIELD(matched);
+    if (node->bySource) {
+        WRITE_BOOL_FIELD(bySource);
+    }
     WRITE_NODE_FIELD(qual);
     WRITE_ENUM_FIELD(commandType, CmdType);
     WRITE_NODE_FIELD(targetList);

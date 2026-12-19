@@ -3905,6 +3905,7 @@ static MergeAction* _copyMergeAction(const MergeAction* from)
     MergeAction* newnode = makeNode(MergeAction);
 
     COPY_SCALAR_FIELD(matched);
+    COPY_SCALAR_FIELD(bySource);
     COPY_NODE_FIELD(qual);
     COPY_SCALAR_FIELD(commandType);
     COPY_NODE_FIELD(targetList);
@@ -5490,6 +5491,8 @@ static MergeWhenClause* _copyMergeWhenClause(const MergeWhenClause* from)
     MergeWhenClause* newnode = makeNode(MergeWhenClause);
 
     COPY_SCALAR_FIELD(matched);
+    COPY_SCALAR_FIELD(bySource);
+    COPY_SCALAR_FIELD(isStar);
     COPY_SCALAR_FIELD(commandType);
     COPY_NODE_FIELD(condition);
     COPY_NODE_FIELD(targetList);
