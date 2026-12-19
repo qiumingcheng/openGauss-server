@@ -23,5 +23,6 @@ extern void LakeViewEnd(ResultRelInfo* info);
 extern bool LakeViewWriting(const ResultRelInfo* info);
 extern bool LakeViewRecheck(EState* estate, ResultRelInfo* info, TupleTableSlot** value,
     TupleTableSlot** planSlot, EPQState* epq, ModifyTableState* node);
+extern TupleTableSlot* LakeViewWrite(ResultRelInfo* info, TupleTableSlot* value, CmdType command);
 extern uint64 LakeViewRechecks(ResultRelInfo* info);
 #endif

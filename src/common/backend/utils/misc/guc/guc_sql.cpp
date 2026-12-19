@@ -824,7 +824,7 @@ static void InitSqlConfigureNamesBool()
             NULL,
             NULL},
         {{"enable_native_lake_dml",
-            PGC_INTERNAL,
+            PGC_USERSET,
             NODE_ALL,
             QUERY_TUNING_METHOD,
             gettext_noop("Use native writes for registered single-node GV lake views."),

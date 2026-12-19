@@ -344,12 +344,55 @@ CREATE EXTENSION og_lake_gv_view;
 CREATE TABLE public.gv_shape(id int, amount int NOT NULL, note text);
 SELECT lake_catalog.create_view_table('public','gv_orders','public.gv_shape'::regclass,'gv');
 
+SET enable_native_lake_dml = on;
 INSERT INTO public.gv_orders VALUES (1,10,'a'),(2,20,'b');
+EXPLAIN (VERBOSE, COSTS OFF) UPDATE public.gv_orders SET amount=amount+1 WHERE id=1;
 UPDATE public.gv_orders SET amount=amount+1 WHERE id=1;
 DELETE FROM public.gv_orders WHERE id=2;
 SELECT id,amount FROM public.gv_orders ORDER BY id;
 ```
 
-预期只返回 `(1,11)`。公开视图使用三个 INSTEAD OF 触发器处理 INSERT、UPDATE 和 DELETE。触发器用旧行的业务列查找行号。若多行的业务值完全相同，更新和删除会报 `40001`。
+预期只返回 `(1,11)`。详细写计划显示 `Lake View Write: Native`。加上 `ANALYZE` 会真正执行写操作，并显示 `Lake View Rechecks`。如仅需试验，可以用事务包住语句再回滚。序列取号可能留下间隔。
 
-业务账号只授予公开视图的必要权限。请勿直接修改私有对象或目录。该扩展用于本地验证，使用本地 Heap、行锁和文件 SDK。GV 的 Dstore、Formation、Xstore、导入发布流程与旧路径重试逻辑需在 GV 实机验收。
+### 本地视图布局
+
+第四个参数只决定新建测试对象的布局。旧库中已经安装的同版本扩展不会自动取得新 SQL，建议在新建的隔离库中验证。
+
+| 参数 | 公开视图和内部视图 | 写入触发器 | 行号索引 |
+|---|---|---|---|
+| `gv` | 两个独立的 UNION ALL，内部视图名为 `lake_inner_<uuid>` | 按事件拆成三个触发器 | Delta 和 Delete 使用普通 B-tree |
+| `gv_no_dt_index` | 同上 | 同上 | 仅 Delete 有行号索引 |
+| 省略或 `projection` | 原本地公开视图投影 `<表名>_inner` | 一个触发器处理三个事件 | 两个主键 |
+
+前两种布局使用同一个扩展函数模拟三个系统触发器。正常和冻结状态按同一套规则生成两个视图。写计划只对目标视图的副本增加隐藏行号，公开视图仍承担业务权限检查。执行前核验 UUID、命名空间、属主、列映射、物理对象依赖、代次和删除条件。两视图各自绑定实际的数据源，无须依赖公开视图引用内部视图。原有 SELECT 和写入语句的只读来源不增加隐藏列。
+
+- 旧路和原生路径使用相同的事务级行锁。锁键使用行号低 32 位，实际找行和重检使用完整 64 位行号。相差 2³² 的行可能相互等待。序列须保持正步长、NO CYCLE 和 CACHE 1。
+- 推荐为 Delta 保留行号索引。普通索引探测发现重复可见行号会终止语句。缺索引时，UPDATE 和 DELETE 需要将无索引表的锁升级到 `ShareRowExclusiveLock` 并持有至事务结束。按需为每个快照建立行号与物理位置的临时映射，合计受 `work_mem` 限制。并发冲突可能返回 `40001`，映射空间不足报 `54000`。纯 INSERT 不建映射，缺少行号索引时首次取号会检查一次活动 Delta。
+- 新布局允许 Snap 的只读授权。禁止直接写入内部表，禁止给业务角色开放行号序列或内部视图。加列保留公开视图的授权和 OID，并重建内部视图。另有回归用例模拟两个视图都换 OID 的情况。
+
+### 使用限制
+
+- `enable_native_lake_dml` 是会话级参数，默认关闭。开启后，只有通过身份和布局校验的业务视图才由 ModifyTable 写入。开关变化时使缓存计划失效。关闭后，INSERT、UPDATE、DELETE 沿用本地模拟的系统触发器。旧触发器无法区分业务值完全相同的多行时会拒绝修改。
+- 用 `lake_catalog.freeze_view_table`、`publish_view_table` 和 `add_view_column` 复测换代和加列。物理后缀来自当前代次与冻结状态。逻辑快照号独立管理。新布局可以省略本地 `summary.relation_oid`，如果存在则须与视图依赖一致。大批更新或删除会持有每行一把事务级逻辑锁，应在目标环境按同时在途的行数验证共享锁容量。
+- 管理员可查询 `lake_catalog.gv_view_settings` 核对参数是否存在、当前值、默认值及生效范围。未接入的 GV 参数显示为不可用。`gv_view_indexes` 用于核对模拟的索引目录，`gv_view_snapshot_indexes` 显示本地真实文件索引状态。两者都不改变优化器选路。
+- 大批量发布应在自动提交下单独执行 `SELECT lake_catalog.publish_view_table('gv_orders'::regclass)`。先用 `freeze_view_table` 冻结数据。满足直写条件时使用现有流式文件写入器。显式事务或不满足直写条件的类型会走原有事务写入路径，受 64 MiB 写集限制。内部函数 `gv_view_stage` 不供单独调用。
+- 业务账号只授予公开视图的必要权限。请勿直接修改私有对象或目录。该扩展用于本地验证，使用本地 Heap、行锁和文件 SDK。GV 的 Dstore、Formation、Xstore、导入发布流程与旧路径重试逻辑需在 GV 实机验收。
+
+### 回归
+
+使用上节相同的隔离实例环境。测试脚本会创建独立库和文件目录，保留 SQL、计划、锁等待及 JSON 结果。全套用例需要可跟踪函数调用的管理员测试账号和可用的 Parquet SDK。
+
+```bash
+case_dir=$(mktemp -d)
+tests=integration/opengauss-native-lake/tests
+python3 -B "$tests/native_gv_view.py" --work "$case_dir" --output "$case_dir/view.json" --rows 10000
+python3 -B "$tests/native_gv_view.py" --work "$case_dir" --output "$case_dir/batch.json" --cases batch snapshot_batch --rows 300000
+python3 -B "$tests/native_gv_aligned.py" --work "$case_dir" --output "$case_dir/aligned.json"
+python3 -B "$tests/native_gv_aligned.py" --work "$case_dir" --output "$case_dir/probes.json" --cases probes --rows 300000
+for layout in gv gv_no_dt_index; do
+    python3 -B "$tests/native_gv_aligned.py" --work "$case_dir" --output "$case_dir/$layout.json" --layout "$layout" --cases batch snapshot_batch --rows 300000
+done
+python3 -B "$tests/native_gv_compare.py" --work "$case_dir" --output "$case_dir/paired.json" --rows 300000 --timeout-ms 30000
+```
+
+最后一项使用同一张表交替开启和关闭原生写入，逐次验证结果后回滚。全表触发器操作的限时分别生效。查看 JSON 中的 `measurements` 和 `timeouts`，超时仅表示在限定时间内未完成，不计为完成耗时。

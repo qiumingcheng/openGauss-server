@@ -382,3 +382,19 @@ bool LakeViewRecheck(EState* estate, ResultRelInfo* info, TupleTableSlot** value
     state->prepared = true;
     return true;
 }
+
+TupleTableSlot* LakeViewWrite(ResultRelInfo* info, TupleTableSlot* value, CmdType command)
+{
+    LakeViewState* state = (LakeViewState*)info->ri_FdwState;
+    AutoContextSwitch context(state->perTuple);
+    if (command == CMD_INSERT) {
+        LakeViewStoreInsert(state->store, value);
+        return value;
+    }
+    if (!state->prepared)
+        InvalidViewPlan("write attempted without a locked and rechecked target");
+    LakeViewStoreModify(state->store, state->rowid, value);
+    (void)hash_search(state->written, &state->rowid, HASH_ENTER, NULL);
+    state->prepared = false;
+    return command == CMD_DELETE ? state->latest : value;
+}

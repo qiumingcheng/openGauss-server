@@ -24,6 +24,7 @@
 #include "pgstat.h"
 
 #include "access/og_lake.h"
+#include "access/lake_view.h"
 #include "access/sysattr.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/makefuncs.h"
@@ -812,6 +813,9 @@ static void checkUnsupportedCases(ParseState* pstate, MergeStmt* stmt, bool lake
     /* Check unsupported relation kind. Only a native lake foreign target has
      * the complete MERGE planner and executor contract in this branch. */
     bool foreign_merge_target = LakeIsNativeForeignRelation(targetrel);
+    if (LakeViewTarget(targetrel))
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("GV view MERGE is not supported")));
 #ifdef ENABLE_MULTIPLE_NODES
     bool allowLakeActions = false;
 #else
