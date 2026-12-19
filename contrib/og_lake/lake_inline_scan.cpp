@@ -1,5 +1,7 @@
 /* Native TableAM reader. There is no SPI business-data scan or DuckDB call. */
 #include "postgres.h"
+#include "lake_gv.h"
+#include "lake_nullability.h"
 #include "optimizer/subselect.h"
 #include "lake_version.h"
 #include "lake_column_layout.h"
@@ -233,6 +235,7 @@ static const char* LakeInlineAccessLabel(Oid indexOid, bool summary = false)
 /* Planner estimates only: they never select or suppress business rows. */
 struct LakeInlineEstimate {
     LakeMergeCardinality merge;
+    bool gv;
     const char* row_source;
     LakeInlineBinding* smp_binding;
     double visible_rows;
@@ -266,6 +269,8 @@ static void LakeEstimateInlineRows(PlannerInfo* root, RelOptInfo* baserel,
         set_baserel_size_estimates(root,baserel);
         return;
     }
+    estimate->gv = LakeGvHost(relationOid);
+    double deleted = estimate->gv ? LakeGvEstimate(binding, snapshot, &estimate->delta) : 0;
     double fileRows=0;
     for(int i=0;i<binding->file_count;++i){
         estimate->data_pages+=ceil((double)binding->files[i].file_bytes/BLCKSZ);
@@ -276,6 +281,18 @@ static void LakeEstimateInlineRows(PlannerInfo* root, RelOptInfo* baserel,
     bool analyzed = host->rd_rel->relpages > 0 && host->rd_rel->reltuples >= 0;
     double analyzedRows = host->rd_rel->reltuples;
     heap_close(host, NoLock);
+    if (estimate->gv) {
+        estimate->data_pages += estimate->delta.heap_pages + estimate->delta.toast_pages;
+        estimate->physical_versions = estimate->delta.estimated_rows + fileRows;
+        estimate->visible_rows = analyzed ? analyzedRows :
+            Max(estimate->delta.estimated_rows, estimate->physical_versions - deleted);
+        estimate->row_source = analyzed ? "GV ANALYZE visible rows (may be stale)" :
+            "GV Delta heap pages, snapshot files and delete keys";
+        baserel->tuples = estimate->visible_rows;
+        baserel->pages = estimate->data_pages;
+        set_baserel_size_estimates(root, baserel);
+        return;
+    }
     /* A physical version estimate is useful for scan work, never exact COUNT. */
     Oid types[1] = {INT8OID};
     Datum args[1] = {Int64GetDatum(LakePermanentTableId(binding))};
@@ -406,7 +423,17 @@ static void LakeInlineGetForeignRelSizeImpl(PlannerInfo* root, RelOptInfo* baser
         LakeEstimateInlineRows(root, baserel, relationOid, binding, boundCat->business_snapshot);
         return;
     }
-    LakeInlineBinding* binding = LakeLoadInlineBinding(relationOid, snapshot);
+    LakeInlineBinding* binding;
+    if (LakeGvHost(relationOid)) {
+        Relation host = heap_open(relationOid, AccessShareLock);
+        binding = LakeLoadConstraintDefinition(host, snapshot);
+        heap_close(host, NoLock);
+        if (binding->identity.kind != LAKE_TABLE_PERMANENT)
+            ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                errmsg("commit the GV host and register storage before querying")));
+    } else {
+        binding = LakeLoadInlineBinding(relationOid, snapshot);
+    }
     LakeEstimateInlineRows(root, baserel, relationOid, binding, snapshot);
 }
 
@@ -446,6 +473,12 @@ const LakeInlineBinding* LakePlanTargetBinding(const RelOptInfo* rel, double* ph
     if (!estimate)
         return NULL;
     *physicalVersions = estimate->physical_versions;
+    if (estimate->gv) {
+        /* A current-row probe uses row_id, never a second file scan. */
+        *checkCost = u_sess->attr.attr_sql.random_page_cost +
+            (1 + ceil(log2(Max(2.0, estimate->delta.estimated_rows)))) * u_sess->attr.attr_sql.cpu_index_tuple_cost;
+        return estimate->smp_binding;
+    }
     /* Row locking resolves the latest version with an independent unfiltered
      * reader. Charge neither the statement's predicates nor its target list. */
     double storage = estimate->serial.delta_cost + estimate->serial.file_cost
@@ -572,7 +605,7 @@ static void LakeEstimateProjection(PlannerInfo* root, RelOptInfo* rel, const Lak
 static void LakeInlineGetForeignPaths(PlannerInfo* root, RelOptInfo* baserel, Oid relationOid)
 {
     LakeInlineEstimate* estimate = (LakeInlineEstimate*)baserel->fdw_private;
-    int smpDop=estimate->smp_binding->bound_snapshot_read?1:LakeStreamPlanDop(root,baserel,estimate->smp_binding,true);
+    int smpDop=(estimate->smp_binding->bound_snapshot_read || estimate->gv)?1:LakeStreamPlanDop(root,baserel,estimate->smp_binding,true);
     /* Use the host planner's ordinary Stream-to-serial retry. Otherwise a
      * serial lake path can be copied into a worker by an unrelated join or
      * outer pipeline even though this first slice cannot bind that shape. */
@@ -595,7 +628,12 @@ static void LakeInlineGetForeignPaths(PlannerInfo* root, RelOptInfo* baserel, Oi
     input.visible_cpu = estimate->visible_row_cost;
     input.target_cpu = estimate->target_cost;
     input.allow_ann = LakeTxnStreamReadEligible();
-    LakeEstimateProjection(root, baserel, estimate->smp_binding, &input);
+    if (estimate->gv) {
+        input.projected_columns = input.total_columns = estimate->smp_binding->column_count + 1;
+        input.projected_width = baserel->reltarget->width + sizeof(int64);
+    } else {
+        LakeEstimateProjection(root, baserel, estimate->smp_binding, &input);
+    }
     estimate->ledger = LakeCostCreate(estimate->smp_binding, input);
     estimate->io_cost = input.delta.io_cost;
     estimate->serial = LakeCostFinish(estimate->ledger);
@@ -613,7 +651,7 @@ static void LakeInlineGetForeignPaths(PlannerInfo* root, RelOptInfo* baserel, Oi
     }
     /* A path rooted in the current writer cannot omit historical carriers.
      * Keep the complete row stream until index roots describe every source. */
-    if(!estimate->smp_binding->bound_snapshot_read&&
+    if(!estimate->gv && !estimate->smp_binding->bound_snapshot_read&&
        (LakeIxSmpExtendedVersionEnabled()||(!LakeBindingHasBinary(estimate->smp_binding)&&!LakeBindingHasUuid(estimate->smp_binding)&&!LakeBindingHasJson(estimate->smp_binding)&&!LakeBindingHasNumeric(estimate->smp_binding)))&&
        (!LakeInlineHasHistoricalSources(estimate->smp_binding)||
         (LakePartitionComboVersionEnabled()&&!estimate->smp_binding->has_added_columns&&
@@ -1208,6 +1246,12 @@ static void LakeInlineBegin(ForeignScanState* node, int eflags)
 
 /* Caller has placed the N business values in the scan slot and selected the
  * per-tuple context. Both hidden values describe exactly that same row. */
+static bool LakeRowFromFile(const LakeInlineRowIdentity& identity)
+{
+    return identity.source == LAKE_LOCATOR_FILE ||
+        (identity.source == LAKE_LOCATOR_GV && identity.file_position == 0);
+}
+
 static void LakeInlineFinishSlot(LakeInlineScanState* state, TupleTableSlot* slot,
     const LakeInlineRowIdentity* identity)
 {
@@ -1229,8 +1273,12 @@ static void LakeInlineFinishSlot(LakeInlineScanState* state, TupleTableSlot* slo
         locator.producer_command_id = state->command_limit;
         if (identity->local_token == 0) {
             locator.row_id=identity->row_id;locator.begin_snapshot=identity->begin_snapshot;
-            if(identity->source==LAKE_LOCATOR_INLINE)locator.inline_oid=identity->inline_oid;
-            else{locator.file_id=identity->file_id;locator.file_row_position=identity->file_position;}
+            if (identity->source == LAKE_LOCATOR_GV || identity->source == LAKE_LOCATOR_INLINE)
+                locator.inline_oid = identity->inline_oid;
+            if (identity->source == LAKE_LOCATOR_GV || identity->source == LAKE_LOCATOR_FILE) {
+                locator.file_id = identity->file_id;
+                locator.file_row_position = identity->file_position;
+            }
         }else locator.local_version_token=identity->local_token;
         slot->tts_values[state->locator_slot - 1] = PointerGetDatum(LakeEncodeRowLocator(&locator));
         slot->tts_isnull[state->locator_slot - 1] = false;
@@ -1360,7 +1408,7 @@ static TupleTableSlot* LakeInlineIterate(ForeignScanState* node)
             state->stats->recordOutput(node->ss.ps.instrument, false);
         if (LakeInlineReaderNext(state->reader, values, nulls, &identity)){
             if (unlikely(state->stats != NULL))
-                state->stats->fileRow = identity.source == LAKE_LOCATOR_FILE;
+                state->stats->fileRow = LakeRowFromFile(identity);
             LakeScatterHostValues(state->binding,state->transaction_table->descriptor,values,nulls,slot->tts_values,slot->tts_isnull);
             LakeInlineFinishSlot(state, slot, &identity);
         }
@@ -1504,7 +1552,7 @@ static VectorBatch* LakeInlineIterateVector(VecForeignScanState* node)
                 state->vector_first_row=true;
             }
             const int row=batch->m_rows;
-            if (unlikely(state->stats != NULL) && identity.source == LAKE_LOCATOR_FILE)
+            if (unlikely(state->stats != NULL) && LakeRowFromFile(identity))
                 state->stats->fileRange(row, row + 1);
             const int ncols=batch->m_cols;
             if(!state->vector_has_varlena){

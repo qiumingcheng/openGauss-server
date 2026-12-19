@@ -266,3 +266,40 @@ case_dir=$(mktemp -d)
 python3 -B integration/opengauss-native-lake/tests/native_merge_sync.py \
   --work "$case_dir" --output "$case_dir/results.json"
 ```
+
+## SQL 0.75 可选 GV 布局
+
+安装本分支的内核及扩展文件后，在已配置内部所有者和 `lake_srv` 的独立测试库执行以下示例。使用扩展管理员，开启自动提交。宿主表建表和注册需要分开提交。原有表不会自动转换。
+
+```sql
+CREATE EXTENSION og_lake_gv;
+CREATE FOREIGN TABLE public.orders (id int, txt text, flag int)
+    SERVER lake_srv OPTIONS (binding_mode 'gv', lake_schema 'main');
+SELECT lake_catalog.register_table('public.orders'::regclass);
+INSERT INTO orders VALUES (1, 'new', 1), (2, 'new', 1);
+SELECT lake_catalog.freeze('orders'::regclass);
+UPDATE orders SET txt = 'paid' WHERE id = 1;
+DELETE FROM orders WHERE id = 2;
+SELECT lake_catalog.compact('orders'::regclass);
+SELECT og_lake.flush('orders_snap2'::regclass);
+SELECT lake_catalog.publish('orders'::regclass);
+SELECT * FROM orders ORDER BY id;
+```
+
+结果应只剩 `(1, 'paid', 1)`。业务表使用原生扫描和写入算子。增量表和删除表分别按 `row_id` 建索引，更新保留行号。冻结后新写入进入下一代。只向业务角色授权宿主表，不直接改内部表或重置行号序列。
+
+大表可将示例的合并步骤替换为 `SELECT lake_catalog.compact('orders'::regclass, 50000)`。每批单独提交，返回 -1 时继续，返回非负数时合并完成。若单批超出事务写集限制，回滚该批并降低批量。若候选表尚有未下刷的行，继续下刷该候选表，完成后重试发布。
+
+此布局限单节点普通湖表和 READ COMMITTED。底层文件仍由本机 og_lake 管理，未验证真实 GV 实例互操作。每代完整合并会增加维护成本。业务索引、在线修改表结构和绑定历史快照读取未在新布局开放。
+
+复测使用独立测试实例，配置本地套接字 `PGHOST`、`PGPORT`、`PGUSER`、`PGDATA` 和带 psycopg2 的 Python。以下命令从产品仓根目录运行，会创建测试库、角色和文件并保留结果。
+
+```bash
+case_dir=$(mktemp -d)
+tests=integration/opengauss-native-lake/tests
+python3 -B "$tests/native_gv_layout.py" --work "$case_dir" --rows 300000 --output "$case_dir/gv.json"
+python3 -B "$tests/native_gv_bench.py" --work "$case_dir" --repeats 9 --output "$case_dir/delta.json"
+python3 -B "$tests/native_gv_bench.py" --work "$case_dir" --snapshot --gv-first --repeats 9 --output "$case_dir/snapshot.json"
+python3 -B "$tests/native_dml_epq.py" --work "$case_dir" --output "$case_dir/epq.json"
+python3 -B "$tests/native_dml_txn.py" --work "$case_dir" --spill --output "$case_dir/txn.json"
+```

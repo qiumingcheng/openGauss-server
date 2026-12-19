@@ -21,7 +21,7 @@ static void LakePutLe(unsigned char* p, uint64 value, unsigned bytes)
 
 static void LakeCheckLocatorShape(const LakeRowLocator* value)
 {
-    if(value->source<LAKE_LOCATOR_INLINE || value->source>LAKE_LOCATOR_TXN ||
+    if(value->source<LAKE_LOCATOR_INLINE || value->source>LAKE_LOCATOR_GV ||
        !OidIsValid(value->database_oid) || !OidIsValid(value->relation_oid) || !OidIsValid(value->server_oid) ||
        value->schema_version>(uint64)PG_INT64_MAX ||
        (value->identity.kind!=LAKE_TABLE_PERMANENT && value->identity.kind!=LAKE_TABLE_LOCAL) ||
@@ -35,6 +35,10 @@ static void LakeCheckLocatorShape(const LakeRowLocator* value)
         if(value->row_id<0 || !OidIsValid(value->inline_oid) || value->file_id!=0 ||
            value->file_row_position!=0 || value->local_version_token!=0)
             ereport(ERROR,(errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),errmsg("invalid native lake inline locator")));
+    } else if (value->source == LAKE_LOCATOR_GV) {
+        if (value->row_id < 0 || value->row_id >= LAKE_REFERENCE_LOCAL_ID_START ||
+            !OidIsValid(value->inline_oid) || value->local_version_token || value->begin_snapshot)
+            ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION), errmsg("invalid GV lake row locator")));
     } else if(value->source==LAKE_LOCATOR_TXN) {
         if(value->row_id!=0 || value->begin_snapshot!=0 || value->file_id!=0 ||
            value->file_row_position!=0 || value->inline_oid!=InvalidOid || value->local_version_token==0)

@@ -178,6 +178,7 @@ install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.1.sql ${CMAKE_CURRENT_SOURC
         ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.38.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.37--0.38.sql
         ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.37.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.36--0.37.sql
         ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.36.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.35--0.36.sql
+        ${CMAKE_CURRENT_SOURCE_DIR}/og_lake_gv.control ${CMAKE_CURRENT_SOURCE_DIR}/og_lake_gv--1.0.sql
         ${CMAKE_CURRENT_SOURCE_DIR}/og_lake.control
         DESTINATION share/postgresql/extension/)
 

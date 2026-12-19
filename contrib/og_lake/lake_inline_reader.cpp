@@ -1,5 +1,6 @@
 /* TableAM physical visibility, lake version visibility and private after-images. */
 #include "postgres.h"
+#include "lake_gv.h"
 #include "lake_uuid.h"
 #include "lake_json.h"
 #include "lake_binary.h"
@@ -48,6 +49,7 @@ struct LakeInlineGraph {
 };
 
 struct LakeInlineReader {
+    LakeGvState* gv;
     LakeTxnTable* table;
     LakeSourceStats* stats;
     LakeTxnRow* cursor;
@@ -393,6 +395,7 @@ void LakeInlineReaderClose(LakeInlineReader* reader)
     MemoryContext caller = CurrentMemoryContext;
     PG_TRY();
     {
+        LakeGvClose(reader->gv);
         LakeFileReaderClose(reader->files);
         if(reader->index_slot!=NULL){
             MemoryContextSwitchTo(reader->scan_context);
@@ -460,7 +463,10 @@ LakeInlineReader* LakeInlineReaderOpen(LakeTxnTable* table,
             ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("ANALYZE cannot defer lake file admission")));
         reader->files=physicalInline?NULL:LakeFileReaderOpen(binding,table,commandLimit,NULL,expectedVersions,deferredFileAdmission);
         reader->source_index=-1;
-        reader->base_done=binding->identity.kind!=LAKE_TABLE_PERMANENT||!LakeReaderOpenCarrier(reader,0);
+        if (LakeGvHost(binding->relation_oid))
+            reader->gv = LakeGvOpen(table, false, commandLimit);
+        else
+            reader->base_done=binding->identity.kind!=LAKE_TABLE_PERMANENT||!LakeReaderOpenCarrier(reader,0);
     }
     PG_CATCH();
     {
@@ -491,12 +497,16 @@ void LakeInlineReaderSetStats(LakeInlineReader* reader, LakeSourceStats* stats)
 {
     reader->stats = stats;
     stats->readFiles = reader->table->binding->file_count > 0;
+    if (reader->gv)
+        LakeGvStats(reader->gv, stats);
 }
 
 bool LakeInlineReaderNext(LakeInlineReader* reader, Datum* values,
     bool* nulls, LakeInlineRowIdentity* identity)
 {
     LakeTxnRequireActiveTable(reader->table);
+    if (reader->gv)
+        return LakeGvRead(reader->gv, values, nulls, identity);
     LakeFileReaderRequireAdmitted(reader->files);
     LakeInlineBinding* binding = reader->table->binding;
     LakeSourceStats* stats = reader->stats;
@@ -890,6 +900,10 @@ void LakeInlineReaderReScan(LakeInlineReader* reader)
     LakeTxnRequireActiveTable(reader->table);
     if (unlikely(reader->stats != NULL))
         reader->stats->readFiles = reader->table->binding->file_count > 0;
+    if (reader->gv) {
+        LakeGvRescan(reader->gv);
+        return;
+    }
     LakeFileReaderReScan(reader->files);
     bool restartSources=reader->table->binding->inline_sources_loaded;
     if(restartSources){

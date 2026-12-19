@@ -625,7 +625,7 @@ static bool LakeIsServer(Oid serverOid)
     return LakeTrustedForeignServer(serverOid);
 }
 
-struct LakeTableOptions { bool create; int64 table_id; const char* schema; };
+struct LakeTableOptions { bool create; bool gv; int64 table_id; const char* schema; };
 static LakeTableOptions LakeParseTableOptions(List* options)
 {
     const char* mode=NULL; const char* id=NULL; const char* schema=NULL;
@@ -637,15 +637,17 @@ static LakeTableOptions LakeParseTableOptions(List* options)
         else if(strcmp(option->defname,"lake_schema")==0 && schema==NULL) schema=defGetString(option);
         else ereport(ERROR,(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),errmsg("unknown or repeated native lake table option \"%s\"",option->defname)));
     }
-    if(mode==NULL || (strcmp(mode,"create")==0 ? schema==NULL : id==NULL))
+    bool gv = mode && strcmp(mode, "gv") == 0;
+    bool create = gv || (mode && strcmp(mode, "create") == 0);
+    if(mode==NULL || (create ? schema==NULL : id==NULL))
         ereport(ERROR,(errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),errmsg("native lake requires binding_mode and table_id (attach) or lake_schema (create)")));
-    LakeTableOptions result; result.create=strcmp(mode,"create")==0;result.table_id=0;result.schema=schema;
+    LakeTableOptions result; result.gv=gv; result.create=create;result.table_id=0;result.schema=schema;
     if(result.create) {
         if(id!=NULL || schema[0]=='\0')
             ereport(ERROR,(errcode(ERRCODE_FDW_INVALID_OPTION_DATA),errmsg("native lake create requires a nonempty lake_schema and no table_id")));
     } else {
         if(strcmp(mode,"attach")!=0 || schema!=NULL)
-            ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("native lake supports only create/lake_schema or attach/table_id options")));
+            ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("native lake supports create or gv with lake_schema, or attach with table_id")));
         if(id[0]=='\0') ereport(ERROR,(errcode(ERRCODE_FDW_INVALID_OPTION_DATA),errmsg("table_id cannot be empty")));
         for(const char* c=id;*c!='\0';++c) if(*c<'0' || *c>'9')
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("table_id must be a nonnegative integer")));
@@ -2396,6 +2398,12 @@ void LakeNativeBindForeignTable(Oid relationOid, CreateForeignTableStmt* stateme
     ForeignTable* foreign = GetForeignTable(relationOid);
     if (!LakeIsServer(foreign->serverid)) return;
     LakeTableOptions parsed=LakeParseTableOptions(foreign->options);
+    if (parsed.gv) {
+        LakeInlineRequireAdministrator();
+        if (!OidIsValid(get_extension_oid("og_lake_gv", true)))
+            ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                errmsg("install og_lake_gv before creating a GV host")));
+    }
     if(parsed.create) { LakeNativeCreateForeignTable(relationOid,statement,parsed.schema); return; }
     LakeTxnRejectBindingDdl();
     LakeInlineRequireAdministrator();

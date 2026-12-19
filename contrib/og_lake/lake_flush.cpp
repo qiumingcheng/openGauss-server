@@ -1,5 +1,6 @@
 /* Standard DuckLake inline history -> immutable files before snapshot claim. */
 #include "postgres.h"
+#include "lake_gv.h"
 #include "lake_column_layout.h"
 #include "lake_inline_sources.h"
 #include "lake_temporal_text.h"
@@ -663,6 +664,7 @@ extern "C" Datum og_lake_flush(PG_FUNCTION_ARGS)
 {
     LakeInlineRequireAdministrator();LakeRequireAccessPolicy();LakeRequireFlushVersion();
     Oid relation=PG_GETARG_OID(0);
+    LakeGvRejectUnsupported(relation, "direct flush (use lake_catalog.freeze and compact)");
     /* The prepared operation keeps this explicit view through publication.
      * Unlike an idle readonly journal, uncommitted flush input legitimately
      * needs its immutable binding/snapshot until transaction/subtransaction end. */

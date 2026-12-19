@@ -6,7 +6,7 @@
 
 static const Size LAKE_LOCATOR_PAYLOAD_SIZE = 112;
 static const uint16 LAKE_LOCATOR_WIRE_VERSION = 2;
-enum LakeLocatorSource { LAKE_LOCATOR_INLINE=1, LAKE_LOCATOR_FILE=2, LAKE_LOCATOR_TXN=3 };
+enum LakeLocatorSource { LAKE_LOCATOR_INLINE=1, LAKE_LOCATOR_FILE=2, LAKE_LOCATOR_TXN=3, LAKE_LOCATOR_GV=4 };
 struct LakeRowLocator {
     uint8 source;
     Oid database_oid;
