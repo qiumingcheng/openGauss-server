@@ -383,6 +383,13 @@ static const struct config_enum_entry diskann_filter_mode_options[] = {
     {NULL, 0, false}
 };
 
+static void assign_native_lake_dml(bool newval, void* extra)
+{
+    /* Rebuild prepared statements when switching the target identity. */
+    if (newval != u_sess->attr.attr_sql.enable_native_lake_dml)
+        ResetPlanCache();
+}
+
 static void assign_diskann_filter_enable(bool newval, void* extra)
 {
     if (newval != u_sess->datavec_ctx.enable_diskann_filter)
@@ -815,6 +822,17 @@ static void InitSqlConfigureNamesBool()
             false,
             NULL,
             NULL,
+            NULL},
+        {{"enable_native_lake_dml",
+            PGC_INTERNAL,
+            NODE_ALL,
+            QUERY_TUNING_METHOD,
+            gettext_noop("Use native writes for registered single-node GV lake views."),
+            NULL},
+            &u_sess->attr.attr_sql.enable_native_lake_dml,
+            false,
+            NULL,
+            assign_native_lake_dml,
             NULL},
         {{"enable_lake_smp",
             PGC_USERSET,

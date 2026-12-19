@@ -580,6 +580,11 @@ BEGIN
 END;
 $freeze$;
 
+CREATE FUNCTION lake_catalog.gv_view_stage(regclass) RETURNS bigint
+AS 'MODULE_PATHNAME', 'og_lake_gv_stage_view' LANGUAGE C STRICT VOLATILE NOT FENCED
+SET search_path = pg_catalog, pg_temp SET query_dop = 1;
+REVOKE ALL ON FUNCTION lake_catalog.gv_view_stage(regclass) FROM PUBLIC;
+
 -- Reassemble just the frozen data. The active Delta and Delete are external
 -- to this snapshot and continue masking stale rows after publication.
 CREATE FUNCTION lake_catalog.publish_view_table(p_host regclass) RETURNS bigint
@@ -610,16 +615,20 @@ BEGIN
     old_snap := lake_catalog.object_name(p_host,'_snap'||(v.gen-1));
     candidate := lake_catalog.object_name(p_host,'_snap'||v.gen);
     PERFORM lake_catalog.generation_object(p_host,candidate::regclass::oid,'_snap'||v.gen,'f');
-    EXECUTE format('SELECT count(*) FROM %s',candidate) INTO nrows;
-    IF nrows<>0 THEN
-        RAISE EXCEPTION 'GV publication target must be empty' USING ERRCODE='55000';
+    -- NULL means the existing direct-file writer declined *before* writing.
+    nrows := lake_catalog.gv_view_stage(p_host);
+    IF nrows IS NULL THEN
+        EXECUTE format('SELECT count(*) FROM %s',candidate) INTO nrows;
+        IF nrows<>0 THEN
+            RAISE EXCEPTION 'GV publication target must be empty' USING ERRCODE='55000';
+        END IF;
+        EXECUTE format('INSERT INTO %s (%s,row_id)
+           SELECT %s,row_id FROM %s
+           UNION ALL SELECT %s,row_id FROM %s s
+           WHERE NOT EXISTS (SELECT 1 FROM %s d WHERE d.row_id=s.row_id)',
+           candidate,cols,cols,dt,cols,old_snap,del);
+        GET DIAGNOSTICS nrows = ROW_COUNT;
     END IF;
-    EXECUTE format('INSERT INTO %s (%s,row_id)
-       SELECT %s,row_id FROM %s
-       UNION ALL SELECT %s,row_id FROM %s s
-       WHERE NOT EXISTS (SELECT 1 FROM %s d WHERE d.row_id=s.row_id)',
-       candidate,cols,cols,dt,cols,old_snap,del);
-    GET DIAGNOSTICS nrows = ROW_COUNT;
     PERFORM lake_catalog.gv_view_define(v.ns,v.tbl,v.gen,false,v.inner_name);
     ms := floor(extract(epoch FROM clock_timestamp())*1000)::bigint;
     INSERT INTO lake_catalog.snapshot(table_id,snapshot_id,timestamp_ms,schema_id,
