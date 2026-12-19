@@ -1,5 +1,6 @@
 /* Standard DuckLake inline history -> immutable files before snapshot claim. */
 #include "postgres.h"
+#include "lake_gv.h"
 #include "lake_column_layout.h"
 #include "lake_inline_sources.h"
 #include "lake_temporal_text.h"
@@ -659,14 +660,14 @@ LakeFlushOperation* LakePrepareInlineFlush(LakeTxnTable* table,MemoryContext par
 }
 
 PG_FUNCTION_INFO_V1(og_lake_flush);
-extern "C" Datum og_lake_flush(PG_FUNCTION_ARGS)
+static void LakeFlushCurrent(Oid relation)
 {
     LakeInlineRequireAdministrator();LakeRequireAccessPolicy();LakeRequireFlushVersion();
-    Oid relation=PG_GETARG_OID(0);
+    LakeGvRejectUnsupported(relation, "direct flush (use lake_catalog.freeze and compact)");
     /* The prepared operation keeps this explicit view through publication.
      * Unlike an idle readonly journal, uncommitted flush input legitimately
      * needs its immutable binding/snapshot until transaction/subtransaction end. */
-    LakeTxnTable* table=LakeTxnReadStatementTable(relation,GetActiveSnapshot());
+    LakeTxnTable* table=LakeTxnReadCurrentTable(relation,GetActiveSnapshot());
     MemoryContext parent=LakeTxnBeginFlush(table);
     /* Provider admission precedes directory creation; no persistent file or
      * catalog mutation may precede a rejected SDK/transaction mode. */
@@ -693,5 +694,21 @@ extern "C" Datum og_lake_flush(PG_FUNCTION_ARGS)
         PG_RE_THROW();
     }
     PG_END_TRY();
+}
+
+extern "C" Datum og_lake_flush(PG_FUNCTION_ARGS)
+{
+    int scope = LakeEnterFastValidationScope();
+    PG_TRY();
+    {
+        LakeFlushCurrent(PG_GETARG_OID(0));
+    }
+    PG_CATCH();
+    {
+        LakeLeaveFastValidationScope(scope);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+    LakeLeaveFastValidationScope(scope);
     PG_RETURN_VOID();
 }

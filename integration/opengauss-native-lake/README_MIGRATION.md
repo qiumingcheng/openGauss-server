@@ -266,3 +266,90 @@ case_dir=$(mktemp -d)
 python3 -B integration/opengauss-native-lake/tests/native_merge_sync.py \
   --work "$case_dir" --output "$case_dir/results.json"
 ```
+
+## SQL 0.75 默认使用 GV 布局
+
+单节点新库执行 `CREATE EXTENSION og_lake` 时，内核在同一事务内安装 `og_lake_gv 1.1` 并创建 `lake_catalog`。管理员按原流程配置内部所有者和 `lake_srv`。新建普通湖表时，省略 `binding_mode` 即使用 GV 布局，默认 `lake_schema` 为 `main`。建表和注册一起提交或回滚，业务读写在建表提交后开始。
+
+在已配置的独立测试库中，使用扩展管理员，开启自动提交。以下示例中，业务表和物理表所在的 `public` 模式由管理员持有。
+
+```sql
+CREATE FOREIGN TABLE public.orders (id int, txt text, flag int)
+    SERVER lake_srv;
+INSERT INTO orders VALUES (1, 'new', 1), (2, 'new', 1);
+SELECT lake_catalog.freeze('orders'::regclass);
+UPDATE orders SET txt = 'paid' WHERE id = 1;
+DELETE FROM orders WHERE id = 2;
+SELECT lake_catalog.compact('orders'::regclass);
+SELECT lake_catalog.flush_candidate('orders'::regclass);
+SELECT lake_catalog.publish('orders'::regclass);
+SELECT * FROM orders ORDER BY id;
+```
+
+结果应只剩 `(1, 'paid', 1)`。业务表使用原生扫描和写入算子。增量表和删除表分别按 `row_id` 建索引，更新保留行号。冻结后新写入进入下一代。只向业务角色授权宿主表，不直接改内部表或重置行号序列。
+
+### 已有库和原有脚本
+
+- 已有表保留原布局。已安装 `og_lake 0.75` 且缺少 GV 的库，管理员首次按默认方式建表时会在该事务内补装。已有同名模式或对象发生冲突时会报错并回滚，需先核查对象归属。
+- 已安装 GV 1.0 的库，安装匹配的新内核及扩展文件后，由管理员执行 `ALTER EXTENSION og_lake_gv UPDATE TO '1.1';`。默认建表不会自动升级已有系统表。验证版本可用 `SELECT extname,extversion FROM pg_extension WHERE extname IN ('og_lake','og_lake_gv');`。
+- 原脚本如需兼容新库和旧库，使用 `CREATE EXTENSION IF NOT EXISTS og_lake_gv;`。已显式指定 `OPTIONS (binding_mode 'gv', lake_schema 'main')` 的脚本保留原流程，建表提交后再调用 `lake_catalog.register_table`。默认方式创建的表已注册，勿重复注册。
+- 显式指定 `OPTIONS (binding_mode 'create', lake_schema 'main')` 仍创建原生合并增量表。已有的 `attach` 绑定按原方式使用。
+
+### 下刷与系统表
+
+在自动提交下，符合直接写文件条件的整批 `compact` 分批读取冻结数据和旧快照，按 `row_id` 合并并写入候选 Parquet。候选文件和合并进度同步提交。小批量、显式事务、指定批量上限等场景仍可走原路径。
+
+推荐使用 `lake_catalog.flush_candidate('orders'::regclass)`，传入业务表名。此函数在维护锁内确定候选表。返回 `false` 表示合并时已直接生成文件，省去一次空下刷。返回 `true` 表示本次已调用原生下刷，适用于分批合并、内联数据以及升级前的进度记录。已有脚本仍可显式调用 `og_lake.flush('orders_snap2'::regclass)`。
+
+两种方式都需要调用 `publish`。它会独立核对物理文件、行数、行号和位置，确认没有未下刷的记录后才切换快照。计时应覆盖从冻结到发布的全部步骤。
+
+大表可将示例的合并步骤替换为 `SELECT lake_catalog.compact('orders'::regclass, 50000)`。每批单独提交，返回 -1 时继续，返回非负数时合并完成。若单批超出事务写集限制，回滚该批并降低批量。若候选表尚有未下刷的行，继续下刷该候选表，完成后重试发布。
+
+| `lake_catalog` 中的表 | 在当前实现中的用途 |
+|---|---|
+| `table_info` | 打开表时核对表名、UUID、当前快照，写入时检查只读标志。发布时校验父快照并切换当前版本。 |
+| `snapshot` | 建表和发布时记录各代快照、父子关系及摘要。当前读路径通过 `gv_binding` 找到物理快照表，历史记录用于追溯。 |
+| `datafile` | 发布时登记文件路径、行数、大小和首行标识。优化器使用行数和大小估算代价。实际读文件仍经 `snapN` 的原生文件元数据。 |
+| `flush_state` | 标识一次下刷的状态、阶段和已处理行数，支持分批续跑，并阻止提前或重复发布。 |
+
+此布局限单节点普通湖表和 READ COMMITTED。底层文件仍由本机 og_lake 管理，未验证真实 GV 实例互操作。每代完整合并会增加维护成本。业务索引、在线修改表结构和绑定历史快照读取未在新布局开放。
+
+复测使用独立测试实例，配置本地套接字 `PGHOST`、`PGPORT`、`PGUSER`、`PGDATA` 和带 psycopg2 的 Python。以下命令从产品仓根目录运行，会创建测试库、角色和文件并保留结果。
+
+```bash
+case_dir=$(mktemp -d)
+tests=integration/opengauss-native-lake/tests
+python3 -B "$tests/native_gv_default.py" --work "$case_dir" --output "$case_dir/default.json"
+python3 -B "$tests/native_gv_refresh_upgrade.py" --work "$case_dir" --output "$case_dir/upgrade.json"
+python3 -B "$tests/native_gv_refresh.py" --work "$case_dir" --rows 300000 --output "$case_dir/refresh.json"
+python3 -B "$tests/native_gv_flush_bench.py" --work "$case_dir" --rows 10000 --repeats 9 --output "$case_dir/conditional.json"
+python3 -B "$tests/native_gv_flush_bench.py" --work "$case_dir" --rows 10000 --repeats 9 --explicit-flush --output "$case_dir/explicit.json"
+python3 -B "$tests/native_gv_layout.py" --work "$case_dir" --rows 300000 --output "$case_dir/gv.json"
+python3 -B "$tests/native_gv_bench.py" --work "$case_dir" --repeats 9 --output "$case_dir/delta.json"
+python3 -B "$tests/native_gv_bench.py" --work "$case_dir" --snapshot --gv-first --repeats 9 --output "$case_dir/snapshot.json"
+python3 -B "$tests/native_dml_epq.py" --work "$case_dir" --output "$case_dir/epq.json"
+python3 -B "$tests/native_dml_txn.py" --work "$case_dir" --spill --output "$case_dir/txn.json"
+```
+
+## SQL 0.75 通过 GV 双层视图写入
+
+本地可选扩展 `og_lake_gv_view` 用于迁移前验证。原外表入口和默认的 `og_lake_gv 1.1` 布局保持不变。新扩展在独立测试库创建一组兼容 GV 的视图、表和序列。业务读写只访问公开视图，普通 SELECT 仍按视图定义展开。内层视图合并活动 Delta、冻结数据和 Snap，并用 Delete 过滤旧行。
+
+### 试用
+
+使用单节点、读已提交的隔离测试库。安装 `og_lake`、创建本地目录和 `lake_srv` 的管理会话需保持 `enable_default_ustore_table=off`，以保证内部元数据使用 AStore。建好目录后可恢复业务会话的默认设置。先按上节准备内部所有者和目录。由同时拥有扩展和业务模式的管理员执行以下示例。模板只提供列定义，支持常量默认值。请使用新的对象名。
+
+```sql
+CREATE EXTENSION og_lake_gv_view;
+CREATE TABLE public.gv_shape(id int, amount int NOT NULL, note text);
+SELECT lake_catalog.create_view_table('public','gv_orders','public.gv_shape'::regclass,'gv');
+
+INSERT INTO public.gv_orders VALUES (1,10,'a'),(2,20,'b');
+UPDATE public.gv_orders SET amount=amount+1 WHERE id=1;
+DELETE FROM public.gv_orders WHERE id=2;
+SELECT id,amount FROM public.gv_orders ORDER BY id;
+```
+
+预期只返回 `(1,11)`。公开视图使用三个 INSTEAD OF 触发器处理 INSERT、UPDATE 和 DELETE。触发器用旧行的业务列查找行号。若多行的业务值完全相同，更新和删除会报 `40001`。
+
+业务账号只授予公开视图的必要权限。请勿直接修改私有对象或目录。该扩展用于本地验证，使用本地 Heap、行锁和文件 SDK。GV 的 Dstore、Formation、Xstore、导入发布流程与旧路径重试逻辑需在 GV 实机验收。

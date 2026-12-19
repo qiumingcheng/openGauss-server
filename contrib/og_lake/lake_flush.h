@@ -91,6 +91,9 @@ struct LakeFlushOperation {
     LakeFlushRound round;
     int file_deletion_count;
     LakeFlushFileDeletion* file_deletions;
+    /* Immutable GV input can be staged as an append. The normal insert
+     * publisher allocates file/row IDs only after the snapshot claim. */
+    struct LakePreparedInsert* prepared_insert;
 };
 static inline LakeInlineBinding* LakeFlushBinding(const LakeFlushOperation* op)
 { return op->source_binding ? op->source_binding : op->table->binding; }

@@ -1,5 +1,6 @@
 /* Transaction-private inline versions: no durable provisional row IDs. */
 #include "postgres.h"
+#include "lake_gv.h"
 #include "lake_uuid.h"
 #include "lake_column_layout.h"
 #include "lake_column_default.h"
@@ -438,8 +439,10 @@ bool LakeTxnDropCreatedTable(Oid relationOid)
     return true;
 }
 
-LakeTxnTable* LakeTxnReadTable(Oid relationOid, Snapshot snapshot)
+static LakeTxnTable* LakeTxnOpenRoot(Oid relationOid, Snapshot snapshot, bool* opened)
 {
+    if (opened)
+        *opened = false;
     Relation managedTarget=heap_open(relationOid,AccessShareLock);
     LakeRejectNativePartitionDDL(managedTarget,"ordinary lake write or maintenance entry");heap_close(managedTarget,NoLock);
     LakeRequireAccessPolicy();
@@ -521,6 +524,8 @@ LakeTxnTable* LakeTxnReadTable(Oid relationOid, Snapshot snapshot)
         if(statementRc)catalog->read_snapshot=Min(catalog->read_snapshot,binding->snapshot_id);
         heap_close(host, NoLock);
         LakeLinkJournal(state, result, newCatalogContext != NULL);
+        if (opened)
+            *opened = true;
         MemoryContextSwitchTo(previous);
     }
     PG_CATCH();
@@ -535,6 +540,11 @@ LakeTxnTable* LakeTxnReadTable(Oid relationOid, Snapshot snapshot)
     }
     PG_END_TRY();
     return result;
+}
+
+LakeTxnTable* LakeTxnReadTable(Oid relationOid, Snapshot snapshot)
+{
+    return LakeTxnOpenRoot(relationOid, snapshot, NULL);
 }
 
 /* The existing relation_oid cache is deliberately not reused for two native
@@ -649,7 +659,8 @@ Snapshot LakeTxnBusinessSnapshot(const LakeTxnTable* table)
     return snapshot;
 }
 
-static LakeTxnTable* LakeTxnCreateStatementView(LakeTxnTable* root,Oid relationOid,Snapshot snapshot)
+static LakeTxnTable* LakeTxnCreateStatementView(LakeTxnTable* root,Oid relationOid,Snapshot snapshot,
+    bool freshDefinition = false)
 {
     if(!LakeRowLocksEnabled())return root;
     /* A concurrent 0.16 -> 0.17 upgrade changes origin lookup from version
@@ -668,7 +679,10 @@ static LakeTxnTable* LakeTxnCreateStatementView(LakeTxnTable* root,Oid relationO
     {
         MemoryContextSwitchTo(context);
         registered=RegisterSnapshotOnOwner(snapshot,t_thrd.utils_cxt.TopTransactionResourceOwner);
-        LakeInlineBinding* binding=LakeTxnStatementBinding(root,relationOid,registered);
+        /* A new GV host or immutable snapshot root has just loaded its
+         * definition under this exact snapshot. Never reuse an older RC
+         * command's binding. LakeGvOpen still resolves each generation. */
+        LakeInlineBinding* binding = freshDefinition ? root->binding : LakeTxnStatementBinding(root,relationOid,registered);
         const LakeInlineBinding* old=root->binding;
         if(!LakeSameIdentity(binding->identity,old->identity)||binding->server_oid!=old->server_oid||
             binding->column_count!=old->column_count||binding->metadata_schema_oid!=old->metadata_schema_oid||
@@ -755,7 +769,19 @@ LakeTxnTable* LakeTxnReadStatementTable(Oid relationOid,Snapshot snapshot)
     LakeTxnCatalog* bound = LakeTxnGetBoundCatalog(foreign->serverid);
     if (bound != NULL)
         return LakeTxnCreateBoundSnapshotReadView(bound, relationOid);
-    return LakeTxnCreateStatementView(LakeTxnReadTable(relationOid,snapshot),relationOid,snapshot);
+    bool opened = false;
+    LakeTxnTable* root = LakeTxnOpenRoot(relationOid, snapshot, &opened);
+    return LakeTxnCreateStatementView(root, relationOid, snapshot, opened && LakeGvHost(relationOid));
+}
+
+/* Maintenance and GV physical reads need the current table. OpenRoot
+ * rejects historical bindings. Reuse only metadata loaded just now under
+ * this exact snapshot, never metadata from an earlier RC command. */
+LakeTxnTable* LakeTxnReadCurrentTable(Oid relationOid, Snapshot snapshot)
+{
+    bool opened = false;
+    LakeTxnTable* root = LakeTxnOpenRoot(relationOid, snapshot, &opened);
+    return LakeTxnCreateStatementView(root, relationOid, snapshot, opened);
 }
 
 LakeTxnTable* LakeTxnReadStatementPartitionTable(Relation parent,const LakeNativePartitionIdentity* identity,Snapshot snapshot)
@@ -938,9 +964,11 @@ static void LakeTxnCaptureFirstModify(LakeTxnState* state,LakeTxnTable* view,Rel
     PG_TRY();
     {
         MemoryContextSwitchTo(context);
-        /* Reload exactly the already-registered statement snapshot once, in
-         * root-owned storage. Never attach view-owned arrays to the journal. */
-        LakeInlineBinding* binding=LakeLoadInlineBinding(RelationGetRelid(host),view->statement_snapshot);
+        /* A freshly opened current view already points to the root-owned
+         * binding for this snapshot. Older RC roots must still reload and
+         * may never retain pointers into the view's memory context. */
+        LakeInlineBinding* binding = view->binding == root->binding ? root->binding :
+            LakeLoadInlineBinding(RelationGetRelid(host), view->statement_snapshot);
         const LakeInlineBinding* expected=view->binding;
         if(!LakeColumnLayoutsEqual(binding,expected)||!binding->inline_sources_loaded||binding->read_only||
            !LakeSameIdentity(binding->identity,expected->identity)||binding->server_oid!=expected->server_oid||
@@ -1007,6 +1035,10 @@ void LakeTxnCheckModify(LakeTxnTable* table, Relation hostRelation, CmdType oper
         ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
             errmsg("native lake DML requires the inline source partition schema adapter after SET/RESET")));
     LakeValidateInlineWriteTarget(table, hostRelation, LakeTxnBusinessSnapshot(table));
+    /* GV writes already use the transaction's own WAL and MVCC. Registering
+     * a second deferred inline publish would advance the wrong snapshot. */
+    if (LakeGvHost(table->binding->relation_oid))
+        return;
     LakeTxnCaptureFirstModify(state,table,hostRelation);
     LakeHostReserveDeferredPublish(table->binding, GetCurrentSubTransactionId());
     state->writable_server = table->binding->server_oid;
@@ -1320,7 +1352,13 @@ static void LakeTxnPublishAtPreCommit(void* pointer)
         state->phase=LAKE_TXN_PUBLISHING;LakePublishFileRewrite(state);state->phase=LAKE_TXN_CATALOG_READY;return;
     }
     if(state->flush!=NULL){
-        state->phase=LAKE_TXN_PUBLISHING;LakePublishInlineFlush(state);state->phase=LAKE_TXN_CATALOG_READY;return;
+        state->phase = LAKE_TXN_PUBLISHING;
+        if (state->flush->prepared_insert)
+            LakePublishInlineChanges(state);
+        else
+            LakePublishInlineFlush(state);
+        state->phase = LAKE_TXN_CATALOG_READY;
+        return;
     }
     bool hasRows = false;
     for (LakeTxnCatalog* catalog = state->catalogs; catalog != NULL; catalog = catalog->next)

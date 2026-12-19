@@ -1,5 +1,6 @@
 /* Derived-index registration. A definition is not a built/usable index. */
 #include "postgres.h"
+#include "lake_gv.h"
 #include "lake_version.h"
 #include "lake_index_maintenance.h"
 #include "lake_inline_sources.h"
@@ -159,6 +160,7 @@ Datum og_lake_create_lake_index(PG_FUNCTION_ARGS)
     LakeIndexInput input=LakeIndexColumn(PG_GETARG_JSONB(2));char* column=input.column;const char* name=NameStr(*PG_GETARG_NAME(1));
     if(*name=='\0') ereport(ERROR,(errcode(ERRCODE_INVALID_NAME),errmsg("lake index name cannot be empty")));
     Relation host=heap_open(PG_GETARG_OID(0),AccessShareLock);
+    LakeGvRejectUnsupported(RelationGetRelid(host), "native lake index creation");
     if(!LakeIsNativeForeignRelation(host)) ereport(ERROR,(errcode(ERRCODE_WRONG_OBJECT_TYPE),errmsg("lake index requires a native lake table")));
     if(!pg_class_ownercheck(RelationGetRelid(host),GetUserId()))
         aclcheck_error(ACLCHECK_NOT_OWNER,ACL_KIND_CLASS,RelationGetRelationName(host));

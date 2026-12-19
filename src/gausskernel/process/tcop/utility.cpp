@@ -5548,7 +5548,8 @@ ProcessUtilitySlow(Node *parse_tree,
                 /* Native lake ships versioned SQL upgrade scripts. Keep the
                  * existing policy for other extensions and multi-node builds.
                  */
-                if (strcmp(((AlterExtensionStmt*)parse_tree)->extname, "og_lake") != 0)
+                if (strcmp(((AlterExtensionStmt*)parse_tree)->extname, "og_lake") != 0 &&
+                    strcmp(((AlterExtensionStmt*)parse_tree)->extname, "og_lake_gv") != 0)
                     FEATURE_NOT_PUBLIC_ERROR("EXTENSION is not yet supported.");
 #endif
 #endif /* PGXC */

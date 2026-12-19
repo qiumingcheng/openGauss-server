@@ -1,5 +1,6 @@
 /* Native ForeignModify callbacks; only the user's outer transaction publishes. */
 #include "postgres.h"
+#include "lake_gv.h"
 #include "knl/knl_variable.h"
 #include "lake_txn_private.h"
 #include "lake_modify.h"
@@ -48,6 +49,7 @@ struct LakeSeenVersion {
 };
 
 struct LakeModifyState {
+    LakeGvState* gv;
     LakeTxnTable* table;
     LakeTxnTable* prepared_table;
     LakeRowLocator prepared_locator;
@@ -696,6 +698,8 @@ static void LakeBeginForeignModifyImpl(ModifyTableState* node, ResultRelInfo* in
     state->table = table;
     state->operation = node->operation;
     state->command_id = estate->es_output_cid;
+    if (LakeGvHost(table->binding->relation_oid))
+        state->gv = LakeGvOpen(table, true, state->command_id);
     state->statement_token = LakeTxnNextStatementToken();
     if (node->operation != CMD_INSERT) {
         List* targetlist = node->mt_plans[subplanIndex]->plan->targetlist;
@@ -765,6 +769,8 @@ static void LakeBeginCopyFromImpl(EState* estate,ResultRelInfo* info,CommandId c
     MemoryContext previous=MemoryContextSwitchTo(estate->es_query_cxt);
     LakeModifyState* state=(LakeModifyState*)palloc0(sizeof(LakeModifyState));
     state->table=table;state->command_id=commandId;state->statement_token=LakeTxnNextStatementToken();
+    if (LakeGvHost(table->binding->relation_oid))
+        state->gv = LakeGvOpen(table, true, commandId);
     info->ri_FdwState=state;
     MemoryContextSwitchTo(previous);
     /* EndForeignModify releases the normal read view. Existing transaction/
@@ -807,7 +813,10 @@ static void LakeReleasePreparedTarget(LakeModifyState* state)
 static TupleTableSlot* LakeExecForeignInsert(EState*, ResultRelInfo* info, TupleTableSlot* slot, TupleTableSlot*)
 {
     LakeModifyState* state = LakeModifyStateFor(info);
-    LakeTxnAppend(state->table, slot, state->command_id, state->statement_token);
+    if (state->gv)
+        LakeGvInsert(state->gv, slot);
+    else
+        LakeTxnAppend(state->table, slot, state->command_id, state->statement_token);
     return slot;
 }
 
@@ -823,6 +832,8 @@ static bool LakeReadOldLocator(LakeModifyState* state, TupleTableSlot* planSlot,
     if (isnull)
         ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("native lake old row locator is NULL")));
     *locator = LakeDecodeRowLocator(value);
+    if ((state->gv != NULL) != (locator->source == LAKE_LOCATOR_GV))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION), errmsg("lake row storage mismatch")));
     LakeValidateInlineLocator(locator, state->table, LakeTxnNonce(), state->command_id);
     LakeSeenVersion key = {(uint64)locator->row_id, locator->local_version_token, locator->source,
         locator->begin_snapshot, locator->file_id, locator->file_row_position};
@@ -847,7 +858,10 @@ static void LakeModifyScannedRow(LakeModifyState* state, const LakeRowLocator* l
     if (state->scanned_key.source == 0)
         ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("native lake modified target lost its original scan identity")));
     LakeTxnTable* table = state->prepared_table != NULL ? state->prepared_table : state->table;
-    LakeTxnModifyRow(table, locator, value, state->command_id, state->statement_token);
+    if (state->gv)
+        LakeGvModify(state->gv, locator, value);
+    else
+        LakeTxnModifyRow(table, locator, value, state->command_id, state->statement_token);
     (void)hash_search(state->seen, &state->scanned_key, HASH_ENTER, NULL);
     LakeReleasePreparedTarget(state);
 }
@@ -1025,12 +1039,21 @@ bool LakeRecheckModifyTarget(EState* estate, ResultRelInfo* info,
         state->prepared_table = state->table;
         return true;
     }
-    LakeLockLogicalRow(state->table, scanned.row_id);
     ExecClearTuple(state->latest_slot);
     LakeRowLocator latest;
     LakeTxnTable* latestTable = NULL;
-    if (!LakeTxnResolveLatestRow(state->table, scanned.row_id, state->command_id,
-        state->latest_slot, &latest, &latestTable)) {
+    bool changed = false;
+    bool found;
+    if (state->gv) {
+        latestTable = state->table;
+        found = LakeGvLatest(state->gv, &scanned, state->latest_slot, &latest, &changed);
+    } else {
+        LakeLockLogicalRow(state->table, scanned.row_id);
+        found = LakeTxnResolveLatestRow(state->table, scanned.row_id, state->command_id,
+            state->latest_slot, &latest, &latestTable);
+        changed = found && (latest.source == LAKE_LOCATOR_TXN || latest.begin_snapshot != scanned.begin_snapshot);
+    }
+    if (!found) {
         state->recheck_failed = true;
         return false;
     }
@@ -1038,7 +1061,6 @@ bool LakeRecheckModifyTarget(EState* estate, ResultRelInfo* info,
         ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("native lake latest row has no read binding")));
     LakeValidateInlineLocator(&latest, latestTable, LakeTxnNonce(), state->command_id);
 
-    const bool changed = latest.source == LAKE_LOCATOR_TXN || latest.begin_snapshot != scanned.begin_snapshot;
     if (changed) {
         LakeEPQTarget target = {state->latest_slot, state->epq_scan_descriptor, &latest, state->locator_attnum};
         MemoryContext caller = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
@@ -1136,6 +1158,7 @@ static void LakeEndForeignModify(EState*, ResultRelInfo* info)
     LakeModifyState* state = (LakeModifyState*)info->ri_FdwState;
     if (state != NULL) {
         LakeReleasePreparedTarget(state);
+        LakeGvClose(state->gv);
         if (state->latest_slot != NULL) ExecDropSingleTupleTableSlot(state->latest_slot);
         LakeTxnReleaseReadView(state->table);
     }

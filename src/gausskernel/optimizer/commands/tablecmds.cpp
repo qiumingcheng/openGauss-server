@@ -228,11 +228,14 @@
 
 #define INFORMATION_SCHEMA "information_schema"
 
+extern void CheckLakeGvDdl(Relation target);
+
 /* The native inline prototype cannot synchronize persistent ALTER operations.
  * Call with the target relation locked, before any catalog mutation. */
 static void RejectNativeLakeAlter(Relation relation)
 {
     LakeRejectNativePartitionDDL(relation,"ALTER/RENAME/SET SCHEMA");
+    CheckLakeGvDdl(relation);
     if (relation->rd_rel->relkind != RELKIND_FOREIGN_TABLE)
         return;
     ForeignTable* table = GetForeignTable(RelationGetRelid(relation));
@@ -5246,6 +5249,7 @@ void ExecuteTruncateGuts(
 void truncate_check_rel(Relation rel)
 {
     LakeRejectNativePartitionDDL(rel,"TRUNCATE");
+    CheckLakeGvDdl(rel);
     AclResult aclresult;
 
     /* Only allow truncate on regular tables or MOT tables */
@@ -6211,6 +6215,7 @@ static AttrNumber  renameatt_internal(Oid myrelid, const char* oldattname, const
     targetrelation = relation_open(myrelid, AccessExclusiveLock);
     renameatt_check(myrelid, RelationGetForm(targetrelation), recursing);
     LakeRejectNativePartitionDDL(targetrelation,"RENAME COLUMN");
+    CheckLakeGvDdl(targetrelation);
     LakeNativeRenameForeignColumn(targetrelation, oldattname, newattname, recursing, expected_parents);
 
     /*
@@ -7129,9 +7134,10 @@ void RenameRelationInternal(Oid myrelid, const char* newrelname, char* newschema
      * which we will NOT release until end of transaction.
      */
     targetrelation = relation_open(myrelid, AccessExclusiveLock);
-    if(LakeIsNativeForeignRelation(targetrelation))
+    if (LakeIsNativeForeignRelation(targetrelation)) {
+        CheckLakeGvDdl(targetrelation);
         LakeNativeRenameForeignTable(targetrelation,newrelname,newschema);
-    else
+    } else
         RejectNativeLakeAlter(targetrelation);
 
     if (DB_IS_CMPT(A_FORMAT) && targetrelation->rd_rel->relkind == RELKIND_VIEW && 
@@ -8242,6 +8248,9 @@ void AlterTable(Oid relid, LOCKMODE lockmode, AlterTableStmt* stmt)
     void* lakeDropColumn = NULL;
     void* lakeAlterType = NULL;
     if (!stmt->fromCreate) {
+        /* Accepted native foreign-table changes bypass RejectNativeLakeAlter. */
+        if (rel->rd_rel->relkind == RELKIND_FOREIGN_TABLE)
+            CheckLakeGvDdl(rel);
         lakeAddColumn = LakeNativePrepareAddColumn(rel, stmt->cmds);
         if (lakeAddColumn == NULL) lakeNullability = LakeNativePrepareNullability(rel, stmt->cmds);
         if (lakeAddColumn == NULL && lakeNullability == NULL)

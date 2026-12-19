@@ -1682,9 +1682,18 @@ void CreateForeignTable(CreateForeignTableStmt* stmt, Oid relid)
         stmt->options = lappend(stmt->options, defElem);
     }
 
-    /* Add table generic options */
+    /* Persist the actual storage choice. Keep the raw statement intact so
+     * the binding hook can distinguish implicit GV from manual registration. */
+    List* tableOptions = stmt->options;
+    if (strcmp(fdw->fdwname, "og_lake_fdw") == 0 &&
+        getFTOptionValue(tableOptions, "binding_mode") == NULL && getFTOptionValue(tableOptions, "table_id") == NULL) {
+        tableOptions = list_copy(tableOptions);
+        tableOptions = lappend(tableOptions, makeDefElem("binding_mode", (Node*)makeString("gv")));
+        if (getFTOptionValue(tableOptions, "lake_schema") == NULL)
+            tableOptions = lappend(tableOptions, makeDefElem("lake_schema", (Node*)makeString("main")));
+    }
     ftoptions =
-        transformGenericOptions(ForeignTableRelationId, PointerGetDatum(NULL), stmt->options, fdw->fdwvalidator);
+        transformGenericOptions(ForeignTableRelationId, PointerGetDatum(NULL), tableOptions, fdw->fdwvalidator);
 
     // after check location option, remove updatable option for both stmt->options and ftoptions.
     //

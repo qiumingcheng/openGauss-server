@@ -18,6 +18,8 @@
 #include "lake_txn_private.h"
 #include "lake_create_publish.h"
 #include "lake_flush.h"
+#include "lake_gv.h"
+#include "lake_temporal.h"
 #include "lake_rewrite.h"
 #include "lake_index_private.h"
 #include "lake_arrow_builder.h"
@@ -1163,58 +1165,272 @@ static LakePreparedInsert* LakePreparePartitionInsertFiles(LakeTxnTable* table,L
     MemoryContextSwitchTo(caller);return head;
 }
 
-static LakePreparedInsert* LakePrepareInsertFile(LakeTxnTable* table,Snapshot snapshot,MemoryContext parent)
+/* A normal direct INSERT and a frozen GV input use the same file writer.
+ * Only the former materializes its input from the mutable row journal. */
+struct LakeInsertWriter {
+    MemoryContext context;
+    LakeInlineBinding* binding;
+    LakePreparedInsert* file;
+    OgLakeSdkField* fields;
+    LakeArrowBuilder* batch;
+    Datum* values;
+    bool* nulls;
+    int64* lower;
+    int64* upper;
+};
+
+static LakeInsertWriter LakeOpenInsertWriter(LakeInlineBinding* now, Snapshot snapshot,
+    MemoryContext parent, int64 inlineLimit, int batchRows = 512)
 {
-    if(!LakeDirectInsertEligible(table)||table->active_rows==0)return NULL;
-    LakeInlineBinding* now=LakeLoadCommittedInlineBinding(table->binding->relation_oid,snapshot);
-    LakeCheckInsertBinding(table->binding,now);LakeCheckWriteOptions(now,snapshot);
-    int64 inlineLimit=LakeFileInlineLimit(now,snapshot);
-    if(table->active_rows<=inlineLimit)return NULL;
-    if(now->partition.enabled&&now->partition.key_count>0)
-        return LakePreparePartitionInsertFiles(table,now,snapshot,parent,inlineLimit);
-    MemoryContext caller=MemoryContextSwitchTo(parent);
-    LakePreparedInsert* file=(LakePreparedInsert*)palloc0(sizeof(LakePreparedInsert));
-    file->inline_limit=inlineLimit;file->path_key=LakeInsertPathKey(now,snapshot);
-    char* directory=LakePrepareFlushDirectory(now,snapshot);
-    char* uuid=DatumGetCString(DirectFunctionCall1(uuid_out,OidFunctionCall0(F_GEN_RANDOM_UUID)));
-    file->output.relative_path=psprintf("og_lake_insert_%s.parquet",uuid);
-    char* absolute=psprintf("%s/%s",directory,file->output.relative_path);
-    int columns=now->column_count;
-    OgLakeSdkField* fields=(OgLakeSdkField*)palloc0(sizeof(OgLakeSdkField)*columns);
-    file->minima=(char**)palloc0(sizeof(char*)*columns);file->maxima=(char**)palloc0(sizeof(char*)*columns);
-    file->file_minima=file->minima;file->file_maxima=file->maxima;
-    file->has_null=(bool*)palloc0(sizeof(bool)*columns);file->null_counts=(int64*)palloc0(sizeof(int64)*columns);
-    for(int c=0;c<columns;++c){LakeNativeTypeRequireSdk(now->columns[c].type,LakeFileProvider());
-        fields[c]={now->columns[c].column_id,LakeNativeTypeByOid(now->columns[c].type)->sdk_type,1,now->columns[c].name};}
-    /* Neither reserved row_id nor snapshot columns are written. Permanent IDs
-     * and birth remain unknown until a successful catalog claim. */
-    file->output.candidate=LakeFlushOpen(absolute,fields,columns,0,NULL,now);
-    LakeArrowBuilder* batch=LakeArrowBuilderCreate(parent,fields,columns,512,16*1024*1024,LakeFlushTypmods(now,columns));
-    Datum* values=(Datum*)palloc(sizeof(Datum)*columns);bool* nulls=(bool*)palloc(sizeof(bool)*columns);
-    for(LakeTxnRow* row=table->rows;row;row=row->next){
-        if(!LakeTxnRowHasPayload(row)||row->identity->head!=row)continue;
-        CHECK_FOR_INTERRUPTS();
-        if(row->identity->committed_origin)
-            ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("direct INSERT encountered a committed origin")));
-        HeapTuple payload=LakeTxnMaterializeRow(row);
-        LakeGatherHostTuple(table->binding,table->descriptor,payload,values,nulls);
-        LakeFlushAppend(batch,file->output.candidate,values,nulls);++file->rows;
-        for(int c=0;c<columns;++c){
-            if(nulls[c]){file->has_null[c]=true;++file->null_counts[c];continue;}
-            LakeObserveColumnBounds(parent,now->columns[c].type,now->columns[c].typmod,values[c],&file->minima[c],&file->maxima[c]);
+    MemoryContext caller = MemoryContextSwitchTo(parent);
+    LakePreparedInsert* file = (LakePreparedInsert*)palloc0(sizeof(LakePreparedInsert));
+    file->inline_limit = inlineLimit;
+    file->path_key = LakeInsertPathKey(now, snapshot);
+    char* directory = LakePrepareFlushDirectory(now, snapshot);
+    char* uuid = DatumGetCString(DirectFunctionCall1(uuid_out, OidFunctionCall0(F_GEN_RANDOM_UUID)));
+    file->output.relative_path = psprintf("og_lake_insert_%s.parquet", uuid);
+    char* absolute = psprintf("%s/%s", directory, file->output.relative_path);
+    int columns = now->column_count;
+    OgLakeSdkField* fields = (OgLakeSdkField*)palloc0(sizeof(OgLakeSdkField) * columns);
+    file->file_minima = file->minima = (char**)palloc0(sizeof(char*) * columns);
+    file->file_maxima = file->maxima = (char**)palloc0(sizeof(char*) * columns);
+    file->has_null = (bool*)palloc0(sizeof(bool) * columns);
+    file->null_counts = (int64*)palloc0(sizeof(int64) * columns);
+    for (int c = 0; c < columns; ++c) {
+        LakeNativeTypeRequireSdk(now->columns[c].type, LakeFileProvider());
+        fields[c] = {now->columns[c].column_id, LakeNativeTypeByOid(now->columns[c].type)->sdk_type,
+            1, now->columns[c].name};
+    }
+    /* Native row IDs and birth snapshots are allocated only at publication.
+     * A GV row_id is a separate payload column and must be preserved. */
+    file->output.candidate = LakeFlushOpen(absolute, fields, columns, 0, NULL, now);
+    LakeInsertWriter writer = {};
+    writer.context = parent;
+    writer.binding = now;
+    writer.file = file;
+    writer.fields = fields;
+    writer.batch = LakeArrowBuilderCreate(parent, fields, columns, batchRows, 16*1024*1024, LakeFlushTypmods(now, columns));
+    writer.values = (Datum*)palloc(sizeof(Datum) * columns);
+    writer.nulls = (bool*)palloc(sizeof(bool) * columns);
+    writer.lower = (int64*)palloc0(sizeof(int64) * columns);
+    writer.upper = (int64*)palloc0(sizeof(int64) * columns);
+    MemoryContextSwitchTo(caller);
+    return writer;
+}
+
+static void LakeWriteInsertRow(LakeInsertWriter* writer)
+{
+    LakePreparedInsert* file = writer->file;
+    LakeFlushAppend(writer->batch, file->output.candidate, writer->values, writer->nulls);
+    for (int c = 0; c < writer->binding->column_count; ++c) {
+        if (writer->nulls[c]) {
+            file->has_null[c] = true;
+            ++file->null_counts[c];
+            continue;
         }
+        const LakeInlineColumn* col = &writer->binding->columns[c];
+        Datum value = writer->values[c];
+        /* Compare fixed-width integers in their native representation. Avoid
+         * formatting and parsing the running bounds for every input row. */
+        if (col->type == INT2OID || col->type == INT4OID || col->type == INT8OID) {
+            int64 n = col->type == INT2OID ? DatumGetInt16(value) :
+                col->type == INT4OID ? DatumGetInt32(value) : DatumGetInt64(value);
+            if (file->rows == file->null_counts[c] || n < writer->lower[c])
+                writer->lower[c] = n;
+            if (file->rows == file->null_counts[c] || n > writer->upper[c])
+                writer->upper[c] = n;
+        } else {
+            LakeObserveColumnBounds(writer->context, col->type, col->typmod, value, &file->minima[c], &file->maxima[c]);
+        }
+    }
+    ++file->rows;
+}
+
+static LakePreparedInsert* LakeCloseInsertWriter(LakeInsertWriter* writer)
+{
+    MemoryContext caller = MemoryContextSwitchTo(writer->context);
+    LakePreparedInsert* file = writer->file;
+    int columns = writer->binding->column_count;
+    for (int c = 0; c < columns; ++c) {
+        Oid type = writer->binding->columns[c].type;
+        if (file->null_counts[c] != file->rows && (type == INT2OID || type == INT4OID || type == INT8OID)) {
+            file->minima[c] = psprintf("%lld", (long long)writer->lower[c]);
+            file->maxima[c] = psprintf("%lld", (long long)writer->upper[c]);
+        }
+    }
+    LakeArrowBuilderWrite(writer->batch, file->output.candidate->api, file->output.candidate->writer);
+    LakeArrowBuilderDestroy(writer->batch);
+    LakeFinishFileOutput(writer->context, writer->binding, &file->output, writer->fields, columns);
+    if (file->output.candidate->written.num_rows != file->rows)
+        ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("direct INSERT immutable file count differs from survivors")));
+    MemoryContextSwitchTo(caller);
+    return file;
+}
+
+static LakePreparedInsert* LakePrepareInsertFile(LakeTxnTable* table, Snapshot snapshot, MemoryContext parent)
+{
+    if (!LakeDirectInsertEligible(table) || table->active_rows == 0)
+        return NULL;
+    LakeInlineBinding* now = LakeLoadCommittedInlineBinding(table->binding->relation_oid, snapshot);
+    LakeCheckInsertBinding(table->binding, now);
+    LakeCheckWriteOptions(now, snapshot);
+    int64 inlineLimit = LakeFileInlineLimit(now, snapshot);
+    if (table->active_rows <= inlineLimit)
+        return NULL;
+    if (now->partition.enabled && now->partition.key_count > 0)
+        return LakePreparePartitionInsertFiles(table, now, snapshot, parent, inlineLimit);
+    MemoryContext caller = MemoryContextSwitchTo(parent);
+    LakeInsertWriter writer = LakeOpenInsertWriter(now, snapshot, parent, inlineLimit);
+    for (LakeTxnRow* row = table->rows; row; row = row->next) {
+        if (!LakeTxnRowHasPayload(row) || row->identity->head != row)
+            continue;
+        CHECK_FOR_INTERRUPTS();
+        if (row->identity->committed_origin)
+            ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("direct INSERT encountered a committed origin")));
+        HeapTuple payload = LakeTxnMaterializeRow(row);
+        LakeGatherHostTuple(table->binding, table->descriptor, payload, writer.values, writer.nulls);
+        LakeWriteInsertRow(&writer);
         heap_freetuple(payload);
     }
-    if(file->rows!=table->active_rows||file->rows!=LakeNewIdentityCount(table))
-        ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("direct INSERT survivor count changed during preparation")));
-    LakeArrowBuilderWrite(batch,file->output.candidate->api,file->output.candidate->writer);LakeArrowBuilderDestroy(batch);
-    /* Existing finish validator checks immutable footer/field IDs/bytes and
-     * durability. Its table is used solely for the field-schema checks. */
-    LakeFlushOperation validation={};validation.context=parent;validation.table=table;
-    LakeFlushFinish(&validation,&file->output,fields,columns);
-    if(file->output.candidate->written.num_rows!=file->rows)
-        ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("direct INSERT immutable file count differs from survivors")));
-    MemoryContextSwitchTo(caller);return file;
+    if (writer.file->rows != table->active_rows || writer.file->rows != LakeNewIdentityCount(table))
+        ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("direct INSERT survivor count changed during preparation")));
+    MemoryContextSwitchTo(caller);
+    return LakeCloseInsertWriter(&writer);
+}
+
+/* Only an untouched candidate may use this path. A non-empty inline tail
+ * cannot be inferred from file counts, so check the reader too. */
+static void LakeCheckEmptyGvCandidate(LakeTxnTable* table)
+{
+    if (table->binding->file_count != 0)
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+            errmsg("GV candidate differs from saved progress")));
+    int count = table->descriptor->natts;
+    Datum* values = (Datum*)palloc0(sizeof(Datum) * count);
+    bool* nulls = (bool*)palloc0(sizeof(bool) * count);
+    LakeInlineRowIdentity identity = {};
+    LakeInlineReader* reader = LakeInlineReaderOpen(table, GetCurrentCommandId(false));
+    bool found = LakeInlineReaderNext(reader, values, nulls, &identity);
+    LakeInlineReaderClose(reader);
+    if (found)
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+            errmsg("GV candidate differs from saved progress")));
+}
+
+/* The cursor uses the original anti-join and external sort. Only its bounded
+ * fetch and the Arrow batch are resident, regardless of snapshot size. */
+static void LakeWriteGvBatch(LakeInsertWriter* writer, SPITupleTable* rows, uint32 count, int64 rowIdLimit)
+{
+    TupleDesc desc = rows->tupdesc;
+    LakeInlineBinding* binding = writer->binding;
+    if (desc->natts != binding->column_count)
+        ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH), errmsg("GV projection width changed")));
+    for (int i = 0; i < desc->natts; ++i) {
+        const LakeInlineColumn* col = &binding->columns[i];
+        if (desc->attrs[i].attisdropped || desc->attrs[i].atttypid != col->type ||
+            desc->attrs[i].atttypmod != col->typmod || col->output_attnum != i + 1 ||
+            strcmp(NameStr(desc->attrs[i].attname), col->name) != 0)
+            ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH), errmsg("GV projection column changed")));
+    }
+    for (uint32 r = 0; r < count; ++r) {
+        CHECK_FOR_INTERRUPTS();
+        heap_deform_tuple(rows->vals[r], desc, writer->values, writer->nulls);
+        for (int i = 0; i < desc->natts; ++i) {
+            const LakeInlineColumn* col = &binding->columns[i];
+            if (writer->nulls[i] && (col->not_null || i == desc->natts - 1))
+                ereport(ERROR, (errcode(ERRCODE_NOT_NULL_VIOLATION), errmsg("NULL in required GV column")));
+            if (!writer->nulls[i] && LakeNativeTypeIsTemporal(col->type))
+                LakeTemporalValidateDatum(col->type, writer->values[i]);
+        }
+        int64 id = DatumGetInt64(writer->values[desc->natts - 1]);
+        /* The legacy adapter reserves a range for local references. A GV
+         * business view stores an independent bigint sequence as payload. */
+        if (id < 0 || id >= rowIdLimit)
+            ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("invalid GV compaction row_id")));
+        LakeWriteInsertRow(writer);
+    }
+}
+
+/* Negative means no adoption and the SQL caller keeps the general path.
+ * Once an output is started a failure aborts the operation, never retries it
+ * as an INSERT in the same transaction. */
+int64 LakeStageGvInsert(LakeTxnTable* target, const char* query, int64 rowIdLimit)
+{
+    LakeInlineBinding* binding = target->binding;
+    if (!LakeDirectInsertEligible(target) || binding->partition.enabled || target->pending ||
+        binding->column_count != target->descriptor->natts)
+        return -1;
+    Snapshot snapshot = LakeTxnBusinessSnapshot(target);
+    int64 limit = LakeFileInlineLimit(binding, snapshot);
+    /* A cursor fetch copies tuples. Keep a smaller working set if a row
+     * can include detoasted payloads from a previous snapshot. */
+    int batchSize = 512;
+    for (int i = 0; i < target->descriptor->natts; ++i)
+        if (target->descriptor->attrs[i].attlen < 0)
+            batchSize = 32;
+    if (limit >= batchSize)
+        return -1;
+    LakeCheckEmptyGvCandidate(target);
+    if (SPI_connect() != SPI_OK_CONNECT)
+        ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("cannot open GV compaction input")));
+    Portal cursor = SPI_cursor_open_with_args(NULL, query, 0, NULL, NULL, NULL, true, CURSOR_OPT_NO_SCROLL);
+    if (!cursor)
+        ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("cannot plan GV compaction input")));
+    SPI_cursor_fetch(cursor, true, batchSize);
+    SPITupleTable* rows = SPI_tuptable;
+    uint32 count = SPI_processed;
+    int64 result = -1;
+    if (count > limit) {
+        /* Preparing a writer runs nested SPI metadata queries. The cursor
+         * fetch is complete, but its SPI connection remains open. */
+        MemoryContext parent = LakeHostExistingTransactionState()->context;
+        MemoryContext context = AllocSetContextCreate(parent, "GV compacted file", ALLOCSET_DEFAULT_SIZES);
+        LakeFlushOperation* op = (LakeFlushOperation*)MemoryContextAllocZero(context, sizeof(LakeFlushOperation));
+        op->context = context;
+        op->table = target;
+        op->owner_subid = GetCurrentSubTransactionId();
+        LakeInsertWriter writer = {};
+        SPI_push();
+        PG_TRY();
+        {
+            Relation host = heap_open(binding->relation_oid, RowExclusiveLock);
+            LakeTxnCheckModify(target, host, CMD_INSERT);
+            heap_close(host, NoLock);
+            /* Coalesce small cursor fetches before crossing the SDK boundary.
+             * Leave room for variable-width values under the same 16 MiB
+             * budget, even with 16-byte fixed fields on a wide snapshot. */
+            int batchRows = binding->column_count <= 64 ? 4096 : 512;
+            writer = LakeOpenInsertWriter(binding, snapshot, context, limit, batchRows);
+        }
+        PG_CATCH();
+        {
+            SPI_pop();
+            PG_RE_THROW();
+        }
+        PG_END_TRY();
+        SPI_pop();
+        MemoryContext scratch = AllocSetContextCreate(context, "GV input batch", ALLOCSET_DEFAULT_SIZES);
+        while (count != 0) {
+            MemoryContext caller = MemoryContextSwitchTo(scratch);
+            LakeWriteGvBatch(&writer, rows, count, rowIdLimit);
+            MemoryContextSwitchTo(caller);
+            MemoryContextReset(scratch);
+            SPI_freetuptable(rows);
+            SPI_cursor_fetch(cursor, true, batchSize);
+            rows = SPI_tuptable;
+            count = SPI_processed;
+        }
+        MemoryContextDelete(scratch);
+        op->prepared_insert = LakeCloseInsertWriter(&writer);
+        result = op->prepared_insert->rows;
+        LakeTxnAdoptFlush(op);
+    }
+    if (rows)
+        SPI_freetuptable(rows);
+    SPI_cursor_close(cursor);
+    if (SPI_finish() != SPI_OK_FINISH)
+        ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("cannot release GV compaction input")));
+    return result;
 }
 
 static void LakeRegisterInsertFile(LakeTxnTable* table,LakePreparedInsert* file,Snapshot snapshot,
@@ -1298,7 +1514,7 @@ static void LakePublishTable(LakeTxnTable* table, Snapshot snapshot, int64 commi
         LakeMetadataRequireCount(ended,1,"ended inline source versions");
     }
     if(table->active_rows==0) return; /* Standard pure inline DELETE retains stored statistics. */
-    int64 newIdentities=LakeNewIdentityCount(table);
+    int64 newIdentities=insertFile ? LakeInsertFileRows(insertFile) : LakeNewIdentityCount(table);
     char* stats=LakeWriteRelation(binding,"ducklake_table_stats",statsColumns,lengthof(statsColumns));
     char* colStats=LakeWriteRelation(binding,"ducklake_table_column_stats",columnStatsColumns,lengthof(columnStatsColumns));
     Oid tableType=INT8OID; Datum tableArg=Int64GetDatum(LakePermanentTableId(binding));
@@ -1741,11 +1957,17 @@ static LakeTxnTable* LakePreparePublicationSources(LakeTxnTable* journal,LakeInl
  * fresh host snapshot also covers any layout committed while preparation ran.
  * A changed layout requests a new attempt, never SDK I/O inside the claim. */
 static bool LakePublicationSourcesStillLive(LakeTxnTable* prepared,Snapshot snapshot,
-    LakeTxnState* state,int64 claimedSnapshot)
+    LakeTxnState* state,int64 claimedSnapshot, bool stagedCandidate)
 {
     LakeInlineBinding* before=prepared->binding;
     LakeInlineBinding* now=OidIsValid(prepared->native_leaf_partition_oid)?
         LakeNativePartitionPublicationBinding(state,prepared,snapshot,claimedSnapshot):LakeLoadCommittedInlineBinding(before->relation_oid,snapshot);
+    if (stagedCandidate) {
+        /* No origins to remap. Recheck the actual committed descriptor
+         * after winning the claim, including the partition and path root. */
+        LakeCheckInsertBinding(before, now);
+        return now->inline_oid == before->inline_oid && now->file_count == 0;
+    }
     /* The claim can advance the global schema version for this same attempt's
      * pending CREATEs. Compare this existing table's actual columns instead. */
     if(!LakeColumnLayoutsEqual(before,now)||now->read_only||LakePermanentTableId(now)!=LakePermanentTableId(before)||
@@ -1777,6 +1999,24 @@ static void LakePublishInlineChangesImpl(LakeTxnState* state)
     LakeTxnCatalog* catalog=state->catalogs;
     while(catalog!=NULL && (!catalog->active||catalog->server_oid!=state->writable_server)) catalog=catalog->next;
     if(catalog==NULL) ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("native lake write catalog is missing")));
+    /* A streaming compaction owns a single maintenance transaction. Keep the
+     * journal untouched, including on an aborted or retried publication. */
+    LakePreparedInsert* staged = state->flush ? state->flush->prepared_insert : NULL;
+    LakeTxnCatalog singleCatalog;
+    LakeTxnTable singleTable;
+    if (staged != NULL) {
+        LakeTxnTable* view = state->flush->table;
+        LakeTxnRequireActiveTable(view);
+        if (view->catalog != catalog || LakeTxnTableHasChanges(view) || staged->rows <= staged->inline_limit)
+            ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("inconsistent GV compaction publication")));
+        singleTable = *LakeTxnJournalTable(view);
+        singleTable.binding = view->binding;
+        singleTable.active_rows = staged->rows;
+        singleTable.next = NULL;
+        singleCatalog = *catalog;
+        singleCatalog.tables = &singleTable;
+        catalog = &singleCatalog;
+    }
     int tableCount=0, newInlineTableCount=0;
     for(LakeTxnTable* table=catalog->tables;table!=NULL;table=table->next)
         if(table->active && (table->pending!=NULL || LakeTxnTableHasChanges(table))) {
@@ -1792,7 +2032,9 @@ static void LakePublishInlineChangesImpl(LakeTxnState* state)
     MemoryContext caller=CurrentMemoryContext;
     ResourceOwner owner=t_thrd.utils_cxt.CurrentResourceOwner;
     LakePreparedInsert** insertFiles=(LakePreparedInsert**)MemoryContextAllocZero(state->context,sizeof(LakePreparedInsert*)*tableCount);
-    if(LakeDirectInsertVersionEnabled()){
+    if (staged != NULL) {
+        insertFiles[0] = staged;
+    } else if(LakeDirectInsertVersionEnabled()){
         Snapshot prepareSnapshot=GetTransactionSnapshot();
         for(int i=0;i<tableCount;++i)insertFiles[i]=LakePrepareInsertFile(tables[i],prepareSnapshot,state->context);
     }
@@ -1876,10 +2118,19 @@ static void LakePublishInlineChangesImpl(LakeTxnState* state)
                     }
                     continue;
                 }
-                LakeInlineBinding* now=OidIsValid(tables[i]->native_leaf_partition_oid)?
-                    LakeNativePartitionPublicationBinding(state,tables[i],snapshot):
-                    LakeLoadCommittedInlineBinding(tables[i]->binding->relation_oid,snapshot);
                 LakeInlineBinding* old=tables[i]->binding;
+                /* Only the streaming GV candidate owns AccessExclusiveLock
+                 * from its first read through commit. If the catalog has not
+                 * moved, reuse that read for preparation only. Options and
+                 * paths still use the fresh snapshot, and the successful PK
+                 * claim always gets an independent committed binding below. */
+                LakeInlineBinding* now = NULL;
+                if (staged && remapSources && old->snapshot_id == current && old->schema_version == schema)
+                    now = old;
+                else if (OidIsValid(tables[i]->native_leaf_partition_oid))
+                    now = LakeNativePartitionPublicationBinding(state, tables[i], snapshot);
+                else
+                    now = LakeLoadCommittedInlineBinding(old->relation_oid, snapshot);
                 currentBindings[i]=now;
                 if(LakeDirectInsertEligible(tables[i])){
                     int64 nowLimit=LakeFileInlineLimit(now,snapshot);
@@ -1901,9 +2152,13 @@ static void LakePublishInlineChangesImpl(LakeTxnState* state)
                        !LakeColumnDefaultsEqual(&now->columns[c],&old->columns[c]) ||
                        strcmp(now->columns[c].name,old->columns[c].name)!=0)
                         ereport(ERROR,(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),errmsg("native lake write schema changed before publication")));
-                Relation host=heap_open(old->relation_oid,AccessShareLock);
-                LakeValidateInlineWriteTarget(tables[i],host,snapshot);
-                heap_close(host,NoLock);
+                /* An empty, exclusively locked GV candidate has no original
+                 * rows to remap. Validate its fresh write target once below. */
+                if (!staged || !remapSources) {
+                    Relation host=heap_open(old->relation_oid,AccessShareLock);
+                    LakeValidateInlineWriteTarget(tables[i],host,snapshot);
+                    heap_close(host,NoLock);
+                }
             }
             /* Resolve missing physical origins before entering the snapshot
              * PK gate. The scanner is pure committed input, with no own overlay.
@@ -1929,7 +2184,7 @@ static void LakePublishInlineChangesImpl(LakeTxnState* state)
                 Snapshot verify=GetLatestSnapshot();
                 if(!LakeNativePublicationCertificatesStillCurrent(state,certificates,verify))claimed=false;
                 for(int i=0;claimed&&i<tableCount;++i)
-                    if(prepared[i]!=NULL&&!LakePublicationSourcesStillLive(prepared[i],verify,state,current+1)) {
+                    if(prepared[i]!=NULL&&!LakePublicationSourcesStillLive(prepared[i],verify,state,current+1,staged!=NULL)) {
                         /* The else branch removes this PK claim and releases
                          * all attempt locks before fresh committed preparation.
                          * No broad SQLSTATE catch may retry a business conflict. */
@@ -1979,7 +2234,8 @@ static void LakePublishInlineChangesImpl(LakeTxnState* state)
                  * all business writes. It shares this claim and outer TX; no
                  * increment occurs in failed/retried publication attempts. */
                 for(int i=0;i<tableCount;++i) if(LakeTxnTableHasChanges(published[i])) {
-                    int64 fresh=LakeNewIdentityCount(published[i]),ended=LakeTxnIndexCount(published[i]->origin_index);
+                    int64 fresh = insertFiles[i] ? LakeInsertFileRows(insertFiles[i]) : LakeNewIdentityCount(published[i]);
+                    int64 ended = LakeTxnIndexCount(published[i]->origin_index);
                     if(fresh>PG_INT64_MAX-ended) ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),errmsg("lake analysis change count overflow")));
                     LakeAutoAnalyzeNotePublished(published[i]->binding,fresh+ended,ownWrites);
                 }
@@ -2006,7 +2262,12 @@ static void LakePublishInlineChangesImpl(LakeTxnState* state)
                  * table, after definitions/rows/stats/certificates/changes.
                  * Reload map-only bytes: an attempt may inherit a journal
                  * that already includes the independent host-copy charge. */
-                if(ownedSnapshot){
+                /* A staged GV insert with an existing carrier cannot add
+                 * columns, carriers or defaults. Its map was reloaded after
+                 * the successful claim, under the candidate's exclusive lock.
+                 * Retain the final reload whenever the map can have grown. */
+                bool unchangedGvMap = staged && remapSources && OidIsValid(singleTable.binding->inline_oid);
+                if(ownedSnapshot && !unchangedGvMap){
                     LakeAdvancePublicationCid(ownWrites);
                     for(int i=0;i<tableCount;++i)
                         if((LakeTxnTableHasChanges(published[i])||published[i]->pending!=NULL)&&

@@ -779,7 +779,12 @@ void LakeCheckMetadataObjectIdentity(Oid namespaceOid, Oid relationOid, Oid owne
 {
     if(namespaceOid==get_namespace_oid("og_lake_internal",false)) return;
     Relation registry=LakeOpenIdentityMap(owner,AccessShareLock);
-    SysScanDesc scan=systable_beginscan(registry,InvalidOid,false,SnapshotNow,0,NULL);
+    /* LakeOpenIdentityMap verifies the unique primary key on relation_oid
+     * (attribute 2). Keep a fresh identity check even on cached SPI plans. */
+    ScanKeyData key;
+    ScanKeyInit(&key, 2, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(relationOid));
+    Oid primary = RelationGetPrimaryKeyIndex(registry);
+    SysScanDesc scan = systable_beginscan(registry, primary, OidIsValid(primary), SnapshotNow, 1, &key);
     HeapTuple tuple; int matches=0; char* name=get_rel_name(relationOid);
     if(name==NULL)
         ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),errmsg("native lake registered relation disappeared")));

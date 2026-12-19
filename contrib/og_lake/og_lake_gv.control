@@ -1,0 +1,5 @@
+comment = 'Native GV lake catalogue and generation management for og_lake 0.75'
+default_version = '1.1'
+module_pathname = '$libdir/og_lake'
+relocatable = false
+requires = 'og_lake'

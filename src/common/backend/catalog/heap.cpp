@@ -75,6 +75,7 @@
 #include "catalog/storage_xlog.h"
 #include "catalog/storage_gtt.h"
 #include "catalog/pg_subscription_rel.h"
+#include "commands/extension.h"
 #include "commands/matview.h"
 #include "commands/tablecmds.h"
 #include "commands/tablespace.h"
@@ -3702,6 +3703,63 @@ static void MotFdwDropForeignRelation(Relation rel, FdwRoutine* fdwRoutine)
 #endif
 
 /*
+ * The optional GV layout records every live physical relation, including the
+ * row-id allocator, in the OID columns of its private binding. Check after the
+ * DDL target is locked. SnapshotSelf sees the latest committed generation and
+ * our own publication, which must be able to retire the unbound delta pair.
+ * No name-based inference about user tables, no SPI and no user expressions.
+ */
+void CheckLakeGvDdl(Relation target)
+{
+    char kind = target->rd_rel->relkind;
+    if (!IsNormalProcessingMode() || target->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT ||
+        (kind != RELKIND_RELATION && kind != RELKIND_FOREIGN_TABLE && !RELKIND_IS_SEQUENCE(kind)))
+        return;
+
+    Oid ns = get_namespace_oid("og_lake_internal", true);
+    if (!OidIsValid(ns))
+        return;
+    Oid mapId = get_relname_relid("gv_binding", ns);
+    if (!OidIsValid(mapId))
+        return;
+    Oid extension = get_extension_oid("og_lake_gv", true);
+    if (!OidIsValid(extension) || getExtensionOfObject(RelationRelationId, mapId) != extension)
+        return;
+
+    Relation map = try_relation_open(mapId, AccessShareLock);
+    if (map == NULL)
+        return;
+    if (map->rd_rel->relkind != RELKIND_RELATION || RelationIsUstoreFormat(map))
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+            errmsg("invalid GV storage registry")));
+
+    /* The map itself is removed by DROP EXTENSION, including indirect CASCADE.
+     * Its indexes may already have been removed, so use a heap scan here. */
+    Oid targetId = RelationGetRelid(target);
+    TupleDesc desc = RelationGetDescr(map);
+    SysScanDesc scan = systable_beginscan(map, InvalidOid, false, SnapshotSelf, 0, NULL);
+    bool bound = false;
+    HeapTuple tuple;
+    while (!bound && HeapTupleIsValid(tuple = systable_getnext(scan))) {
+        CHECK_FOR_INTERRUPTS();
+        bound = targetId == mapId;
+        for (int i = 0; !bound && i < desc->natts; ++i) {
+            if (desc->attrs[i].attisdropped || desc->attrs[i].atttypid != OIDOID)
+                continue;
+            bool isnull = false;
+            Datum value = heap_getattr(tuple, i + 1, desc, &isnull);
+            bound = !isnull && DatumGetObjectId(value) == targetId;
+        }
+    }
+    systable_endscan(scan);
+    relation_close(map, AccessShareLock);
+    if (bound)
+        ereport(ERROR, (errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
+            errmsg("cannot change or drop \"%s\" while referenced by a GV lake table",
+                RelationGetRelationName(target))));
+}
+
+/*
  * heap_drop_with_catalog	- removes specified relation from catalogs
  *
  * Note that this routine is not responsible for dropping objects that are
@@ -3719,6 +3777,7 @@ void heap_drop_with_catalog(Oid relid)
      */
     rel = relation_open(relid, AccessExclusiveLock);
     LakeRejectNativePartitionDDL(rel,"DROP TABLE");
+    CheckLakeGvDdl(rel);
     if (RelationUsesSpaceType(rel->rd_rel->relpersistence) == SP_TEMP) {
         make_tmptable_cache_key(rel->rd_rel->relfilenode);
     }

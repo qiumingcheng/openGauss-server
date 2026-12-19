@@ -15,6 +15,11 @@
 #include "lake_txn_private.h"
 #include "lake_index_private.h"
 
+extern "C" Datum og_lake_gv_pending_uuid(PG_FUNCTION_ARGS);
+extern "C" Datum og_lake_gv_stage_candidate(PG_FUNCTION_ARGS);
+extern "C" Datum og_lake_gv_prepare_publish(PG_FUNCTION_ARGS);
+extern "C" Datum og_lake_gv_ranges(PG_FUNCTION_ARGS);
+extern "C" Datum og_lake_gv_lock_host(PG_FUNCTION_ARGS);
 extern "C" Datum og_lake_fdw_handler(PG_FUNCTION_ARGS);
 extern "C" Datum og_lake_fdw_validator(PG_FUNCTION_ARGS);
 extern "C" Datum og_lake_file_fdw_handler(PG_FUNCTION_ARGS);
@@ -167,6 +172,11 @@ struct LakeBuiltinEntry {
 PGFunction LakeLookupBuiltinFunction(const char* name)
 {
     static const LakeBuiltinEntry functions[] = {
+        {"og_lake_gv_pending_uuid", og_lake_gv_pending_uuid},
+        {"og_lake_gv_stage_candidate", og_lake_gv_stage_candidate},
+        {"og_lake_gv_prepare_publish", og_lake_gv_prepare_publish},
+        {"og_lake_gv_ranges", og_lake_gv_ranges},
+        {"og_lake_gv_lock_host", og_lake_gv_lock_host},
         {"og_lake_fdw_handler", og_lake_fdw_handler},
         {"og_lake_file_fdw_handler", og_lake_file_fdw_handler},
         {"og_lake_file_fdw_validator", og_lake_file_fdw_validator},
