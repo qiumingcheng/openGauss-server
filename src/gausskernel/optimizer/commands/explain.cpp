@@ -2928,7 +2928,7 @@ static void ExplainNode(
                 bool lakeMerge = false;
 #ifndef ENABLE_MULTIPLE_NODES
                 ResultRelInfo* target = IsA(plan, ModifyTable) ? ((ModifyTableState*)planstate)->resultRelInfo : NULL;
-                lakeMerge = target != NULL && LakeIsNativeForeignRelation(target->ri_RelationDesc);
+                lakeMerge = target != NULL && (LakeIsNativeForeignRelation(target->ri_RelationDesc) || LakeViewWriting(target));
 #endif
                 if (es->analyze) {
                     if (t_thrd.explain_cxt.explain_perf_mode != EXPLAIN_NORMAL && es->planinfo != NULL

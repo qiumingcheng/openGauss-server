@@ -19,14 +19,14 @@ import uuid
 import psycopg2
 
 from native_gv_layout import wait_for_lock
-from native_gv_view import COLUMNS, TURN_OFF, TURN_ON, ViewSuite
+from native_gv_view import ACTIONS, COLUMNS, TURN_OFF, TURN_ON, ViewSuite
 from native_merge_sync import connect, run
 
 
-CASES = ['layout', 'switch', 'prepared', 'observe', 'whole', 'aliases',
+CASES = ['layout', 'switch', 'prepared', 'observe', 'whole', 'aliases', 'duplicate',
          'columns', 'privileges', 'binding', 'cycle', 'freeze', 'versions', 'row_keys',
-         'reverse_wait', 'transaction', 'evolution', 'epq',
-         'joined_epq', 'concurrency', 'guards', 'returning', 'indexes',
+         'reverse_wait', 'merge_wait', 'mixed', 'merge', 'transaction', 'evolution', 'epq',
+         'joined_epq', 'merge_epq', 'concurrency', 'insert_race', 'guards', 'returning', 'indexes',
          'suffix', 'differential', 'publish_guard', 'optional_binding', 'identity_guards', 'unindexed',
          'grant_evolution', 'change_oid', 'ddl_wait']
 
@@ -107,9 +107,10 @@ class AlignedSuite(ViewSuite):
             denied('app cannot allocate private IDs', "SELECT nextval('a_acl_row_id_seq')")
             self.check('Snap SELECT grant permits normal insert',
                        q('INSERT INTO a_acl(id,amount) VALUES(1,10)', app), 'INSERT 0 1')
-            denied('no UPDATE privilege', 'UPDATE a_acl SET amount=0')
+            merge = 'MERGE INTO a_acl t USING (SELECT 2 id,15 amount) s ON t.id=s.id' + ACTIONS
+            denied('MERGE checks unused UPDATE privilege', merge)
             q(f'GRANT UPDATE ON a_acl TO {role}')
-            self.check('second insert', q('INSERT INTO a_acl(id,amount) VALUES(2,15)', app), 'INSERT 0 1')
+            self.check('allowed MERGE', q(merge, app), 'MERGE 1')
             q('PREPARE acl_plan AS UPDATE a_acl SET amount=amount+1 WHERE id=1', app)
             for switch in (TURN_OFF, TURN_ON):
                 q(switch, app)
@@ -498,6 +499,30 @@ class AlignedSuite(ViewSuite):
             self.check('legacy retry succeeds', q('UPDATE a_reverse SET amount=amount+1', old), 'UPDATE 1')
         self.check('no stale update after lock wait', self.rows('a_reverse'), [(1,21,'original')])
         self.check('one marker across both paths', q('SELECT row_id FROM a_reverse_del2'), [(2**32,)])
+
+    def merge_wait(self):
+        q = self.q
+        self.lake('a_merge')
+        self.lake('a_feed')
+        q('INSERT INTO a_merge(id,amount) VALUES(1,10)')
+        q('INSERT INTO a_feed(id,amount) VALUES(1,5)')
+        self.freeze_table('a_merge')
+        self.publish('a_merge', 2)
+        merge = 'MERGE INTO a_merge t USING a_feed s ON t.id=s.id'
+        with self.sessions() as contend:
+            contend('MERGE preserves original GV view source',
+                    'UPDATE a_merge SET amount=30', merge + ACTIONS, None,
+                    observer='UPDATE a_feed SET amount=90', legacy=True, rechecks=1)
+            self.check('old source and latest target', self.rows('a_merge'), [(1,35,None)])
+            contend('MERGE action condition changed',
+                    'UPDATE a_merge SET amount=50', merge +
+                    ' WHEN MATCHED THEN UPDATE SET amount=s.amount WHERE t.amount=35'
+                    ' WHEN NOT MATCHED THEN INSERT(id,amount) VALUES(s.id,s.amount)', 'MERGE 0', legacy=True)
+            contend('MERGE match lost', 'UPDATE a_merge SET id=2', merge + ACTIONS, '40001', legacy=True)
+        self.check('no fallback insert', self.rows('a_merge'), [(2,50,None)])
+        q('INSERT INTO a_feed(id,amount) VALUES(2,3)')
+        self.check('existing plus missing target', q(merge + ACTIONS), 'MERGE 2')
+        self.check('one match and one new row', self.rows('a_merge'), [(1,90,None), (2,53,None)])
 
 
 def main():

@@ -1105,6 +1105,8 @@ bool LakeMergeRecheckFailed(ResultRelInfo* info)
 
 bool LakeMergeRecheckRetry(ResultRelInfo* info, TupleTableSlot** slot)
 {
+    if (LakeViewWriting(info))
+        return LakeViewMergeRetry(info, slot);
     LakeModifyState* state = LakeMergeStateFor(info);
     if (state == NULL || state->retry_slot == NULL)
         return false;
@@ -1116,6 +1118,8 @@ bool LakeMergeRecheckRetry(ResultRelInfo* info, TupleTableSlot** slot)
 
 void LakeMergeRecheckDiscard(ResultRelInfo* info)
 {
+    if (LakeViewWriting(info))
+        return LakeViewMergeDiscard(info);
     LakeModifyState* state = LakeMergeStateFor(info);
     if (state != NULL && state->retry_prepared) {
         LakeReleasePreparedTarget(state);

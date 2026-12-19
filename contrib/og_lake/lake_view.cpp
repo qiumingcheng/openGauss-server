@@ -227,6 +227,7 @@ struct LakeViewState {
     AttrNumber old;
     TupleTableSlot* scanned;
     TupleTableSlot* latest;
+    TupleTableSlot* retry;
     HTAB* written;
     int64 rowid;
     bool prepared;
@@ -311,7 +312,7 @@ uint64 LakeViewRechecks(ResultRelInfo* info)
 }
 
 /* Replace exactly the input above the physical branches. Row marks restore
- * the other side(s) of UPDATE FROM from this candidate, so a lock
+ * the other side(s) of UPDATE FROM or MERGE from this candidate, so a lock
  * wait does not cause a different source row to be selected. */
 static TupleTableSlot* RecheckViewInput(LakeViewState* state, EState* estate, EPQState* epq)
 {
@@ -341,6 +342,13 @@ static TupleTableSlot* RecheckViewInput(LakeViewState* state, EState* estate, EP
     return checked;
 }
 
+static void LostViewMatch()
+{
+    ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+        errmsg("concurrent modification changed the GV view MERGE match"),
+        errhint("Retry the transaction with a fresh snapshot.")));
+}
+
 bool LakeViewRecheck(EState* estate, ResultRelInfo* info, TupleTableSlot** value,
     TupleTableSlot** planSlot, EPQState* epq, ModifyTableState* node)
 {
@@ -351,8 +359,17 @@ bool LakeViewRecheck(EState* estate, ResultRelInfo* info, TupleTableSlot** value
     if (missing || DatumGetInt64(id) < 0)
         InvalidViewPlan("missing nonnegative target row id");
     int64 rowid = DatumGetInt64(id);
-    if (hash_search(state->written, &rowid, HASH_FIND, NULL))
+    if (state->prepared) {
+        if (node->operation != CMD_MERGE || state->rowid != rowid)
+            InvalidViewPlan("rechecked a different target");
+        return true;
+    }
+    if (hash_search(state->written, &rowid, HASH_FIND, NULL)) {
+        if (node->operation == CMD_MERGE)
+            ereport(ERROR, (errcode(ERRCODE_CARDINALITY_VIOLATION),
+                errmsg("MERGE cannot modify the same GV view row twice")));
         return false;
+    }
 
     Datum data = ExecGetJunkAttribute(*planSlot, state->old, &missing);
     if (missing)
@@ -369,10 +386,23 @@ bool LakeViewRecheck(EState* estate, ResultRelInfo* info, TupleTableSlot** value
     MemoryContextSwitchTo(prev);
     bool changed = false;
     if (!LakeViewStoreLockLatest(state->store, rowid, state->scanned, state->latest, &changed)) {
+        if (node->operation == CMD_MERGE)
+            LostViewMatch();
         return false;
     }
     if (changed) {
         TupleTableSlot* checked = RecheckViewInput(state, estate, epq);
+        if (node->operation == CMD_MERGE) {
+            if (TupIsNull(checked))
+                LostViewMatch();
+            Datum next = ExecGetJunkAttribute(checked, state->identity, &missing);
+            if (missing || DatumGetInt64(next) != rowid)
+                LostViewMatch();
+            /* Re-evaluate the matched condition as well as SET. */
+            state->prepared = true;
+            state->retry = checked;
+            return false;
+        }
         if (TupIsNull(checked))
             return false;
         if (node->operation == CMD_UPDATE)
@@ -383,6 +413,23 @@ bool LakeViewRecheck(EState* estate, ResultRelInfo* info, TupleTableSlot** value
     return true;
 }
 
+bool LakeViewMergeRetry(ResultRelInfo* info, TupleTableSlot** checked)
+{
+    LakeViewState* state = (LakeViewState*)info->ri_FdwState;
+    if (!state->retry)
+        return false;
+    *checked = state->retry;
+    state->retry = NULL;
+    return true;
+}
+
+void LakeViewMergeDiscard(ResultRelInfo* info)
+{
+    LakeViewState* state = (LakeViewState*)info->ri_FdwState;
+    state->prepared = false;
+    state->retry = NULL;
+}
+
 TupleTableSlot* LakeViewWrite(ResultRelInfo* info, TupleTableSlot* value, CmdType command)
 {
     LakeViewState* state = (LakeViewState*)info->ri_FdwState;
@@ -391,9 +438,11 @@ TupleTableSlot* LakeViewWrite(ResultRelInfo* info, TupleTableSlot* value, CmdTyp
         LakeViewStoreInsert(state->store, value);
         return value;
     }
-    if (!state->prepared)
+    if (!state->prepared || state->retry)
         InvalidViewPlan("write attempted without a locked and rechecked target");
     LakeViewStoreModify(state->store, state->rowid, value);
+    /* Count successful writes only. A false WHEN or a failed recheck must
+     * not consume this target for a later source in the same statement. */
     (void)hash_search(state->written, &state->rowid, HASH_ENTER, NULL);
     state->prepared = false;
     return command == CMD_DELETE ? state->latest : value;

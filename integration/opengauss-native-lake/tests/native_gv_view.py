@@ -20,13 +20,15 @@ import psycopg2
 from native_gv_layout import wait_for_lock
 from native_merge_sync import Suite, connect, run
 
-CASES = ['basic', 'settings', 'switch', 'prepared', 'whole', 'aliases', 'transaction', 'freeze',
-         'evolution', 'typed', 'wide', 'epq', 'versions', 'joined_epq', 'concurrency',
+CASES = ['basic', 'settings', 'switch', 'prepared', 'whole', 'aliases', 'merge', 'mixed', 'duplicate', 'transaction', 'freeze',
+         'evolution', 'typed', 'wide', 'epq', 'versions', 'joined_epq', 'merge_epq', 'concurrency', 'insert_race',
          'guards', 'acl', 'columns', 'replica', 'ordinary', 'observe',
          'template', 'returning', 'indexes', 'suffix', 'imports', 'differential', 'batch', 'snapshot_batch', 'publish_guard']
 COLUMNS = '(id int, amount int, note text)'
 TURN_ON = 'SET enable_native_lake_dml=on'
 TURN_OFF = 'SET enable_native_lake_dml=off'
+ACTIONS = (' WHEN MATCHED THEN UPDATE SET amount=t.amount+s.amount'
+           ' WHEN NOT MATCHED THEN INSERT (id,amount) VALUES (s.id,s.amount)')
 
 
 class ViewSuite(Suite):
@@ -132,10 +134,13 @@ class ViewSuite(Suite):
         q("INSERT INTO v_switch VALUES (2,20,'native')")
         q('UPDATE v_switch SET amount=amount+1 WHERE id=2')
         q('DELETE FROM v_switch WHERE id=1')
-        self.check('all three native actions bypass legacy trigger', self.calls('v_switch') - before, 0)
+        merge = 'MERGE INTO v_switch t USING (SELECT 2 id,1 amount) s ON t.id=s.id' + ACTIONS
+        q(merge)
+        self.check('all four native actions bypass legacy trigger', self.calls('v_switch') - before, 0)
         q('COMMIT')
         q(TURN_OFF)
-        self.check('legacy can read native rows', self.rows('v_switch'), [(2,21,'native')])
+        self.reject('legacy MERGE remains unsupported', merge, '0A000')
+        self.check('legacy can read native rows', self.rows('v_switch'), [(2,22,'native')])
         self.check('legacy can remove native rows', q('DELETE FROM v_switch WHERE id=2'), 'DELETE 1')
         self.check('legacy removed row', self.rows('v_switch'), [])
         q('BEGIN')
@@ -227,6 +232,105 @@ class ViewSuite(Suite):
                                               '(SELECT id FROM v_source WHERE amount>=200)'), 'DELETE 2')
         self.check('deleted targets only', q('SELECT id FROM v_target ORDER BY 1'),
                    [(1,), (11,), (12,), (13,)])
+
+    def merge(self):
+        q = self.q
+        self.lake('v_merge')
+        self.lake('v_feed')
+        q("INSERT INTO v_merge VALUES(1,10,'a'),(1,10,'a'),(2,20,'b')")
+        q('INSERT INTO v_feed(id,amount) VALUES(1,3),(2,7),(3,11),(4,17)')
+        stmt = ('MERGE INTO v_merge t USING v_feed s ON (t.id=s.id)'
+                ' WHEN MATCHED THEN UPDATE SET amount=t.amount+s.amount WHERE t.amount<20'
+                ' WHEN NOT MATCHED THEN INSERT (id,amount) VALUES(s.id,s.amount) WHERE s.id<4')
+        self.check('one source updates two different targets, one inserted', q(stmt), 'MERGE 3')
+        self.check('failed update condition is not an insertion', self.rows('v_merge'),
+                   [(1,13,'a'), (1,13,'a'), (2,20,'b'), (3,11,None)])
+        self.check('unchanged ids plus one new id', q(f'SELECT _row_id FROM {self.inner("v_merge")} ORDER BY 1'),
+                   [(0,), (1,), (2,), (3,)])
+        q('DELETE FROM v_merge')
+        q('INSERT INTO v_merge VALUES(NULL,NULL,NULL)')
+        self.check('all NULL business columns can match', q(
+            "MERGE INTO v_merge t USING (SELECT 1 id) s ON (t.id IS NULL AND s.id=1) "
+            "WHEN MATCHED THEN UPDATE SET amount=42 WHEN NOT MATCHED THEN INSERT(id) VALUES (s.id)"),
+            'MERGE 1')
+        self.check('NULL row was updated', self.rows('v_merge'), [(None,42,None)])
+        q('DELETE FROM v_merge')
+        q('INSERT INTO v_merge(id,amount) VALUES (9,90)')
+        prefix = 'MERGE INTO v_merge t USING (SELECT 9 id,1 amount) s ON (t.id=s.id) '
+        for action in ('WHEN MATCHED THEN UPDATE SET *', 'WHEN NOT MATCHED THEN INSERT *',
+                       'WHEN NOT MATCHED BY SOURCE THEN DELETE', 'WHEN MATCHED THEN DELETE',
+                       'WHEN MATCHED THEN DO NOTHING'):
+            self.reject('unsupported ' + action, prefix + action, '0A000')
+        self.check('rejections leave target intact', self.rows('v_merge'), [(9,90,None)])
+        q('DELETE FROM v_merge')
+        self.check('two unmatched source rows are two inserts', q(
+            'MERGE INTO v_merge t USING (SELECT 1 id,1 amount UNION ALL SELECT 1,2) s '
+            'ON (t.id=s.id)' + ACTIONS), 'MERGE 2')
+        self.check('new rows have independent ids', q(
+            f'SELECT count(DISTINCT _row_id),sum(amount) FROM {self.inner("v_merge")} WHERE id=1'), [(2,3)])
+
+    def mixed(self):
+        q = self.q
+        self.lake('v_mixed', '(id int, amount int, flag int)')
+        q('INSERT INTO v_mixed VALUES (1,10,1),(3,30,1)')
+        self.freeze_table('v_mixed')
+        self.publish('v_mixed', 2)
+        q('INSERT INTO v_mixed VALUES (2,20,1)')
+        q('CREATE TABLE mixed_feed(id int,amount int,flag int)')
+        q('INSERT INTO mixed_feed VALUES(1,11,1),(2,22,1),(4,40,1)')
+        statement = ('MERGE INTO v_mixed t USING mixed_feed s ON (t.id=s.id)'
+                     ' WHEN MATCHED THEN UPDATE SET amount=s.amount'
+                     ' WHEN NOT MATCHED THEN INSERT(id,amount,flag) VALUES(s.id,s.amount,s.flag)')
+        old = [(1,10,1), (2,20,1), (3,30,1)]
+        new = [(1,11,1), (2,22,1), (3,30,1), (4,40,1)]
+        self.check('mixed initial rows', self.rows('v_mixed'), old)
+        with closing(connect(self.db)) as observer:
+            run(observer, TURN_OFF)
+            q('BEGIN')
+            try:
+                self.check('mixed affected rows', q(statement), 'MERGE 3')
+                self.check('merged private rows', self.rows('v_mixed'), new)
+                self.check('old SELECT sees committed rows only',
+                           q('SELECT * FROM v_mixed ORDER BY id', observer), old)
+                self.check('only snapshot update needs a tombstone', q('SELECT * FROM v_mixed_del2'), [(0,)])
+            finally:
+                q('ROLLBACK')
+            self.check('rolled back rows', self.rows('v_mixed'), old)
+            self.check('no phantom deletes', q('SELECT * FROM v_mixed_del2'), [])
+            self.check('committed merge', q(statement), 'MERGE 3')
+            self.check('legacy session sees committed rows',
+                       q('SELECT * FROM v_mixed ORDER BY id', observer), new)
+        self.check('ids preserved and sequence gap allowed',
+                   q(f'SELECT id,_row_id FROM {self.inner("v_mixed")} ORDER BY id'), [(1,0), (2,2), (3,1), (4,4)])
+        self.freeze_table('v_mixed')
+        self.publish('v_mixed', 3)
+        self.check('merge survives publication', self.rows('v_mixed'), new)
+
+    def duplicate(self):
+        q = self.q
+        self.lake('v_dup')
+        q("INSERT INTO v_dup VALUES (1,10,'one'),(2,20,'two')")
+        q('CREATE TABLE v_dup_feed (id int, amount int)')
+        merge = 'MERGE INTO v_dup t USING v_dup_feed s ON (t.id=s.id)'
+        initial = self.rows('v_dup')
+        q('INSERT INTO v_dup_feed VALUES (1,1),(2,2),(1,3)')
+        self.reject('same target modified twice', merge + ACTIONS, '21000')
+        self.check('base rows restored', self.rows('v_dup'), initial)
+        q('TRUNCATE v_dup_feed')
+        q('INSERT INTO v_dup_feed SELECT i,1 FROM generate_series(1,4096) i')
+        q('INSERT INTO v_dup_feed VALUES (1,5)')
+        self.reject('same target across input blocks', merge + ACTIONS, '21000')
+        self.check('whole statement rolls back', self.rows('v_dup'), initial)
+        for values in ('(1,0),(1,7)', '(1,7),(1,0)'):
+            q('TRUNCATE v_dup_feed')
+            q('INSERT INTO v_dup_feed VALUES ' + values)
+            q('BEGIN')
+            try:
+                self.check('skipped action does not count as a write', q(
+                    merge + ' WHEN MATCHED THEN UPDATE SET amount=s.amount WHERE s.amount>0'), 'MERGE 1')
+                self.check('one real action', self.rows('v_dup'), [(1,7,'one'), (2,20,'two')])
+            finally:
+                q('ROLLBACK')
 
     def transaction(self):
         q = self.q
@@ -473,6 +577,10 @@ class ViewSuite(Suite):
                         ['UPDATE v_version SET amount=amount+9', 'UPDATE v_version SET amount=amount-9'],
                         'UPDATE v_version SET amount=amount+1 WHERE id=1', None, rechecks=1)
             self.check('changed-back values still applied once', self.rows('v_version'), [(1,12,'same')])
+            contend('identical MERGE row still requires recheck', 'UPDATE v_version SET amount=12',
+                    'MERGE INTO v_version t USING (SELECT 1 id,10 amount) s ON t.id=s.id' + ACTIONS,
+                    None, rechecks=1)
+            self.check('MERGE on equal but newer image', self.rows('v_version'), [(1,22,'same')])
 
     def joined_epq(self):
         q = self.q
@@ -494,6 +602,28 @@ class ViewSuite(Suite):
         q('INSERT INTO joined_src VALUES(3,123),(3,123)')
         self.check('UPDATE FROM matches same target once', q(stmt), 'UPDATE 1')
         self.check('duplicate source did not apply twice', self.rows('v_join'), [(1,130,'new'), (3,143,'other')])
+
+    def merge_epq(self):
+        q = self.q
+        self.lake('v_mlock')
+        q("INSERT INTO v_mlock VALUES(1,10,'a'),(2,20,'b')")
+        q('CREATE TABLE source_lock(id int,amount int)')
+        q('INSERT INTO source_lock VALUES(1,100)')
+        merge = 'MERGE INTO v_mlock t USING source_lock s ON (t.id=s.id)'
+        with self.sessions() as contend:
+            contend('MERGE recomputes SET with original source',
+                    'UPDATE v_mlock SET amount=30 WHERE id=1', merge + ACTIONS, 'MERGE 1',
+                    observer='UPDATE source_lock SET amount=200')
+            self.check('changed target and original source', self.rows('v_mlock'), [(1,130,'a'), (2,20,'b')])
+            contend('MERGE action predicate lost', 'UPDATE v_mlock SET amount=40 WHERE id=1',
+                    merge + ' WHEN MATCHED THEN UPDATE SET amount=s.amount WHERE t.amount=130'
+                    ' WHEN NOT MATCHED THEN INSERT(id,amount) VALUES(s.id,s.amount)', 'MERGE 0')
+            self.check('failed predicate never inserts', self.rows('v_mlock'), [(1,40,'a'), (2,20,'b')])
+            contend('MERGE key changed', 'UPDATE v_mlock SET id=3 WHERE id=1', merge + ACTIONS, '40001')
+            self.check('lost match not converted to INSERT', self.rows('v_mlock'), [(2,20,'b'), (3,40,'a')])
+            q('UPDATE source_lock SET id=3')
+            contend('MERGE target deleted', 'DELETE FROM v_mlock WHERE id=3', merge + ACTIONS, '40001')
+            self.check('MERGE delete remains visible', self.rows('v_mlock'), [(2,20,'b')])
 
     def concurrency(self):
         q = self.q
@@ -534,6 +664,23 @@ class ViewSuite(Suite):
         q('UPDATE v_shared SET amount=81 WHERE id=2')
         self.check('post-freeze write landed in new delta', q('SELECT id,amount FROM v_shared_dt2'), [(2,81)])
 
+    def insert_race(self):
+        q = self.q
+        self.lake('v_race')
+        stmt = 'MERGE INTO v_race t USING (SELECT 7 id,10 amount) s ON t.id=s.id' + ACTIONS
+        with closing(connect(self.db)) as a, closing(connect(self.db)) as b:
+            for conn in (a, b):
+                run(conn, 'SET statement_timeout=10000')
+                run(conn, TURN_ON)
+                run(conn, 'BEGIN')
+                self.check('no unique business key, both transactions insert', q(stmt, conn), 'MERGE 1')
+                self.check('own insert only', q('SELECT count(*) FROM v_race', conn), [(1,)])
+            self.check('no uncommitted result visible to observer', self.rows('v_race'), [])
+            run(a, 'COMMIT')
+            run(b, 'COMMIT')
+        self.check('distinct sequence IDs do not enforce business uniqueness',
+                   q(f'SELECT id,amount,_row_id FROM {self.inner("v_race")} ORDER BY _row_id'), [(7,10,0), (7,10,1)])
+
     def guards(self):
         q = self.q
         self.lake('v_guard')
@@ -556,6 +703,8 @@ class ViewSuite(Suite):
         q("INSERT INTO lake_catalog._file_staging VALUES ('v_guard','public','importA',1)")
         self.reject('active import protected', 'UPDATE v_guard SET amount=101 WHERE id=1', '55000')
         self.reject('import delete protected', 'DELETE FROM v_guard WHERE id=1', '55000')
+        self.reject('merge cannot bypass import guard',
+                    'MERGE INTO v_guard t USING (SELECT 1 id,12 amount) s ON t.id=s.id' + ACTIONS, '55000')
         self.check('range upper bound is exclusive', q('UPDATE v_guard SET amount=21 WHERE id=2'), 'UPDATE 1')
         q("DELETE FROM lake_catalog._file_staging WHERE table_name='v_guard'")
         q("""INSERT INTO lake_catalog._row_range_facts VALUES
@@ -618,10 +767,10 @@ class ViewSuite(Suite):
                 reject_for_role(statement, statement)
             q(f'GRANT INSERT ON v_acl TO {role}')
             q('INSERT INTO v_acl(id,amount) VALUES(1,10)', app)
-            reject_for_role('no UPDATE privilege', 'UPDATE v_acl SET amount=0')
+            merge = 'MERGE INTO v_acl t USING (SELECT 2 id,30 amount) s ON t.id=s.id' + ACTIONS
+            reject_for_role('unused update action still requires UPDATE', merge)
             q(f'GRANT UPDATE,DELETE ON v_acl TO {role}')
-            self.check('read and write granted on view alone',
-                       q('INSERT INTO v_acl(id,amount) VALUES(2,30)', app), 'INSERT 0 1')
+            self.check('read and write granted on view alone', q(merge, app), 'MERGE 1')
             q('PREPARE acl_cached AS UPDATE v_acl SET amount=amount+1 WHERE id=1', app)
             self.check('cached update first use', q('EXECUTE acl_cached', app), 'UPDATE 1')
             q(f'REVOKE UPDATE ON v_acl FROM {role}')
@@ -699,6 +848,11 @@ class ViewSuite(Suite):
           'FOR EACH ROW EXECUTE PROCEDURE echo_user_dml()')
         q('INSERT INTO user_v VALUES (1,20)')
         self.check('look-alike trigger keeps user logic', q('SELECT * FROM user_v'), [(1,120)])
+        self.reject('ordinary view is not a lake MERGE target',
+                    'MERGE INTO user_v t USING (SELECT 1 id,1 amount) s ON (t.id=s.id)' + ACTIONS, '0A000')
+        self.check('ordinary table MERGE', q('MERGE INTO user_base t USING (SELECT 1 id,1 amount) s '
+                                              'ON (t.id=s.id)' + ACTIONS), 'MERGE 1')
+        self.check('ordinary rows intact', q('SELECT * FROM user_base'), [(1,121)])
         # The optional view extension and switch cannot replace either FDW layout.
         q('CREATE FOREIGN TABLE fdw_default (id int,amount int) SERVER lake_srv')
         q("CREATE FOREIGN TABLE fdw_unified (id int,amount int) SERVER lake_srv "
@@ -756,6 +910,7 @@ class ViewSuite(Suite):
             for statement in (
                     "INSERT INTO v_plan VALUES (1,11,'target')",
                     "UPDATE v_plan SET amount=amount+1 WHERE id=1",
+                    "MERGE INTO v_plan t USING (SELECT 1 id,1 amount) s ON (t.id=s.id)" + ACTIONS,
                     "DELETE FROM v_plan WHERE id=1"):
                 op = statement.split()[0]
                 dry = self.plan(statement)
@@ -784,6 +939,8 @@ class ViewSuite(Suite):
         self.check('one system write on fallback', self.calls('v_plan') - count, 1)
         self.check('user trigger no duplicate writes', self.rows('v_plan'), [(2,None,None)])
         q('COMMIT')
+        self.reject('MERGE has no equivalent trigger fallback', 'MERGE INTO v_plan t '
+                    'USING (SELECT 2 id,10 amount) s ON t.id=s.id' + ACTIONS, '0A000')
         q('RESET track_functions')
 
     def returning(self):
@@ -1122,6 +1279,13 @@ class ViewSuite(Suite):
         if n <= 10000:
             self.check('rollback releases logical locks', q(locked), [(0,)])
         self.check('bulk rollback', q('SELECT count(*),sum(amount)::bigint FROM v_batch'), [(n,n*(n+1)//2)])
+        q(f'CREATE TABLE batch_src AS SELECT i AS id,i*2 AS amount FROM generate_series(1,{n*2}) i')
+        q('ANALYZE batch_src')
+        measure('merge', 'MERGE INTO v_batch t USING batch_src s ON t.id=s.id' + ACTIONS, f'MERGE {2*n}')
+        self.check('bulk merge result', q(f"""
+            SELECT count(*),count(DISTINCT _row_id),
+                   count(*) FILTER (WHERE amount<>CASE WHEN id<={n} THEN 3*id ELSE 2*id END)
+              FROM {self.inner('v_batch')}"""), [(n*2,n*2,0)])
 
 
 def main():

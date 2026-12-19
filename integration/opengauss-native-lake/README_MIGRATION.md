@@ -349,10 +349,14 @@ INSERT INTO public.gv_orders VALUES (1,10,'a'),(2,20,'b');
 EXPLAIN (VERBOSE, COSTS OFF) UPDATE public.gv_orders SET amount=amount+1 WHERE id=1;
 UPDATE public.gv_orders SET amount=amount+1 WHERE id=1;
 DELETE FROM public.gv_orders WHERE id=2;
+MERGE INTO public.gv_orders t
+USING (SELECT 1 AS id, 3 AS inc UNION ALL SELECT 3, 7) s ON (t.id=s.id)
+WHEN MATCHED THEN UPDATE SET amount=t.amount+s.inc
+WHEN NOT MATCHED THEN INSERT(id,amount) VALUES(s.id,s.inc);
 SELECT id,amount FROM public.gv_orders ORDER BY id;
 ```
 
-预期只返回 `(1,11)`。详细写计划显示 `Lake View Write: Native`。加上 `ANALYZE` 会真正执行写操作，并显示 `Lake View Rechecks`。如仅需试验，可以用事务包住语句再回滚。序列取号可能留下间隔。
+预期返回 `(1,14)` 和 `(3,7)`。详细写计划显示 `Lake View Write: Native`。加上 `ANALYZE` 会真正执行写操作，并显示 `Lake View Rechecks`。如仅需试验，可以用事务包住语句再回滚。序列取号可能留下间隔。
 
 ### 本地视图布局
 
@@ -367,12 +371,13 @@ SELECT id,amount FROM public.gv_orders ORDER BY id;
 前两种布局使用同一个扩展函数模拟三个系统触发器。正常和冻结状态按同一套规则生成两个视图。写计划只对目标视图的副本增加隐藏行号，公开视图仍承担业务权限检查。执行前核验 UUID、命名空间、属主、列映射、物理对象依赖、代次和删除条件。两视图各自绑定实际的数据源，无须依赖公开视图引用内部视图。原有 SELECT 和写入语句的只读来源不增加隐藏列。
 
 - 旧路和原生路径使用相同的事务级行锁。锁键使用行号低 32 位，实际找行和重检使用完整 64 位行号。相差 2³² 的行可能相互等待。序列须保持正步长、NO CYCLE 和 CACHE 1。
-- 推荐为 Delta 保留行号索引。普通索引探测发现重复可见行号会终止语句。缺索引时，UPDATE 和 DELETE 需要将无索引表的锁升级到 `ShareRowExclusiveLock` 并持有至事务结束。按需为每个快照建立行号与物理位置的临时映射，合计受 `work_mem` 限制。并发冲突可能返回 `40001`，映射空间不足报 `54000`。纯 INSERT 不建映射，缺少行号索引时首次取号会检查一次活动 Delta。
+- 推荐为 Delta 保留行号索引。普通索引探测发现重复可见行号会终止语句。缺索引时，UPDATE、DELETE 和 MERGE 需要将无索引表的锁升级到 `ShareRowExclusiveLock` 并持有至事务结束。按需为每个快照建立行号与物理位置的临时映射，合计受 `work_mem` 限制。并发冲突可能返回 `40001`，映射空间不足报 `54000`。纯 INSERT 不建映射，缺少行号索引时首次取号会检查一次活动 Delta。
 - 新布局允许 Snap 的只读授权。禁止直接写入内部表，禁止给业务角色开放行号序列或内部视图。加列保留公开视图的授权和 OID，并重建内部视图。另有回归用例模拟两个视图都换 OID 的情况。
 
 ### 使用限制
 
-- `enable_native_lake_dml` 是会话级参数，默认关闭。开启后，只有通过身份和布局校验的业务视图才由 ModifyTable 写入。开关变化时使缓存计划失效。关闭后，INSERT、UPDATE、DELETE 沿用本地模拟的系统触发器。旧触发器无法区分业务值完全相同的多行时会拒绝修改。
+- `enable_native_lake_dml` 是会话级参数，默认关闭。开启后，只有通过身份和布局校验的业务视图才由 ModifyTable 写入。开关变化时使缓存计划失效。关闭后，INSERT、UPDATE、DELETE 沿用本地模拟的系统触发器，双层视图上的 MERGE 不再可用。旧触发器无法区分业务值完全相同的多行时会拒绝修改。
+- 首期 MERGE 每类分支最多一条，支持匹配更新、未匹配插入及动作条件。同一目标被重复修改报 `21000`。并发导致原匹配丢失时报 `40001`，需要重试事务。原生外表支持的星号、BY SOURCE、多 WHEN、DELETE 和 DO NOTHING 未扩展到此视图入口。
 - 用 `lake_catalog.freeze_view_table`、`publish_view_table` 和 `add_view_column` 复测换代和加列。物理后缀来自当前代次与冻结状态。逻辑快照号独立管理。新布局可以省略本地 `summary.relation_oid`，如果存在则须与视图依赖一致。大批更新或删除会持有每行一把事务级逻辑锁，应在目标环境按同时在途的行数验证共享锁容量。
 - 管理员可查询 `lake_catalog.gv_view_settings` 核对参数是否存在、当前值、默认值及生效范围。未接入的 GV 参数显示为不可用。`gv_view_indexes` 用于核对模拟的索引目录，`gv_view_snapshot_indexes` 显示本地真实文件索引状态。两者都不改变优化器选路。
 - 大批量发布应在自动提交下单独执行 `SELECT lake_catalog.publish_view_table('gv_orders'::regclass)`。先用 `freeze_view_table` 冻结数据。满足直写条件时使用现有流式文件写入器。显式事务或不满足直写条件的类型会走原有事务写入路径，受 64 MiB 写集限制。内部函数 `gv_view_stage` 不供单独调用。

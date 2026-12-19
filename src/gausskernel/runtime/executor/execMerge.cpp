@@ -26,6 +26,7 @@
 
 #include "access/tableam.h"
 #include "access/og_lake.h"
+#include "access/lake_view.h"
 #include "executor/executor.h"
 #include "executor/node/nodeModifyTable.h"
 #include "executor/exec/execMerge.h"
@@ -122,7 +123,7 @@ void ExecMerge(ModifyTableState* mtstate, EState* estate, TupleTableSlot* slot, 
      */
     datum = ExecGetJunkAttribute(slot, junkfilter->jf_junkAttNo, &isNull);
 
-    if (foreign_target) {
+    if (foreign_target || LakeViewWriting(resultRelInfo)) {
         /* FDWs identify a matched row with a non-NULL identity junk value.
          * The actual locator is consumed by ExecForeignUpdate/Delete through
          * planSlot, so the heap tupleid remains NULL. */
