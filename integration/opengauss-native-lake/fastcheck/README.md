@@ -157,6 +157,25 @@ directory. For tests using a managed local instance, an invocation can set
 `timeout` in seconds. If a driver already manages its own instance, omit
 `profile` and use the driver's published ownership and admission rules.
 
+`native_vector_scalar_fusion` compares an inline-only lake table and a lake table
+with two indexed Parquet files plus unflushed rows against an exact heap. It checks
+L2, inner product and cosine, inspects execution counters for PRE, IN and POST, and
+compares exact, automatic and disabled modes. Joined fixtures include duplicate
+dimension keys, distant matches, two dimensions, LEFT/RIGHT joins, EXISTS and
+NOT EXISTS with an empty, duplicate, nullable or oversized set of business keys.
+The receipt records candidate counts at two probe budgets and the paths chosen by
+AUTO for unfiltered, broad and narrow queries. The driver also checks SMALLINT
+predicates, NULLs, prepared parameters,
+private and committed DML, and SQLSTATE `0A000` for unavailable forced modes.
+Run against a local SQL 0.75 instance with the Arrow provider installed and a role
+allowed to create databases and roles. For standalone
+FastCheck, use `argv: ["--data-parent", "{out}", "--output", "{out}/result.json"]`
+and `result: "{out}/result.json"`. On CPU-PQ builds, add `--pq` to verify scoring
+on a real product-quantized Parquet segment. With psycopg2 installed, add
+`--mvcc` to check READ COMMITTED cursor snapshots across a concurrent commit.
+Failed runs record the names of their private database, owner and data directory
+in the receipt for diagnosis.
+
 The full standalone case attempts all configured jobs and writes a receipt
 for each. Jobs without an invocation or a true passing native result fail
 the group, and are listed as blocked or failed in `standalone.json`. For

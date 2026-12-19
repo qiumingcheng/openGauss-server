@@ -2,6 +2,7 @@
 #define OG_LAKE_FILE_READER_H
 #include "lake_inline_private.h"
 #include "access/skey.h"
+#include "nodes/bitmapset.h"
 struct LakeScalarFileSources;
 struct LakeFileReader;
 extern const char* LakeFileReaderObjectVersion(const LakeFileReader*,int fileIndex);
@@ -65,8 +66,14 @@ extern void LakeFileVisitDeletes(LakeDataFile* file,LakeSdkHandles* handles,
 typedef void (*LakeScalarKeyVisitor)(int64 fileId,int64 position,Datum key,bool isnull,void* argument);
 extern void LakeFileVisitScalarKeys(LakeInlineBinding* binding,int fileIndex,AttrNumber column,
     const char* objectVersion,LakeScalarKeyVisitor visitor,void* argument,bool metadataPrebound=false);
+/* Prepared native SQL predicate. The row accessor supplies only fixed-width
+ * numeric Datums; NULL and UNKNOWN remain distinct until the root qualifies. */
+struct LakeAnnPredicate;
+typedef Datum (*LakeAnnScalarValue)(void*, AttrNumber, bool*);
+extern LakeAnnPredicate* LakeAnnPreparePredicate(LakeInlineBinding*, const LakeAnnScalarExpr*);
+extern bool LakeAnnQualifies(const LakeAnnPredicate*, LakeAnnScalarValue, void*);
 extern bool LakeFileReadAnnScalarMask(LakeInlineBinding*,int fileIndex,const char* objectVersion,
-    const LakeAnnScalarExpr*,LakeAnnFileMask*,MemoryContext,bool metadataPrebound=false);
+    const LakeAnnScalarExpr*,LakeAnnFileMask*,MemoryContext,bool metadataPrebound=false,const Bitmapset* candidates=NULL);
 /* Complete physical vector input, including future/deleted versions. Only the
  * vector and needed hidden identities are decoded. Callback borrows its row
  * and Datum until return; the row scratch context resets after every input. */
@@ -83,6 +90,8 @@ extern Datum LakeFileDecodeValue(const ArrowArray* array,const ArrowSchema* sche
     int64 row,Oid type,Size* binaryRowBytes=NULL,int32 typmod=-1);
 extern OgLakeSdkBatch* LakeFileCheckArrowBatch(OgLakeSdkBatch* batch,int columns);
 extern char* LakeFileObjectVersion(LakeInlineBinding* binding,int fileIndex);
+struct LakeAnnFilterCounts;
+extern LakeAnnFilterCounts LakeFileReaderFileFilterCounts(const LakeFileReader*);
 extern int64 LakeFileReaderAnnCandidateRows(const LakeFileReader*);
 extern void LakeFileReaderSetProjected(LakeFileReader* reader,const bool* projected,int count);
 extern int LakeFileReaderFillVectorBatch(LakeFileReader* reader,VectorBatch* batch,

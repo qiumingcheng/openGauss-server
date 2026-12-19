@@ -1,5 +1,6 @@
 /* Native TableAM reader. There is no SPI business-data scan or DuckDB call. */
 #include "postgres.h"
+#include "optimizer/subselect.h"
 #include "lake_version.h"
 #include "lake_column_layout.h"
 #include "lake_inline_sources.h"
@@ -87,6 +88,8 @@ struct LakeInlineScanState {
     bool ann_used;
     LakeAnnScalarExpr* ann_filter;
     List* ann_filter_metadata;
+    int ann_filter_mode;
+    bool ann_complete_join;
     MemoryContext ann_filter_context;
     int ann_filter_leaf_count;
     LakeAnnFilterLeafState ann_filter_leaves[LAKE_ANN_SCALAR_MAX_LEAVES];
@@ -637,7 +640,7 @@ static void LakeAnnCheckFilterShape(Node* encoded,bool expressions,int depth,int
         for(int i=1;i<6;++i)if(!list_nth(tree,i)||!IsA(list_nth(tree,i),Integer))
             ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake ANN scalar filter value")));
         Node* rhs=(Node*)list_nth(tree,6);
-        if(!rhs||(expressions?(!IsA(rhs,Const)&&!IsA(rhs,Param)):!IsA(rhs,Integer)))
+        if(!rhs||(expressions?(!IsA(rhs,Const)&&!IsA(rhs,Param)&&!IsA(rhs,Var)&&!IsA(rhs,SubLink)):!IsA(rhs,Integer)))
             ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake ANN scalar filter RHS")));
         return;
     }
@@ -651,24 +654,32 @@ static void LakeAnnCheckFilterShape(Node* encoded,bool expressions,int depth,int
     foreach(cell,children)LakeAnnCheckFilterShape((Node*)lfirst(cell),expressions,depth+1,nodes,leaves);
 }
 
-static List* LakeAnnSerializeFilter(List* tree,List** expressions)
+static List* LakeAnnSerializeFilter(PlannerInfo* root,List* tree,List** expressions)
 {
     int kind=intVal(linitial(tree));
     if(kind==LAKE_ANN_SCALAR_LEAF){
         List* result=NIL;
         for(int i=0;i<6;++i)result=lappend(result,copyObject(list_nth(tree,i)));
         result=lappend(result,makeInteger(list_length(*expressions)));
-        *expressions=lappend(*expressions,copyObject(list_nth(tree,6)));
+        Node* rhs=(Node*)copyObject(list_nth(tree,6));
+        if(IsA(rhs,SubLink)){
+            /* Build the uncorrelated key-set InitPlan only for a chosen path. */
+            rhs=SS_process_sublinks(root,rhs,false);
+            if(!IsA(rhs,Param)||((Param*)rhs)->paramkind!=PARAM_EXEC)
+                elog(ERROR,"unexpected correlated lake ANN membership plan");
+        }
+        *expressions=lappend(*expressions,rhs);
         return result;
     }
     List* children=NIL;ListCell* cell=NULL;
-    foreach(cell,(List*)lsecond(tree))children=lappend(children,LakeAnnSerializeFilter((List*)lfirst(cell),expressions));
+    foreach(cell,(List*)lsecond(tree))children=lappend(children,LakeAnnSerializeFilter(root,(List*)lfirst(cell),expressions));
     return list_make2(makeInteger(kind),children);
 }
 
 static ForeignScan* LakeInlineGetForeignPlan(PlannerInfo* root, RelOptInfo* baserel, Oid relationOid,
     ForeignPath* path, List* tlist, List* clauses, Plan*)
 {
+    LakeCheckAnnFilterPath(root,baserel,path);
     Expr* locator = NULL;
     ListCell* cell = NULL;
     foreach(cell, tlist) {
@@ -703,7 +714,7 @@ static ForeignScan* LakeInlineGetForeignPlan(PlannerInfo* root, RelOptInfo* base
         strcmp(strVal(linitial(path->fdw_private)),"lake_smp_v1")==0;
     if(path->fdw_private!=NIL&&!smpPath) {
         int count=list_length(path->fdw_private);
-        if(count!=7&&count!=8&&count!=9)
+        if(count<7||count>11)
             ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake inline index path")));
         /* The executor and SMP workers still receive the original UUID layout.
          * Display data travels with estimates, never through executable expressions. */
@@ -713,10 +724,12 @@ static ForeignScan* LakeInlineGetForeignPlan(PlannerInfo* root, RelOptInfo* base
         for(int i=1;i<6;++i)indexData=lappend(indexData,copyObject(list_nth(path->fdw_private,i)));
         expressions=list_make1(copyObject(list_nth(path->fdw_private,6)));
         if(count>=8)indexData=lappend(indexData,copyObject(list_nth(path->fdw_private,7)));
-        if(count==9){
+        if(count>=9){
             List* filter=(List*)list_nth(path->fdw_private,8);int nodes=0,leaves=0;
-            LakeAnnCheckFilterShape((Node*)filter,true,1,&nodes,&leaves);
-            indexData=lappend(indexData,LakeAnnSerializeFilter(filter,&expressions));
+            if(filter!=NIL)LakeAnnCheckFilterShape((Node*)filter,true,1,&nodes,&leaves);
+            indexData=lappend(indexData,filter?LakeAnnSerializeFilter(root,filter,&expressions):NIL);
+            if(count>=10)indexData=lappend(indexData,copyObject(list_nth(path->fdw_private,9)));
+            if(count==11)indexData=lappend(indexData,copyObject(list_nth(path->fdw_private,10)));
         }
     } else {
         auto* estimate = (LakeInlineEstimate*)baserel->fdw_private;
@@ -738,16 +751,29 @@ static List* LakeInlinePlanIndex(ForeignScan* plan)
     (void)LakeInlinePlanEstimates(plan);
     List* data=(List*)list_nth(plan->fdw_private,4);
     if(data==NIL)return NIL;
-    if(!IsA(data,List)||(list_length(data)!=6&&list_length(data)!=7&&list_length(data)!=8)||!IsA(linitial(data),String))
+    if(!IsA(data,List)||(list_length(data)<6||list_length(data)>10)||!IsA(linitial(data),String))
         ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake inline index plan")));
     for(int i=1;i<Min(7,list_length(data));++i)if(!IsA(list_nth(data,i),Integer))
         ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake inline index plan value")));
     int mode=intVal(list_nth(data,5));bool ann=mode>=11&&mode<=13;
-    if((ann&&((list_length(data)!=7&&list_length(data)!=8)||intVal(list_nth(data,6))<1||intVal(list_nth(data,6))>1000))||
+    if((ann&&((list_length(data)<7||list_length(data)>10)||intVal(list_nth(data,6))<1||intVal(list_nth(data,6))>1000))||
         (!ann&&list_length(data)!=6))
         ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake ANN candidate limit")));
-    if(list_length(data)==8){int nodes=0,leaves=0;
-        LakeAnnCheckFilterShape((Node*)list_nth(data,7),false,1,&nodes,&leaves);
+    if(list_length(data)>=8){int nodes=0,leaves=0;
+        int filterMode=DISKANN_FILTER_PRE;
+        if(list_length(data)>=9){
+            Node* modeNode=(Node*)list_nth(data,8);
+            if(!modeNode||!IsA(modeNode,Integer)||intVal(modeNode)<DISKANN_FILTER_PRE||intVal(modeNode)>DISKANN_FILTER_POST)
+                ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake vector filter mode")));
+            filterMode=intVal(modeNode);
+        }
+        if(list_length(data)==10){
+            Node* complete=(Node*)list_nth(data,9);
+            if(filterMode!=DISKANN_FILTER_POST||!complete||!IsA(complete,Integer)||intVal(complete)!=1)
+                ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake ANN join completion flag")));
+        }
+        Node* tree=(Node*)list_nth(data,7);
+        if(tree||filterMode!=DISKANN_FILTER_POST)LakeAnnCheckFilterShape(tree,false,1,&nodes,&leaves);
     }
     return data;
 }
@@ -771,7 +797,8 @@ static LakeAnnScalarExpr* LakeAnnInitFilter(ForeignScanState* node,LakeInlineSca
     Oid type=(Oid)intVal(lfourth(tree));leaf->null_mode=intVal(list_nth(tree,4));int array=intVal(list_nth(tree,5));
     int rhsIndex=intVal(list_nth(tree,6));ForeignScan* plan=(ForeignScan*)node->ss.ps.plan;
     if(rhsIndex!=index+1||rhsIndex>=list_length(plan->fdw_exprs)||array<0||array>1||leaf->null_mode<0||leaf->null_mode>2||
-        result->leaf.column<1||result->leaf.column>state->binding->column_count||type==INT2OID||!LakeScalarIndexedType(type)||
+        result->leaf.column<1||result->leaf.column>state->binding->column_count||(type==INT2OID&&state->ann_filter_mode==DISKANN_FILTER_AUTO)||
+        !LakeScalarIndexedType(type)||
         state->binding->columns[result->leaf.column-1].type!=type)
         ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake ANN scalar filter binding")));
     Expr* rhs=(Expr*)list_nth(plan->fdw_exprs,rhsIndex);leaf->array=array!=0;
@@ -784,7 +811,7 @@ static LakeAnnScalarExpr* LakeAnnInitFilter(ForeignScanState* node,LakeInlineSca
     }else{
         Oid op=leaf->operator_oid,function=get_opcode(op);int strategy=get_op_opfamily_strategy(op,LakeScalarFamily(type));Oid leftType,familyRight;
         if(!OidIsValid(op)||op>=FirstNormalObjectId||!OidIsValid(function)||function>=FirstNormalObjectId||!func_strict(function)||
-            !LakeScalarArgumentType(type,rightType)||strategy<1||strategy>5||(leaf->array&&strategy!=BTEqualStrategyNumber))
+            !LakeAnnScalarArgumentType(type,rightType)||strategy<1||strategy>5||(leaf->array&&strategy!=BTEqualStrategyNumber))
             ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake ANN scalar comparison")));
         get_op_opfamily_properties(op,LakeScalarFamily(type),false,&strategy,&leftType,&familyRight);
         if(leftType!=type||familyRight!=rightType)
@@ -841,18 +868,19 @@ static void LakeInlineIndexRescan(ForeignScanState* node,LakeInlineScanState* st
                 MemoryContextReset(state->ann_filter_context);state->ann_filter=NULL;MemoryContextSwitchTo(state->ann_filter_context);
                 int leafIndex=0;state->ann_filter=LakeAnnRebuildFilter(state,state->ann_filter_metadata,&leafIndex);
                 Assert(leafIndex==state->ann_filter_leaf_count);LakeAnnRefreshFilter(node,state);
+                state->ann_filter->filter_mode=state->ann_filter_mode;
             }
             bool absent=false;Datum value=ExecEvalExprSwitchContext(state->inline_key,node->ss.ps.ps_ExprContext,&absent,NULL);
-            bool available=!state->stream_scan&&!state->ann_filter&&u_sess->attr.attr_sql.enable_lake_ann&&OidIsValid(state->inline_index_oid)&&
+            bool available=!state->ann_complete_join&&!state->stream_scan&&(!state->ann_filter||state->ann_filter_mode!=DISKANN_FILTER_AUTO)&&u_sess->attr.attr_sql.enable_lake_ann&&OidIsValid(state->inline_index_oid)&&
                 LakeInlineAnnAvailable(state->binding,strVal(linitial(LakeInlinePlanIndex((ForeignScan*)node->ss.ps.plan))),
                     state->inline_index_oid,state->inline_column,state->ann_metric,LakeTxnBusinessSnapshot(state->transaction_table));
             state->ann_used=LakeInlineReaderUseAnn(state->reader,available?state->inline_index_oid:InvalidOid,
-                state->inline_column,state->ann_metric,value,absent);
+                state->inline_column,state->ann_metric,value,absent,state->ann_filter,state->ann_limit);
             if(state->partition_prune!=NULL&&state->last_partition_skipped!=NULL)
                 LakeInlineReaderApplyFilePruning(state->reader,state->last_partition_skipped,state->binding->file_count);
             bool hasResidualQual=((ForeignScan*)node->ss.ps.plan)->scan.plan.qual!=NIL;
             LakeInlineReaderUseFileAnn(state->reader,strVal(linitial(LakeInlinePlanIndex((ForeignScan*)node->ss.ps.plan))),
-                state->inline_column,state->ann_metric,value,absent,u_sess->attr.attr_sql.enable_lake_ann,state->ann_limit,
+                state->inline_column,state->ann_metric,value,absent,!state->ann_complete_join&&u_sess->attr.attr_sql.enable_lake_ann,state->ann_limit,
                 state->ann_filter,LakeStreamWorkerAnnSources(state->stream_worker),hasResidualQual);
         }PG_CATCH();{MemoryContextSwitchTo(previous);PG_RE_THROW();}PG_END_TRY();
         MemoryContextSwitchTo(previous);return;
@@ -1017,7 +1045,7 @@ static void LakeInlineBeginImpl(ForeignScanState* node, int eflags)
         LakeStreamWorkerReady(state->stream_worker);
         List* indexData=LakeInlinePlanIndex(plan);
         if(indexData!=NIL) {
-            if(list_length(plan->fdw_exprs)<1||(list_length(indexData)!=8&&list_length(plan->fdw_exprs)!=1))
+            if(list_length(plan->fdw_exprs)<1||(list_length(indexData)<8&&list_length(plan->fdw_exprs)!=1))
                 ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid lake inline index argument")));
             state->inline_index_oid=(Oid)intVal(lsecond(indexData));
             state->inline_column=intVal(lthird(indexData));
@@ -1077,7 +1105,9 @@ static void LakeInlineBeginImpl(ForeignScanState* node, int eflags)
                 state->inline_index_oid=InvalidOid;
             if(!streamScan&&!state->ann_metric&&LakeHasIndexRootVersion())state->scalar_uuid=pstrdup(strVal(linitial(indexData)));
             state->inline_key=ExecInitExpr(argument,&node->ss.ps);
-            if(list_length(indexData)==8){
+            state->ann_complete_join=list_length(indexData)==10;
+            if(list_length(indexData)>=9)state->ann_filter_mode=intVal(list_nth(indexData,8));
+            if(list_length(indexData)>=8&&list_nth(indexData,7)!=NULL){
                 state->ann_filter_metadata=(List*)list_nth(indexData,7);
                 state->ann_filter_context=AllocSetContextCreate(estate->es_query_cxt,"Lake ANN scalar parameters",ALLOCSET_DEFAULT_SIZES);
                 MemoryContext caller=MemoryContextSwitchTo(state->ann_filter_context);
@@ -1615,7 +1645,8 @@ bool LakeGetExplainScanInfo(ForeignScanState* node, LakeExplainScanInfo* info)
     List* estimates = (List*)lfourth(scan->fdw_private);
     info->method = "Lake Seq Scan";
     info->filter = scan->scan.plan.qual;
-    if (index == NIL)
+    /* A complete join input is deliberately not pruned by the ANN graph. */
+    if (index == NIL || list_length(index) == 10)
         return true;
 
     if (list_length(estimates) == 11) {
@@ -1712,7 +1743,7 @@ void LakeExplainSources(ForeignScanState* node, ExplainState* es, List* costs, L
     LakeSourceEstimate delta, files;
     if (!LakeSourceEstimates(costs, plan->plan_rows, &delta, &files))
         return;
-    Oid oid = index != NIL ? (Oid)intVal(lsecond(index)) : InvalidOid;
+    Oid oid = index != NIL && list_length(index) != 10 ? (Oid)intVal(lsecond(index)) : InvalidOid;
     const char* deltaPath = !delta.present ? "None" : OidIsValid(oid) ?
         LakeExplainIndexPath(LakeInlineAccessLabel(oid, true), name) : "Seq Scan";
     LakeSourceStats totals = {};
@@ -1751,15 +1782,27 @@ static void LakeExplainPlanDetails(ForeignScanState* node, ExplainState* explain
     ExplainPropertyText("Lake Batch Delivery",vectorPlan?"native VecForeignScan / owned scalar VectorBatch":"row ForeignScan",explain);
     ExplainPropertyText("Planned Inline Access",LakeInlineAccessLabel(indexPlan==NIL?InvalidOid:(Oid)intVal(lsecond(indexPlan))),explain);
     bool annPlan=indexPlan!=NIL&&intVal(list_nth(indexPlan,5))>=11;
-    if(annPlan)ExplainPropertyText("ANN Semantics","approximate inline/file candidates; uncovered/private exact scan; native distance rerank",explain);
-    if(annPlan&&list_length(indexPlan)==8){
+    if(annPlan)ExplainPropertyText("ANN Semantics",list_length(indexPlan)==10?
+        "complete visible lake input; join qualification and global SQL distance rerank":
+        "approximate inline/file candidates; uncovered/private exact scan; native distance rerank",explain);
+    if(annPlan&&list_length(indexPlan)>=9){
+        int mode=intVal(list_nth(indexPlan,8));
+        if(list_length(indexPlan)!=10)
+            ExplainPropertyInteger("Lake ANN Candidate Beam",
+                (int)LakeAnnFilterBeam((uint32)intVal(list_nth(indexPlan,6)),u_sess->datavec_ctx.diskann_probes),explain);
+        ExplainPropertyText("Lake Vector Filter Mode",mode==DISKANN_FILTER_PRE?"pre":mode==DISKANN_FILTER_IN?"in":"post",explain);
+        ExplainPropertyText("ANN Scalar Filter",mode==DISKANN_FILTER_PRE?"materialize qualifying physical positions before graph search":
+            mode==DISKANN_FILTER_IN?"evaluate source scalar values during graph search":
+            list_length(indexPlan)==10?"complete lake input; host join qualifies rows before global Top-K":
+            list_nth(indexPlan,7)?"qualify candidates after graph search":"qualify complete input in host join",explain);
+    }else if(annPlan&&list_length(indexPlan)==8){
         List* filter=(List*)list_nth(indexPlan,7);
         bool single=intVal(linitial(filter))==LAKE_ANN_SCALAR_LEAF;
         ExplainPropertyText("ANN Scalar Filter",single?
             "native scalar column scan to physical-position mask; rejected nodes remain navigable; inline complete scan":
             "native scalar boolean tree to physical-position mask; SQL three-valued logic; rejected nodes remain navigable; inline complete scan",explain);
     }
-    ExplainPropertyText("Planned File Access",annPlan?"DiskANN Parquet candidates with coverage validation":indexPlan!=NIL&&LakeHasIndexRootVersion()?
+    ExplainPropertyText("Planned File Access",list_length(indexPlan)==10?"complete lake files for join qualification":annPlan?"DiskANN Parquet candidates with coverage validation":indexPlan!=NIL&&LakeHasIndexRootVersion()?
         "scalar Parquet candidates with coverage validation":"complete SDK scan",explain);
     ExplainPropertyText("Cost Model",node->ss.ps.plan->dop>1?
         "maximum worker cost plus thread startup, Delta on worker 0, native planner units":
@@ -1852,13 +1895,20 @@ static void LakeInlineExplain(ForeignScanState* node, ExplainState* explain)
     List* index = LakeInlinePlanIndex(scan);
     List* estimates = (List*)lfourth(scan->fdw_private);
     bool details = explain->verbose || explain->format != EXPLAIN_FORMAT_TEXT;
-    bool plannedIndex = index != NIL;
-    if (plannedIndex && list_length(estimates) == 11) {
-        List* display = (List*)list_nth(estimates, 10);
-        int covered = intVal(lsecond(display));
-        int total = intVal(lthird(display));
-        if (covered < total)
-            ExplainPropertyText("Planned File Coverage", psprintf("%d of %d", covered, total), explain);
+    bool plannedIndex = index != NIL && list_length(index) != 10;
+    if (plannedIndex) {
+        if (list_length(index) == 9) {
+            int mode = intVal(list_nth(index, 8));
+            ExplainPropertyText("Filter Mode", mode == DISKANN_FILTER_PRE ? "Pre-Filter" :
+                mode == DISKANN_FILTER_IN ? "In-Filter" : "Post-Filter", explain);
+        }
+        if (list_length(estimates) == 11) {
+            List* display = (List*)list_nth(estimates, 10);
+            int covered = intVal(lsecond(display));
+            int total = intVal(lthird(display));
+            if (covered < total)
+                ExplainPropertyText("Planned File Coverage", psprintf("%d of %d", covered, total), explain);
+        }
     }
     LakeInlineScanState* state = (LakeInlineScanState*)node->fdw_state;
     if (explain->verbose && list_length(estimates) == 11) {
@@ -1899,6 +1949,14 @@ static void LakeInlineExplain(ForeignScanState* node, ExplainState* explain)
             ExplainPropertyLong("Lake Vector Rescans",(long)state->vector_rescans,explain);
             ExplainPropertyInteger("Lake Vector Row Capacity",BatchMaxSize,explain);
             ExplainPropertyInteger("Lake Vector Payload Capacity",LAKE_VECTOR_PAYLOAD_BYTES,explain);
+        }
+        if(state->ann_filter_mode){
+            LakeAnnFilterCounts counts=LakeInlineReaderFileFilterCounts(state->reader);
+            ExplainPropertyLong("Lake File PRE Source Positions",(long)counts.pre_rows,explain);
+            ExplainPropertyLong("Lake File IN Graph Probes",(long)counts.in_probes,explain);
+            ExplainPropertyLong("Lake File POST Shortlist Positions",(long)counts.post_rows,explain);
+            ExplainPropertyLong("Lake Inline Graph Candidate Probes",(long)LakeInlineReaderGraphProbes(state->reader),explain);
+            ExplainPropertyInteger("Lake Inline Graph Complete Scans",LakeInlineReaderGraphCompletions(state->reader),explain);
         }
         if(list_length(estimates)>=10&&intVal(list_nth(estimates,9))>0)
             ExplainPropertyInteger("Planner Unknown Graph Files",intVal(list_nth(estimates,9)),explain);

@@ -78,7 +78,8 @@ extern void LakeCostScalar(LakeCostLedger*,bool bitmap,double selectivity,double
 /* Reranking and file materialization may visit different numbers of candidates. */
 struct LakeFileAnnCost {
     uint32 emit_limit, search_beam, minimum;
-    int dimension, scalar_leaves;
+    int dimension, scalar_leaves, mode;
+    double selectivity;
 };
 extern void LakeCostAnn(LakeCostLedger*, const LakeFileAnnCost&);
 extern LakeCostResult LakeCostFinish(const LakeCostLedger*,int dop=1,

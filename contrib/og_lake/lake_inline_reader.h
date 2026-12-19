@@ -38,7 +38,7 @@ extern bool LakeInlineReaderNext(LakeInlineReader* reader, Datum* values,
 extern void LakeInlineReaderUseIndex(LakeInlineReader* reader, Oid indexOid,
     AttrNumber column, const ScanKeyData* key);
 extern bool LakeInlineReaderUseAnn(LakeInlineReader* reader, Oid indexOid,
-    AttrNumber column, int metric, Datum query, bool isnull);
+    AttrNumber column, int metric, Datum query, bool isnull, const LakeAnnScalarExpr* filter, uint32 minimum);
 extern void LakeInlineReaderUseFileScalar(LakeInlineReader* reader,const char* indexUuid,
     AttrNumber column,const ScanKeyData* key,const LakeScalarFileSources* sources=NULL);
 extern int LakeInlineReaderScalarFiles(const LakeInlineReader* reader);
@@ -60,5 +60,9 @@ extern int LakeInlineReaderFillVectorBatch(LakeInlineReader* reader, VectorBatch
     bool* needFallback, bool* eos);
 extern BlockNumber LakeInlinePhysicalPages(const LakeInlineBinding* binding);
 extern void LakeInstallAnalyzeCallbacks(FdwRoutine* routine);
+extern uint64 LakeInlineReaderGraphProbes(const LakeInlineReader*);
+extern uint32 LakeInlineReaderGraphCompletions(const LakeInlineReader*);
+struct LakeAnnFilterCounts;
+extern LakeAnnFilterCounts LakeInlineReaderFileFilterCounts(const LakeInlineReader*);
 extern int64 LakeInlineReaderAnnCandidateRows(const LakeInlineReader*);
 #endif

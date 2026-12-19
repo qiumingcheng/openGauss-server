@@ -27,7 +27,7 @@ struct LakeAnnFileStorage {
     bool pq_failed;
 
     bool Admitted(const OgLakeAnnAddress& address)
-    {return !mask||(address.row_position>=0&&address.row_position<=INT_MAX&&bms_is_member((int)address.row_position,mask->positions));}
+    {return !mask||(address.row_position>=0&&address.row_position<=INT_MAX&&LakeAnnFileAdmits(mask,(int)address.row_position));}
 
     const OgLakeAnnNode* Read(BlockNumber id)
     {

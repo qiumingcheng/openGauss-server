@@ -48,6 +48,7 @@ bool DiskAnnIndexUsesDeferredDelete(Relation index);
 /* Executor requests complete candidate batches before publishing sorted rows. */
 bool diskann_advance_ordered_batch(struct IndexScanDescData* scan);
 bool diskann_orderby_vector_matches(struct IndexScanDescData* scan, Datum value);
+bool diskann_query_key_matches(Datum value, Datum key, bool normalized);
 void diskann_set_query_filter(struct IndexScanDescData* scan, const DiskAnnFilterSpec* filter);
 void diskann_clear_query_filter(struct IndexScanDescData* scan);
 bool diskann_current_query_member(struct IndexScanDescData* scan, DiskAnnQueryMember* member);

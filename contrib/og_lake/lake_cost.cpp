@@ -1,6 +1,7 @@
 #include "postgres.h"
 #include "lake_cost.h"
 #include "lake_scalar_format.h"
+#include "access/datavec/diskannqueryfilter.h"
 #include "lake_inline_private.h"
 #include "lake_inline_sources.h"
 #include "utils/memutils.h"
@@ -199,6 +200,7 @@ static constexpr double LAKE_PQ_OPEN_COST_PAGES = 32.0;
 void LakeCostAnn(LakeCostLedger* ledger, const LakeFileAnnCost& ann)
 {
     double dim = Max(1, ann.dimension);
+    double sel = std::isfinite(ann.selectivity) ? Max(0.0, Min(1.0, ann.selectivity)) : 1.0;
     for (int f = 0; f < ledger->files; ++f) {
         auto* source = &ledger->source[f];
         if (!source->covered || !source->ann_admissible) {
@@ -222,13 +224,25 @@ void LakeCostAnn(LakeCostLedger* ledger, const LakeFileAnnCost& ann)
         double prepare = lookup + traverse + rerank;
         double hits = Min(rows, (double)ann.emit_limit);
         if (ann.scalar_leaves > 0) {
-            /* A scalar mask reads the whole file before graph search. */
+            /* All three modes open the scalar column stream. PRE forms a
+             * whole-file mask, IN probes loaded columns as it visits nodes,
+             * POST evaluates only the unfiltered shortlist. */
             double leaves = ann.scalar_leaves;
             double scalarShare = Min(1.0, leaves * 8.0 / Max(8.0, ledger->projected_width));
-            prepare += source->full_io * scalarShare + (rows + rows) * leaves * op;
+            double checks = rows;
+            if (ann.mode == DISKANN_FILTER_POST) {
+                checks = Min(rows, (double)ann.search_beam);
+                hits = Min(hits, checks * sel);
+            } else {
+                if (ann.mode == DISKANN_FILTER_IN)
+                    checks = Min(rows, hops);
+                hits = Min(hits, rows * sel);
+            }
+            prepare += source->full_io * scalarShare + (rows + checks) * leaves * op;
         }
-        /* Underfill retains the attempted search and the full-file fallback. */
-        if (hits < ann.minimum) {
+        /* Underfill retains the attempted search AND the full-file fallback.
+         * Zero surviving PRE positions can be proven by a complete mask. */
+        if (hits < ann.minimum && !(hits == 0 && ann.scalar_leaves && ann.mode == DISKANN_FILTER_PRE)) {
             source->prepare = LakeCostSum(source->fixed, prepare);
             source->covered = false;
             source->access = LAKE_COST_FULL;
