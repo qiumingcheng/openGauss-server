@@ -774,10 +774,10 @@ LakeTxnTable* LakeTxnReadStatementTable(Oid relationOid,Snapshot snapshot)
     return LakeTxnCreateStatementView(root, relationOid, snapshot, opened && LakeGvHost(relationOid));
 }
 
-/* The caller holds the generation lock and has verified the snapshot
- * relation's identity, owner and schema. A bound historical snapshot is
- * never interchangeable with this committed, immutable GV snapshot. */
-LakeTxnTable* LakeTxnReadGvSnapshot(Oid relationOid, Snapshot snapshot)
+/* Maintenance and GV physical reads need the current table. OpenRoot
+ * rejects historical bindings. Reuse only metadata loaded just now under
+ * this exact snapshot, never metadata from an earlier RC command. */
+LakeTxnTable* LakeTxnReadCurrentTable(Oid relationOid, Snapshot snapshot)
 {
     bool opened = false;
     LakeTxnTable* root = LakeTxnOpenRoot(relationOid, snapshot, &opened);
@@ -964,9 +964,11 @@ static void LakeTxnCaptureFirstModify(LakeTxnState* state,LakeTxnTable* view,Rel
     PG_TRY();
     {
         MemoryContextSwitchTo(context);
-        /* Reload exactly the already-registered statement snapshot once, in
-         * root-owned storage. Never attach view-owned arrays to the journal. */
-        LakeInlineBinding* binding=LakeLoadInlineBinding(RelationGetRelid(host),view->statement_snapshot);
+        /* A freshly opened current view already points to the root-owned
+         * binding for this snapshot. Older RC roots must still reload and
+         * may never retain pointers into the view's memory context. */
+        LakeInlineBinding* binding = view->binding == root->binding ? root->binding :
+            LakeLoadInlineBinding(RelationGetRelid(host), view->statement_snapshot);
         const LakeInlineBinding* expected=view->binding;
         if(!LakeColumnLayoutsEqual(binding,expected)||!binding->inline_sources_loaded||binding->read_only||
            !LakeSameIdentity(binding->identity,expected->identity)||binding->server_oid!=expected->server_oid||
@@ -1350,7 +1352,13 @@ static void LakeTxnPublishAtPreCommit(void* pointer)
         state->phase=LAKE_TXN_PUBLISHING;LakePublishFileRewrite(state);state->phase=LAKE_TXN_CATALOG_READY;return;
     }
     if(state->flush!=NULL){
-        state->phase=LAKE_TXN_PUBLISHING;LakePublishInlineFlush(state);state->phase=LAKE_TXN_CATALOG_READY;return;
+        state->phase = LAKE_TXN_PUBLISHING;
+        if (state->flush->prepared_insert)
+            LakePublishInlineChanges(state);
+        else
+            LakePublishInlineFlush(state);
+        state->phase = LAKE_TXN_CATALOG_READY;
+        return;
     }
     bool hasRows = false;
     for (LakeTxnCatalog* catalog = state->catalogs; catalog != NULL; catalog = catalog->next)

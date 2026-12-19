@@ -682,7 +682,7 @@ def main():
     s = GvSuite(args)
     s.result.update(status='fail', waits={}, rows=args.rows, gv_script=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
     try:
-        s.q('CREATE EXTENSION og_lake_gv')
+        s.q('CREATE EXTENSION IF NOT EXISTS og_lake_gv')
         s.execute()
         s.result['status'] = 'pass'
     except Exception as error:

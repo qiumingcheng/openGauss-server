@@ -17,6 +17,7 @@
 #include "access/tableam.h"
 #include "access/og_lake.h"
 #include "access/transam.h"
+#include "access/xact.h"
 #include "catalog/dependency.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
@@ -28,6 +29,9 @@
 #include "commands/extension.h"
 #include "commands/sequence.h"
 #include "executor/executor.h"
+#include "executor/spi.h"
+#include "commands/sec_rls_cmds.h"
+#include "utils/sec_rls_utils.h"
 #include "foreign/foreign.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
@@ -40,8 +44,12 @@
 #include "utils/snapmgr.h"
 #include "utils/hsearch.h"
 
+extern "C" Datum og_lake_gv_pending_uuid(PG_FUNCTION_ARGS);
+extern "C" Datum og_lake_gv_stage_candidate(PG_FUNCTION_ARGS);
 extern "C" Datum og_lake_gv_prepare_publish(PG_FUNCTION_ARGS);
 PG_FUNCTION_INFO_V1(og_lake_gv_prepare_publish);
+PG_FUNCTION_INFO_V1(og_lake_gv_pending_uuid);
+PG_FUNCTION_INFO_V1(og_lake_gv_stage_candidate);
 extern "C" Datum og_lake_gv_lock_host(PG_FUNCTION_ARGS);
 PG_FUNCTION_INFO_V1(og_lake_gv_lock_host);
 
@@ -63,6 +71,22 @@ bool LakeGvHost(Oid relid)
             return strcmp(defGetString(option), "gv") == 0;
     }
     return false;
+}
+
+/* An OID alone is not proof of a pending lake object. Only this
+ * transaction's active, writable GV host can supply a pre-commit UUID. */
+Datum og_lake_gv_pending_uuid(PG_FUNCTION_ARGS)
+{
+    LakeInlineRequireAdministrator();
+    Oid oid = PG_GETARG_OID(0);
+    LakeTxnTable* table = LakeTxnFindCreatedTable(oid);
+    if (table == NULL)
+        PG_RETURN_NULL();
+    LakeInlineBinding* b = table->binding;
+    if (b->identity.kind != LAKE_TABLE_LOCAL || b->relation_oid != oid || b->read_only ||
+        !LakeGvHost(oid) || GetForeignTable(oid)->serverid != b->server_oid || !b->table_uuid)
+        GvInvalid("unexpected pending host");
+    PG_RETURN_TEXT_P(cstring_to_text(b->table_uuid));
 }
 
 void LakeGvRejectUnsupported(Oid relid, const char* op)
@@ -423,7 +447,7 @@ LakeGvState* LakeGvOpen(LakeTxnTable* table, bool writing, CommandId cid)
     heap_close(host, AccessShareLock);
     /* The first snapshot is empty by construction. */
     if (!writing && generation > 1) {
-        gv->fileTable = LakeTxnReadGvSnapshot(RelationGetRelid(gv->snap), gv->snapshot);
+        gv->fileTable = LakeTxnReadCurrentTable(RelationGetRelid(gv->snap), gv->snapshot);
         gv->fileReader = LakeInlineReaderOpen(gv->fileTable, cid);
     }
     gv->values = (Datum*)palloc0(sizeof(Datum)*(gv->natts+1));
@@ -752,4 +776,130 @@ void LakeGvModify(LakeGvState* gv, const LakeRowLocator* locator, TupleTableSlot
     heap_freetuple(deletion);
     if (slot)
         GvWrite(gv, slot, id, NULL);
+}
+
+/* Even when invoked directly by the administrator the helper must not
+ * commit a candidate without the corresponding progress marker. */
+static void GvRecordCandidate(Oid host, Oid candidate, int64 generation, int64 rows, const char* delta)
+{
+    Oid types[] = {OIDOID, OIDOID, INT8OID, INT8OID};
+    Datum args[] = {ObjectIdGetDatum(host), ObjectIdGetDatum(candidate),
+        Int64GetDatum(generation), Int64GetDatum(rows)};
+    const char* deltaRows = generation == 1 ? "$4" : psprintf("(SELECT count(*) FROM ONLY %s)", delta);
+    char* sql = psprintf("UPDATE lake_catalog.flush_state s SET delta_rows=%s, stage='compact', stage_seq=2, "
+        "stage_detail=json_build_object('rows',$4,'direct_file',true)::text::jsonb, updated_at=clock_timestamp() "
+        "FROM og_lake_internal.gv_binding b JOIN lake_catalog.table_info t ON t.id=b.table_id "
+        "WHERE b.host_oid=$1 AND b.candidate_oid=$2 AND b.generation=$3+1 AND NOT t.read_only "
+        "AND t.current_snapshot_id=$3 AND s.namespace=t.namespace AND s.table_name=t.table_name "
+        "AND s.stage='freeze' AND s.snapshot_id=$3 AND s.flush_status='running'", deltaRows);
+    if (SPI_connect() != SPI_OK_CONNECT)
+        GvInvalid("could not open progress update");
+    if (SPI_execute_with_args(sql, 4, types, args, NULL, false, 0, NULL) != SPI_OK_UPDATE || SPI_processed != 1)
+        GvInvalid("compaction stage changed");
+    if (SPI_finish() != SPI_OK_FINISH)
+        GvInvalid("could not finish progress update");
+}
+
+/* Build only from the frozen sources recorded by this host. In particular
+ * never scan the business host: it also exposes the next generation. */
+static int64 GvStageCandidate(Oid hostOid)
+{
+    GvLockMaintenance(hostOid, ShareUpdateExclusiveLock);
+    if (!LakeGvHost(hostOid))
+        GvInvalid("compaction requires a registered host");
+    if (IsTransactionBlock() || IsSubTransaction() || !LakeTxnStreamReadEligible())
+        return -1;
+    LakeRequireAccessPolicy();
+    LakeCheckMaskingAdmission();
+    Relation host = heap_open(hostOid, AccessShareLock);
+    Relation map = GvInternal(get_namespace_oid("og_lake_internal", false), "gv_binding", GetUserId());
+    Snapshot snapshot = GetActiveSnapshot();
+    HeapTuple b = GvMap(map, hostOid, snapshot);
+    Oid targetOid = DatumGetObjectId(GvAttr(map, b, "candidate_oid", OIDOID));
+    Oid snapOid = DatumGetObjectId(GvAttr(map, b, "snap_oid", OIDOID));
+    Oid deltaOid = DatumGetObjectId(GvAttr(map, b, "frozen_oid", OIDOID));
+    Oid deleteOid = DatumGetObjectId(GvAttr(map, b, "frozen_delete_oid", OIDOID));
+    int64 generation = GvSnapshotNumber(map, b);
+    heap_freetuple(b);
+    heap_close(map, AccessShareLock);
+
+    LakeGvState gv = {};
+    gv.owner = GetUserId();
+    gv.ns = RelationGetNamespace(host);
+    gv.natts = RelationGetDescr(host)->natts;
+    gv.snapshot = snapshot;
+    Relation target = GvOpenRelation(&gv, targetOid, RELKIND_FOREIGN_TABLE, AccessExclusiveLock);
+    Relation snap = GvOpenRelation(&gv, snapOid, RELKIND_FOREIGN_TABLE, AccessShareLock);
+    Oid server = GetForeignTable(hostOid)->serverid;
+    if (!LakeTrustedForeignServer(server) || !LakeIsNativeForeignRelation(target) || !LakeIsNativeForeignRelation(snap) ||
+        targetOid == snapOid || LakeGvHost(targetOid) || LakeGvHost(snapOid) ||
+        GetForeignTable(targetOid)->serverid != server || GetForeignTable(snapOid)->serverid != server)
+        GvInvalid("unexpected compaction relation");
+    /* A maintenance session could have committed candidate rows while we
+     * waited for AccessExclusiveLock. Pin a new RC snapshot for the empty
+     * check. The frozen input generation still uses the statement snapshot. */
+    Snapshot lockedSnapshot = RegisterSnapshot(GetLatestSnapshot());
+    LakeTxnTable* candidate = LakeTxnReadCurrentTable(targetOid, lockedSnapshot);
+    UnregisterSnapshot(lockedSnapshot);
+    LakeTxnTable layout = {};
+    layout.descriptor = RelationGetDescr(host);
+    gv.table = &layout;
+    GvCheckColumns(&gv, target, false);
+    GvCheckColumns(&gv, snap, false);
+    GvHeap delta = GvOpenHeap(&gv, deltaOid, false, false);
+    GvHeap deleted = GvOpenHeap(&gv, deleteOid, true, false);
+
+    Relation sources[] = {target, snap, delta.rel, deleted.rel};
+    const char* suffixes[] = {"snap", "snap", "dt", "del"};
+    for (unsigned i = 0; i < lengthof(sources); ++i) {
+        Relation rel = sources[i];
+        /* Match the SQL generation_object check using the already locked
+         * relations. The candidate belongs to the next generation. */
+        char* expected = psprintf("%s_%s" INT64_FORMAT, RelationGetRelationName(host),
+            suffixes[i], generation + (i == 0));
+        if (strcmp(RelationGetRelationName(rel), expected) != 0)
+            GvInvalid("generation object does not match its binding");
+        if (RelationHasRlspolicy(RelationGetRelid(rel)) || RelationEnableRowSecurity(rel) || RelationForceRowSecurity(rel))
+            GvInvalid("row security is not supported on physical GV tables");
+    }
+    const char* ns = get_namespace_name(gv.ns);
+    const char* dt = quote_qualified_identifier(ns, RelationGetRelationName(delta.rel));
+    const char* del = quote_qualified_identifier(ns, RelationGetRelationName(deleted.rel));
+    const char* old = quote_qualified_identifier(ns, RelationGetRelationName(snap));
+    /* Generation one has no files by construction, just as in LakeGvOpen. */
+    char* query = generation == 1 ? psprintf("SELECT * FROM ONLY %s ORDER BY row_id", dt) :
+        psprintf("SELECT s.* FROM ONLY %s s WHERE NOT EXISTS "
+                 "(SELECT 1 FROM ONLY %s d WHERE s.row_id=d.row_id) "
+                 "UNION ALL SELECT * FROM ONLY %s ORDER BY row_id", old, del, dt);
+    int64 rows = LakeStageGvInsert(candidate, query);
+    if (rows < 0)
+        LakeTxnReleaseReadView(candidate);
+    else
+        GvRecordCandidate(hostOid, targetOid, generation, rows, dt);
+    heap_close(deleted.rel, NoLock);
+    heap_close(delta.rel, NoLock);
+    heap_close(snap, NoLock);
+    heap_close(target, NoLock);
+    heap_close(host, AccessShareLock);
+    return rows;
+}
+
+Datum og_lake_gv_stage_candidate(PG_FUNCTION_ARGS)
+{
+    int scope = LakeEnterFastValidationScope();
+    int64 rows = -1;
+    PG_TRY();
+    {
+        rows = GvStageCandidate(PG_GETARG_OID(0));
+    }
+    PG_CATCH();
+    {
+        LakeLeaveFastValidationScope(scope);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+    LakeLeaveFastValidationScope(scope);
+    if (rows < 0)
+        PG_RETURN_NULL();
+    PG_RETURN_INT64(rows);
 }

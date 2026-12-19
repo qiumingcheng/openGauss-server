@@ -107,6 +107,16 @@ endif()
 if(NOT "${OG_LAKE_PQ_ACTIVE_INCLUDE}" STREQUAL "")
     target_include_directories(contrib_og_lake BEFORE PRIVATE "${OG_LAKE_PQ_ACTIVE_INCLUDE}")
 endif()
+# Match Make installation. Keep a single definition of each GV upgrade.
+set(gv_upgrade "${CMAKE_CURRENT_SOURCE_DIR}/og_lake_gv--1.0--1.1.sql")
+set(gv_base "${CMAKE_CURRENT_SOURCE_DIR}/og_lake_gv--1.0.sql")
+set(gv_install "${CMAKE_CURRENT_BINARY_DIR}/og_lake_gv--1.1.sql")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${gv_base}" "${gv_upgrade}")
+file(READ "${gv_base}" gv_base_sql)
+file(READ "${gv_upgrade}" gv_upgrade_sql)
+file(WRITE "${gv_install}" "${gv_base_sql}${gv_upgrade_sql}")
+install(FILES "${gv_upgrade}" "${gv_install}" DESTINATION share/postgresql/extension/)
+
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.1.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.2.sql
         ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.1--0.2.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.3.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.2--0.3.sql
         ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.4.sql ${CMAKE_CURRENT_SOURCE_DIR}/og_lake--0.3--0.4.sql

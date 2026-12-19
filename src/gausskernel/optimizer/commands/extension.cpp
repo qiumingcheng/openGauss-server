@@ -49,6 +49,7 @@
 #include "funcapi.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -1503,6 +1504,25 @@ ObjectAddress CreateExtension(CreateExtensionStmt* stmt)
     ApplyExtensionUpdates(extensionOid, pcontrol, versionName, updateVersions);
 
     u_sess->exec_cxt.extension_is_valid = false;
+#ifndef ENABLE_MULTIPLE_NODES
+    /*
+     * Install the GV catalogue only for a new SQL 0.75 lake.  The base
+     * script has finished, so the normal extension machinery can verify
+     * privileges and record the dependency in this same transaction.
+     * CREATE ... FROM may have reached the target via several updates.
+     */
+    if (strcmp(stmt->extname, "og_lake") == 0 && !IsInitdb && !isRestoreMode &&
+        !u_sess->proc_cxt.IsBinaryUpgrade && !u_sess->attr.attr_common.IsInplaceUpgrade) {
+        const char* installedVersion = updateVersions == NIL ? versionName : (const char*)llast(updateVersions);
+        if (strcmp(installedVersion, "0.75") == 0) {
+            CreateExtensionStmt* gv = makeNode(CreateExtensionStmt);
+            gv->extname = pstrdup("og_lake_gv");
+            gv->if_not_exists = true;
+            gv->options = list_make1(makeDefElem(pstrdup("schema"), (Node*)makeString(pstrdup(schemaName))));
+            (void)CreateExtension(gv);
+        }
+    }
+#endif
 #if (!defined(ENABLE_MULTIPLE_NODES)) && (!defined(ENABLE_PRIVATEGAUSS))
     if (pg_strcasecmp(stmt->extname, "dolphin") == 0) {
         u_sess->attr.attr_sql.dolphin = true;

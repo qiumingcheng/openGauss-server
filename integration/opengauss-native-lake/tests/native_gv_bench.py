@@ -61,7 +61,7 @@ def benchmark(s, args):
                     write_scope='BEGIN + statement + COMMIT, each operation once per table',
                     read_scope='one untimed warmup then alternating table order on the same connection')
     q = s.q
-    q('CREATE EXTENSION og_lake_gv')
+    q('CREATE EXTENSION IF NOT EXISTS og_lake_gv')
     s.result['settings'] = dict(q("SELECT name, setting FROM pg_settings WHERE name IN "
                                    "('query_dop','synchronous_commit','statement_timeout','transaction_isolation')"))
     q('CREATE TABLE reference_rows ' + SHAPE)

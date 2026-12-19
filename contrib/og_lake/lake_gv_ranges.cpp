@@ -8,9 +8,14 @@
 #include "access/heapam.h"
 #include "access/og_lake.h"
 #include "catalog/pg_type.h"
+#include "commands/sec_rls_cmds.h"
+#include "utils/sec_rls_utils.h"
+#include "foreign/foreign.h"
 #include "funcapi.h"
 #include "miscadmin.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/tuplestore.h"
@@ -65,20 +70,27 @@ static void GvCollectRanges(LakeTxnTable* table, LakeInlineReader* reader, Tuple
     }
 
     MemoryContext owner = CurrentMemoryContext;
-    MemoryContext scratch = AllocSetContextCreate(owner, "GV position scan row", ALLOCSET_DEFAULT_SIZES);
+    /* Only the fixed-width row_id is projected. Bound transient reader
+     * allocations by a batch and retain the current physical file across it. */
+    MemoryContext scratch = AllocSetContextCreate(owner, "GV position scan batch", ALLOCSET_DEFAULT_SIZES);
+    LakeDataFile* file = NULL;
+    uint32 remaining = 0;
+    MemoryContextSwitchTo(scratch);
     for (;;) {
-        CHECK_FOR_INTERRUPTS();
-        MemoryContextReset(scratch);
-        MemoryContextSwitchTo(scratch);
+        if (remaining == 0) {
+            CHECK_FOR_INTERRUPTS();
+            MemoryContextReset(scratch);
+            remaining = 512;
+        }
+        --remaining;
         LakeInlineRowIdentity identity = {};
-        bool found = LakeInlineReaderNext(reader, values, nulls, &identity);
-        MemoryContextSwitchTo(owner);
-        if (!found)
+        if (!LakeInlineReaderNext(reader, values, nulls, &identity))
             break;
         if (identity.source != LAKE_LOCATOR_FILE || nulls[width-1])
             ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                 errmsg("GV candidate must be fully flushed before publication")));
-        LakeDataFile* file = LakeFindDataFile(binding, (int64)identity.file_id);
+        if (!file || file->file_id != (int64)identity.file_id)
+            file = LakeFindDataFile(binding, (int64)identity.file_id);
         if (file == NULL)
             ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("unbound GV file identity")));
         GvFileRange* run = &runs[file - binding->files];
@@ -87,19 +99,23 @@ static void GvCollectRanges(LakeTxnTable* table, LakeInlineReader* reader, Tuple
             run->seen >= file->record_count)
             ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("invalid GV row identity or file position")));
         if (run->seen == 0 || id != run->upper) {
-            if (run->seen != 0)
+            if (run->seen != 0) {
+                MemoryContextSwitchTo(owner);
                 GvEmitRange(store, desc, file, run);
+                MemoryContextSwitchTo(scratch);
+            }
             run->offset = run->seen;
             run->first = id;
         }
         run->upper = id + 1;
         ++run->seen;
     }
+    MemoryContextSwitchTo(owner);
+    MemoryContextDelete(scratch);
     for (int i = 0; i < binding->file_count; ++i) {
-        LakeDataFile* file = &binding->files[i];
-        if (runs[i].seen != file->record_count)
+        if (runs[i].seen != binding->files[i].record_count)
             ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("incomplete GV candidate file coverage")));
-        GvEmitRange(store, desc, file, &runs[i]);
+        GvEmitRange(store, desc, &binding->files[i], &runs[i]);
     }
 }
 
@@ -111,6 +127,15 @@ Datum og_lake_gv_ranges(PG_FUNCTION_ARGS)
     if (!LakeIsNativeForeignRelation(rel) || LakeGvHost(oid) || rel->rd_rel->relowner != GetUserId() ||
         LakeTxnFindCreatedTable(oid, false))
         ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE), errmsg("expected an owned committed native GV snapshot")));
+    /* Publication consumes the verified file descriptors from this same
+     * scan. Enforce the file-list admission rules before opening a reader. */
+    LakeRejectNativePartitionDDL(rel, "candidate_ranges");
+    if (pg_namespace_aclcheck(RelationGetNamespace(rel), GetUserId(), ACL_USAGE) != ACLCHECK_OK ||
+        !LakeTrustedForeignServer(GetForeignTable(oid)->serverid) ||
+        RelationHasRlspolicy(oid) || RelationEnableRowSecurity(rel) || RelationForceRowSecurity(rel) ||
+        rel->rd_rules != NULL)
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+            errmsg("GV candidate must be a trusted native snapshot without row security or rules")));
     heap_close(rel, NoLock);
     ReturnSetInfo* result = (ReturnSetInfo*)fcinfo->resultinfo;
     if (!result || !IsA(result, ReturnSetInfo) || !result->econtext || !(result->allowedModes & SFRM_Materialize))
@@ -129,10 +154,11 @@ Datum og_lake_gv_ranges(PG_FUNCTION_ARGS)
     MemoryContext work = AllocSetContextCreate(caller, "GV position scan", ALLOCSET_DEFAULT_SIZES);
     LakeTxnTable* volatile table = NULL;
     LakeInlineReader* volatile reader = NULL;
+    int scope = LakeEnterFastValidationScope();
     PG_TRY();
     {
         MemoryContextSwitchTo(work);
-        table = LakeTxnReadStatementTable(oid, GetActiveSnapshot());
+        table = LakeTxnReadCurrentTable(oid, GetActiveSnapshot());
         reader = LakeInlineReaderOpen(table, GetCurrentCommandId(false));
         GvCollectRanges(table, reader, store, desc);
         LakeInlineReaderClose(reader);
@@ -144,6 +170,7 @@ Datum og_lake_gv_ranges(PG_FUNCTION_ARGS)
     }
     PG_CATCH();
     {
+        LakeLeaveFastValidationScope(scope);
         MemoryContextSwitchTo(caller);
         if (reader)
             LakeInlineReaderClose(reader);
@@ -153,6 +180,7 @@ Datum og_lake_gv_ranges(PG_FUNCTION_ARGS)
         PG_RE_THROW();
     }
     PG_END_TRY();
+    LakeLeaveFastValidationScope(scope);
     tuplestore_donestoring(store);
     result->returnMode = SFRM_Materialize;
     result->setResult = store;

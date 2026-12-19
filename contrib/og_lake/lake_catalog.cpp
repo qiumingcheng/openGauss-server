@@ -8,6 +8,9 @@
 #include "lake_inline_sources.h"
 #include "lake_native_partition.h"
 #include "catalog/pg_extension.h"
+#include "catalog/pg_proc.h"
+#include "parser/parse_func.h"
+#include "pgxc/pgxc.h"
 #include "commands/extension.h"
 #include "access/genam.h"
 #include "catalog/indexing.h"
@@ -2387,10 +2390,66 @@ bool LakeNativePrepareCreateColumnDefault(CreateForeignTableStmt* statement,
     if(statement==NULL||column==NULL||column->raw_default==NULL)return false;
     ForeignServer* server=GetForeignServerByName(statement->servername,false);
     if(!LakeIsServer(server->serverid)||!LakeCreateLiteralDefaultVersionEnabled())return false;
-    LakeTableOptions parsed=LakeParseTableOptions(statement->options);
-    if(!parsed.create)return false;
+    /* Literal defaults are checked before the foreign-table options are
+     * normalized and persisted. Omitted binding_mode creates a GV host. */
+    if (getFTOptionValue(statement->options, "binding_mode") != NULL &&
+        !LakeParseTableOptions(statement->options).create)
+        return false;
     LakePrepareCreateColumnLiteral(column,type,typmod,collation,statementBytes);
     return true;
+}
+
+/* Databases upgraded to SQL 0.75 may predate automatic GV installation.
+ * Only an administrator creating a new implicit host can install it here.
+ * Never upgrade an existing GV catalogue as a side effect of CREATE TABLE. */
+static void LakeRequireGvExtension(bool implicitHost)
+{
+    LakeInlineRequireAdministrator();
+    Oid ext = get_extension_oid("og_lake_gv", true);
+#ifndef ENABLE_MULTIPLE_NODES
+    if (!OidIsValid(ext) && implicitHost && !creating_extension && !IsInitdb && !isRestoreMode &&
+        !u_sess->proc_cxt.IsBinaryUpgrade && !u_sess->attr.attr_common.IsInplaceUpgrade &&
+        LakeUnifiedInlineVersionEnabled()) {
+        Oid schema = get_extension_schema(get_extension_oid("og_lake", false));
+        CreateExtensionStmt* gv = makeNode(CreateExtensionStmt);
+        gv->extname = pstrdup("og_lake_gv");
+        gv->if_not_exists = true;
+        gv->options = list_make1(makeDefElem("schema", (Node*)makeString(get_namespace_name(schema))));
+        (void)CreateExtension(gv);
+        CommandCounterIncrement();
+        ext = get_extension_oid("og_lake_gv", false);
+    }
+#endif
+    if (!OidIsValid(ext))
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+            errmsg("GV storage requires the og_lake_gv extension"),
+            errhint("Install og_lake_gv in this database, or specify binding_mode 'create' for native inline storage.")));
+    if (implicitHost) {
+        Oid arg = REGCLASSOID;
+        List* name = list_make2(makeString("lake_catalog"), makeString("pending_host_uuid"));
+        Oid proc = LookupFuncName(name, 1, &arg, true);
+        if (!OidIsValid(proc) || getExtensionOfObject(ProcedureRelationId, proc) != ext)
+            ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                errmsg("automatic GV registration requires og_lake_gv 1.1"),
+                errhint("Run ALTER EXTENSION og_lake_gv UPDATE TO '1.1'.")));
+    }
+}
+
+/* CREATE has staged the native host and its UUID, but publication of its
+ * permanent binding waits for commit. Register the physical generation now,
+ * under the caller's own identity, so any failure undoes both creations. */
+static void LakeRegisterDefaultHost(Oid relationOid)
+{
+    CommandCounterIncrement();
+    Oid arg = REGCLASSOID;
+    List* name = list_make2(makeString("lake_catalog"), makeString("register_table"));
+    Oid proc = LookupFuncName(name, 1, &arg, false);
+    Oid ext = get_extension_oid("og_lake_gv", false);
+    if (getExtensionOfObject(ProcedureRelationId, proc) != ext)
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+            errmsg("untrusted GV registration function")));
+    (void)OidFunctionCall1(proc, ObjectIdGetDatum(relationOid));
+    CommandCounterIncrement();
 }
 
 void LakeNativeBindForeignTable(Oid relationOid, CreateForeignTableStmt* statement)
@@ -2398,13 +2457,28 @@ void LakeNativeBindForeignTable(Oid relationOid, CreateForeignTableStmt* stateme
     ForeignTable* foreign = GetForeignTable(relationOid);
     if (!LakeIsServer(foreign->serverid)) return;
     LakeTableOptions parsed=LakeParseTableOptions(foreign->options);
-    if (parsed.gv) {
-        LakeInlineRequireAdministrator();
-        if (!OidIsValid(get_extension_oid("og_lake_gv", true)))
-            ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-                errmsg("install og_lake_gv before creating a GV host")));
+    bool implicitHost = parsed.gv && getFTOptionValue(statement->options, "binding_mode") == NULL;
+    if (parsed.gv)
+        LakeRequireGvExtension(implicitHost);
+    if (parsed.create) {
+        /* A snapshot table creates several private objects. Limit policy
+         * and extension lookup reuse to this one CREATE, including errors. */
+        int scope = LakeEnterFastValidationScope();
+        PG_TRY();
+        {
+            LakeNativeCreateForeignTable(relationOid, statement, parsed.schema);
+        }
+        PG_CATCH();
+        {
+            LakeLeaveFastValidationScope(scope);
+            PG_RE_THROW();
+        }
+        PG_END_TRY();
+        LakeLeaveFastValidationScope(scope);
+        if (implicitHost)
+            LakeRegisterDefaultHost(relationOid);
+        return;
     }
-    if(parsed.create) { LakeNativeCreateForeignTable(relationOid,statement,parsed.schema); return; }
     LakeTxnRejectBindingDdl();
     LakeInlineRequireAdministrator();
     Snapshot snapshot = LakeCatalogSnapshot();
@@ -2432,14 +2506,36 @@ void LakePublishHostBinding(LakeInlineBinding* binding, Oid relationOid, Snapsho
     Datum relArgs[2] = {args[5],uuid};
     (void)LakeMetadataQuery("INSERT INTO og_lake_internal.relation_binding(relation_oid,binding_id) VALUES($1,$2)",
         2,relTypes,relArgs,NULL,snapshot,false,SPI_OK_INSERT);
-    for (int i=0;i<binding->column_count;++i) {
-        Form_pg_attribute attr = &RelationGetDescr(relation)->attrs[i];
-        Oid colTypes[6] = {UUIDOID,INT8OID,INT4OID,OIDOID,INT4OID,OIDOID};
-        Datum colArgs[6] = {uuid,Int64GetDatum(binding->columns[i].column_id),Int32GetDatum(i+1),
-            ObjectIdGetDatum(attr->atttypid),Int32GetDatum(attr->atttypmod),ObjectIdGetDatum(attr->attcollation)};
-        (void)LakeMetadataQuery("INSERT INTO og_lake_internal.column_binding(binding_id,column_id,attnum,type_oid,typmod,"
-            "collation_oid,codec_version) VALUES($1,$2,$3,$4,$5,$6,1)",
-            6,colTypes,colArgs,NULL,snapshot,false,SPI_OK_INSERT);
+    /* A snapshot host has one binding UUID. Batch its column descriptors
+     * to avoid planning and validating a separate SPI statement per column. */
+    const int batch = 32;
+    for (int first = 0; first < binding->column_count; first += batch) {
+        int count = Min(batch, binding->column_count - first);
+        Oid colTypes[1 + 5 * batch] = {UUIDOID};
+        Datum colArgs[1 + 5 * batch] = {uuid};
+        StringInfoData sql;
+        initStringInfo(&sql);
+        appendStringInfoString(&sql, "INSERT INTO og_lake_internal.column_binding(binding_id,column_id,attnum,"
+            "type_oid,typmod,collation_oid,codec_version) VALUES ");
+        for (int j = 0; j < count; ++j) {
+            int i = first + j;
+            int p = 1 + j * 5;
+            Form_pg_attribute attr = &RelationGetDescr(relation)->attrs[i];
+            colTypes[p] = INT8OID;
+            colTypes[p+1] = colTypes[p+3] = INT4OID;
+            colTypes[p+2] = colTypes[p+4] = OIDOID;
+            colArgs[p] = Int64GetDatum(binding->columns[i].column_id);
+            colArgs[p+1] = Int32GetDatum(i + 1);
+            colArgs[p+2] = ObjectIdGetDatum(attr->atttypid);
+            colArgs[p+3] = Int32GetDatum(attr->atttypmod);
+            colArgs[p+4] = ObjectIdGetDatum(attr->attcollation);
+            appendStringInfo(&sql, "%s($1,$%d,$%d,$%d,$%d,$%d,1)", j ? "," : "",
+                p+1, p+2, p+3, p+4, p+5);
+        }
+        LakeMetaRows* rows = LakeMetadataQuery(sql.data, 1 + count * 5, colTypes, colArgs, NULL,
+            snapshot, false, SPI_OK_INSERT);
+        LakeMetadataRequireCount(rows, count, "host column bindings");
+        pfree(sql.data);
     }
     binding->binding_id = DatumGetCString(DirectFunctionCall1(uuid_out, uuid));
     LakePrepareRowLockBinding(binding, relationOid, snapshot);
