@@ -69,6 +69,11 @@ struct ViewBase {
 
     void Open(LakeViewStore* store);
     void Close();
+    void CheckFirstAllocation(int64 id);
+    bool Contains(int64 id, Snapshot snap);
+    bool LockLatest(int64 id, Snapshot fresh, TupleTableSlot* latest, bool* changed);
+    void Write(Datum* values, bool* nulls, bool update);
+    void Remove();
 };
 
 struct LakeViewStore {
@@ -85,6 +90,8 @@ struct LakeViewStore {
     int64 tableId;
     int64 snapshotId;
     int64 rowIdFloor;
+    int64 allocationFloor;
+    uint64 lockPrefix;
     ViewRange* ranges;
     int nranges;
     ViewBase delta;
@@ -92,7 +99,11 @@ struct LakeViewStore {
     int* columnMap;
     Datum* values;
     bool* nulls;
+    bool locked;
+    int64 lockedId;
+    bool inDelta;
     bool guardedMap;
+    Size mapBytes;
 };
 
 static void InvalidViewStorage(const char* reason)
@@ -663,6 +674,23 @@ static void LoadImportRanges(LakeViewStore* store)
         store->ranges[i].upper = Max(store->ranges[i].upper, store->ranges[i - 1].upper);
 }
 
+static void CheckRange(LakeViewStore* store, int64 id)
+{
+    if (id < 0)
+        InvalidViewStorage("negative row_id");
+    int left = 0;
+    int right = store->nranges;
+    while (left < right) {
+        int mid = left + (right - left) / 2;
+        if (store->ranges[mid].first <= id)
+            left = mid + 1;
+        else
+            right = mid;
+    }
+    if (left && store->ranges[left - 1].upper > id)
+        ImportConflict();
+}
+
 static int32 HashName(const char* name)
 {
     return DatumGetInt32(DirectFunctionCall1Coll(hashtext, DEFAULT_COLLATION_OID, CStringGetTextDatum(name)));
@@ -679,6 +707,8 @@ LakeViewStore* LakeViewStoreOpen(Relation view, MemoryContext parent, bool inser
     store->original = RegisterSnapshot(GetActiveSnapshot());
     ReadRegistration(store);
     const char* name = RelationGetRelationName(view);
+    char* qualified = psprintf("%s.%s", get_namespace_name(store->ns), name);
+    store->lockPrefix = (uint64)(uint32)HashName(qualified) << 32;
     /* Follow the importer's order: public view, allocation lock, sequence. */
     DirectFunctionCall1(pg_advisory_xact_lock_shared_int8, Int64GetDatum((int64)HashName(name)));
     BindMembers(store);
@@ -773,12 +803,29 @@ Datum og_lake_gv_stage_view(PG_FUNCTION_ARGS)
     PG_RETURN_INT64(rows);
 }
 
+/* Local Heap implementation. An unindexed generation needs a stable
+ * per-statement directory. Keep only the physical locator, never the payload. */
+struct ViewLocator {
+    int64 id;
+    ItemPointerData tid;
+};
+
+struct ViewDirectory {
+    ViewLocator* rows;
+    Size count;
+    bool built;
+    CommandId command;
+};
+
 struct ViewHeap {
     LakeViewStore* store;
     CatalogIndexState indexes;
     Oid rowIndex;
     ItemPointerData lockedTid;
     MemoryContext context;
+    ViewDirectory current;
+    ViewDirectory original;
+    HeapTupleHeader scratch;
 };
 
 static void RetryUnindexedWrite()
@@ -824,4 +871,332 @@ void ViewBase::Open(LakeViewStore* store)
 void ViewBase::Close()
 {
     CatalogCloseIndexes(access->indexes);
+}
+
+/* The generated sequence has CACHE 1 and is strictly increasing. Check the
+ * entire new allocation range with one lower-bound probe per command. A
+ * table without an index needs at most one streaming scan, not a directory. */
+void ViewBase::CheckFirstAllocation(int64 id)
+{
+    if (uniqueKey)
+        return;
+    ScanKeyData lower;
+    ScanKeyInit(&lower, key, BTGreaterEqualStrategyNumber, F_INT8GE, Int64GetDatum(id));
+    SysScanDesc scan = systable_beginscan(rel, access->rowIndex, OidIsValid(access->rowIndex),
+        access->store->original, 1, &lower);
+    bool overlaps = systable_getnext(scan) != NULL;
+    systable_endscan(scan);
+    if (overlaps)
+        ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION),
+            errmsg("GV row_id sequence overlaps an existing Delta row")));
+}
+
+static int CompareLocator(const void* left, const void* right)
+{
+    int64 a = ((const ViewLocator*)left)->id;
+    int64 b = ((const ViewLocator*)right)->id;
+    return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/* At most one scan per required snapshot. The original snapshot distinguishes
+ * a deleted Delta row from an immutable row.
+ * The combined directory allocation for both tables is bounded by work_mem. */
+static void BuildDirectory(ViewBase* base, ViewDirectory* dir, Snapshot snap)
+{
+    ViewHeap* am = base->access;
+    AutoContextSwitch context(am->context);
+    Size limit = (Size)u_sess->attr.attr_memory.work_mem * 1024;
+    Size capacity = 0;
+    TableScanDesc scan = heap_beginscan_strat(base->rel, snap, 0, NULL, true, false);
+    HeapTuple row;
+    while ((row = heap_getnext(scan, ForwardScanDirection)) != NULL) {
+        if (dir->count == capacity) {
+            CHECK_FOR_INTERRUPTS();
+            Size used = am->store->mapBytes;
+            Size available = used < limit ? (limit - used) / sizeof(ViewLocator) : 0;
+            Size extra = Min(Max((Size)256, capacity), Min(available, MaxAllocSize / sizeof(ViewLocator) - capacity));
+            if (!extra)
+                ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                    errmsg("GV row_id directory exceeds the memory limit"),
+                    errhint("Create a row_id B-tree or increase work_mem.")));
+            capacity += extra;
+            Size bytes = capacity * sizeof(ViewLocator);
+            dir->rows = (ViewLocator*)(dir->rows ? repalloc(dir->rows, bytes) : palloc(bytes));
+            am->store->mapBytes += extra * sizeof(ViewLocator);
+        }
+        bool absent = false;
+        int64 id = DatumGetInt64(heap_getattr(row, base->key, RelationGetDescr(base->rel), &absent));
+        if (absent || id < 0)
+            InvalidViewStorage("invalid row_id in unindexed generation");
+        dir->rows[dir->count++] = {id, row->t_self};
+    }
+    heap_endscan(scan);
+    if (dir->count > 1) {
+        qsort(dir->rows, dir->count, sizeof(ViewLocator), CompareLocator);
+        for (Size i = 1; i < dir->count; ++i) {
+            if (dir->rows[i - 1].id == dir->rows[i].id)
+                InvalidViewStorage("duplicate visible row_id");
+        }
+    }
+    dir->command = snap->curcid;
+    dir->built = true;
+}
+
+static ViewLocator* FindLocator(ViewBase* base, int64 id, Snapshot snap)
+{
+    ViewHeap* am = base->access;
+    ViewDirectory* dir = snap == am->store->original ? &am->original : &am->current;
+    if (!dir->built)
+        BuildDirectory(base, dir, snap);
+    /* The relation lock excludes other sessions, but not nested commands
+     * in our own session. Never apply a stale negative lookup after one. */
+    if (dir->command != snap->curcid)
+        RetryUnindexedWrite();
+    ViewLocator target = {};
+    target.id = id;
+    if (!dir->count)
+        return NULL;
+    return (ViewLocator*)bsearch(&target, dir->rows, dir->count, sizeof(ViewLocator), CompareLocator);
+}
+
+static HeapTuple CopyVersion(HeapTuple tuple, Buffer buffer, Snapshot original, bool* changed)
+{
+    if (changed) {
+        /* This catches a concurrent rewrite even when values compare equal. */
+        Assert(original && BufferIsValid(buffer));
+        LockBuffer(buffer, BUFFER_LOCK_SHARE);
+        *changed = !HeapTupleSatisfiesVisibility(tuple, original, buffer);
+        LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+    }
+    return heap_copytuple(tuple);
+}
+
+/* Point probes never fall back to repeated scans or reopen Snap files. */
+static HeapTuple Probe(ViewBase* base, int64 id, Snapshot snap, bool* changed = NULL)
+{
+    ViewHeap* am = base->access;
+    if (!OidIsValid(am->rowIndex)) {
+        ViewLocator* locator = FindLocator(base, id, snap);
+        if (!locator)
+            return NULL;
+        if (!am->scratch)
+            am->scratch = (HeapTupleHeader)MemoryContextAlloc(am->context, BLCKSZ);
+        HeapTupleData row = {};
+        row.tupTableType = HEAP_TUPLE;
+        row.t_data = am->scratch;
+        row.t_self = locator->tid;
+        Buffer buffer = InvalidBuffer;
+        if (!heap_fetch(base->rel, snap, &row, &buffer, false, NULL))
+            RetryUnindexedWrite();
+        HeapTuple result = CopyVersion(&row, buffer, am->store->original, changed);
+        ReleaseBuffer(buffer);
+        bool absent = false;
+        if (DatumGetInt64(heap_getattr(result, base->key, RelationGetDescr(base->rel), &absent)) != id || absent)
+            RetryUnindexedWrite();
+        return result;
+    }
+    ScanKeyData key;
+    ScanKeyInit(&key, base->key, BTEqualStrategyNumber, F_INT8EQ, Int64GetDatum(id));
+    SysScanDesc scan = systable_beginscan(base->rel, am->rowIndex, true, snap, 1, &key);
+    if (!scan->irel)
+        InvalidViewStorage("row_id index unavailable during lookup");
+    HeapTuple tuple = systable_getnext(scan);
+    HeapTuple result = tuple ? CopyVersion(tuple, scan->iscan->xs_cbuf, am->store->original, changed) : NULL;
+    if (tuple && !base->uniqueKey && systable_getnext(scan))
+        InvalidViewStorage("duplicate visible row_id");
+    systable_endscan(scan);
+    return result;
+}
+
+bool ViewBase::Contains(int64 id, Snapshot snap)
+{
+    if (!OidIsValid(access->rowIndex))
+        return FindLocator(this, id, snap) != NULL;
+    HeapTuple tuple = Probe(this, id, snap);
+    if (!tuple)
+        return false;
+    heap_freetuple(tuple);
+    return true;
+}
+
+/* Both writable paths take the same transaction-scoped advisory lock before
+ * inspecting the latest version. Lock the physical version until writeback. */
+bool ViewBase::LockLatest(int64 id, Snapshot fresh, TupleTableSlot* latest, bool* changed)
+{
+    HeapTuple tuple = Probe(this, id, fresh, changed);
+    if (!tuple)
+        return false;
+    HeapTupleData target = {};
+    target.t_self = tuple->t_self;
+    TM_FailureData failure = {};
+    Buffer buffer = InvalidBuffer;
+    LockWaitPolicy policy = access->store->guardedMap ? LockWaitSkip : LockWaitBlock;
+    TM_Result result = heap_lock_tuple(rel, &target, &buffer, GetCurrentCommandId(false),
+        LockTupleExclusive, policy, false, &failure);
+    if (BufferIsValid(buffer))
+        ReleaseBuffer(buffer);
+    if (result == TM_WouldBlock)
+        RetryUnindexedWrite();
+    if (result != TM_Ok)
+        ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+            errmsg("GV active row changed outside its logical row lock")));
+    access->lockedTid = tuple->t_self;
+    LakeViewStore* store = access->store;
+    TupleDesc desc = RelationGetDescr(rel);
+    ExecClearTuple(latest);
+    heap_deform_tuple(tuple, desc, store->values, store->nulls);
+    for (int i = 0; i < desc->natts - 1; ++i) {
+        latest->tts_values[i] = store->values[store->columnMap[i]];
+        latest->tts_isnull[i] = store->nulls[store->columnMap[i]];
+    }
+    ExecStoreVirtualTuple(latest);
+    ExecMaterializeSlot(latest);
+    heap_freetuple(tuple);
+    return true;
+}
+
+void ViewBase::Write(Datum* values, bool* nulls, bool update)
+{
+    HeapTuple row = heap_form_tuple(RelationGetDescr(rel), values, nulls);
+    if (update)
+        simple_heap_update(rel, &access->lockedTid, row);
+    else
+        simple_heap_insert(rel, row);
+    CatalogIndexInsert(access->indexes, row);
+    heap_freetuple(row);
+}
+
+void ViewBase::Remove()
+{
+    simple_heap_delete(rel, &access->lockedTid);
+}
+
+bool LakeViewStoreLockLatest(LakeViewStore* store, int64 rowId, TupleTableSlot* scanned,
+    TupleTableSlot* latest, bool* changed)
+{
+    store->locked = false;
+    *changed = false;
+    CheckRange(store, rowId);
+    /* Same key as lake_catalog.lake_row_dml_lock_key. Only the lock uses
+     * the low 32 bits. All version checks use the complete logical ID. */
+    int64 key = (int64)(store->lockPrefix | (uint32)rowId);
+    if (store->guardedMap) {
+        if (!DatumGetBool(DirectFunctionCall1(pg_try_advisory_xact_lock_int8, Int64GetDatum(key))))
+            RetryUnindexedWrite();
+    } else {
+        DirectFunctionCall1(pg_advisory_xact_lock_int8, Int64GetDatum(key));
+    }
+    Snapshot fresh = RegisterSnapshot(GetLatestSnapshot());
+    store->inDelta = store->delta.LockLatest(rowId, fresh, latest, changed);
+    bool found = true;
+    if (!store->inDelta) {
+        /* A deleted active row leaves no tombstone. Distinguish that case
+         * from a surviving immutable row using the original MVCC snapshot. */
+        found = !store->deleted.Contains(rowId, fresh) && !store->delta.Contains(rowId, store->original);
+        if (found)
+            ExecCopySlot(latest, scanned);
+    }
+    UnregisterSnapshot(fresh);
+    store->locked = found;
+    store->lockedId = rowId;
+    return found;
+}
+
+/* Inspect the sequence once, when the statement actually needs a new ID.
+ * An unlocked check of last_value would race with ordinary concurrent
+ * nextval calls. Only the sequence configuration matters here. */
+static void CheckSequenceDirection(Oid oid)
+{
+    Relation rel = relation_open(oid, AccessShareLock);
+    GTM_UUID uuid;
+    int128 start, increment, maximum, minimum, cache;
+    bool cycle = false;
+    char kind = RelationGetRelkind(rel);
+    get_sequence_params(rel, &uuid, &start, &increment, &maximum, &minimum, &cache, &cycle,
+        kind == RELKIND_LARGE_SEQUENCE || kind == RELKIND_LARGE_SEQUENCE_GSC);
+    relation_close(rel, AccessShareLock);
+    if (cycle || increment <= 0 || cache != 1)
+        ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION),
+            errmsg("GV row_id requires an increasing non-cycling sequence with CACHE 1")));
+}
+
+/* Do not evaluate any user expression under the sequence owner's identity. */
+static int64 NextRowId(LakeViewStore* store)
+{
+    if (store->allocationFloor == 0)
+        CheckSequenceDirection(store->sequence);
+    Oid saved;
+    int flags;
+    GetUserIdAndSecContext(&saved, &flags);
+    volatile int128 id = -1;
+    PG_TRY();
+    {
+        SetUserIdAndSecContext(store->owner, flags | SECURITY_LOCAL_USERID_CHANGE | SECURITY_RESTRICTED_OPERATION);
+        id = nextval_internal(store->sequence);
+        SetUserIdAndSecContext(saved, flags);
+    }
+    PG_CATCH();
+    {
+        SetUserIdAndSecContext(saved, flags);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+    /* A generation's index cannot detect an accidental restart into Snap's IDs. */
+    if (id < store->rowIdFloor || id >= PG_INT64_MAX)
+        InvalidViewStorage("invalid row_id sequence value");
+    /* Earlier inserts in this command are invisible to MVCC probes.
+     * Gaps from other sessions are valid, repeats and reversals are not. */
+    if (id < store->allocationFloor)
+        ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION),
+            errmsg("GV row_id sequence moved backwards within a statement")));
+    if (store->allocationFloor == 0)
+        store->delta.CheckFirstAllocation((int64)id);
+    store->allocationFloor = (int64)id + 1;
+    return (int64)id;
+}
+
+static void WriteDelta(LakeViewStore* store, TupleTableSlot* newrow, int64 id, bool update)
+{
+    TupleDesc desc = RelationGetDescr(store->delta.rel);
+    if (TupIsNull(newrow) || newrow->tts_tupleDescriptor->natts < desc->natts - 1)
+        InvalidViewStorage("incomplete write tuple");
+    tableam_tslot_getallattrs(newrow);
+    for (int i = 0; i < desc->natts - 1; ++i) {
+        int pos = store->columnMap[i];
+        store->values[pos] = newrow->tts_values[i];
+        store->nulls[pos] = newrow->tts_isnull[i];
+        if (store->nulls[pos] && desc->attrs[pos].attnotnull)
+            ereport(ERROR, (errcode(ERRCODE_NOT_NULL_VIOLATION),
+                errmsg("null value in column \"%s\" violates not-null constraint", NameStr(desc->attrs[pos].attname))));
+    }
+    store->values[store->delta.key - 1] = Int64GetDatum(id);
+    store->nulls[store->delta.key - 1] = false;
+    store->delta.Write(store->values, store->nulls, update);
+}
+
+void LakeViewStoreInsert(LakeViewStore* store, TupleTableSlot* newrow)
+{
+    int64 id = NextRowId(store);
+    CheckRange(store, id);
+    WriteDelta(store, newrow, id, false);
+}
+
+void LakeViewStoreModify(LakeViewStore* store, int64 rowId, TupleTableSlot* newrow)
+{
+    if (!store->locked || store->lockedId != rowId)
+        InvalidViewStorage("write without a current target row lock");
+    store->locked = false;
+    if (store->inDelta) {
+        if (newrow)
+            WriteDelta(store, newrow, rowId, true);
+        else
+            store->delta.Remove();
+        return;
+    }
+    /* Never commit between the tombstone and the replacement. */
+    Datum id = Int64GetDatum(rowId);
+    bool absent = false;
+    store->deleted.Write(&id, &absent, false);
+    if (newrow)
+        WriteDelta(store, newrow, rowId, false);
 }

@@ -218,3 +218,167 @@ void LakeViewJunk(Query* query, Relation view, Index input)
     key->rtindex = before->rtindex = input;
     query->targetList = lappend(lappend(query->targetList, key), before);
 }
+
+struct LakeViewState {
+    LakeViewStore* store;
+    Index scanIndex;
+    TupleDesc scanDesc;
+    AttrNumber identity;
+    AttrNumber old;
+    TupleTableSlot* scanned;
+    TupleTableSlot* latest;
+    HTAB* written;
+    int64 rowid;
+    bool prepared;
+    uint64 rechecks;
+    MemoryContext perTuple;
+};
+
+/* ResultRelInfo reserves this field for relation-specific mutation state.
+ * A view, like the native partition adapter, has no FDW routine. */
+bool LakeViewWriting(const ResultRelInfo* info)
+{
+    return info && info->ri_RelationDesc && info->ri_RelationDesc->rd_rel->relkind == RELKIND_VIEW &&
+        info->ri_FdwRoutine == NULL && info->ri_FdwState != NULL;
+}
+
+static bool FindViewInput(PlanState* plan, void* arg)
+{
+    if (!plan)
+        return false;
+    if (IsA(plan->plan, SubqueryScan)) {
+        Index idx = ((SubqueryScan*)plan->plan)->scan.scanrelid;
+        if (LakeViewScan(rt_fetch(idx, plan->state->es_range_table))) {
+            LakeViewState* s = (LakeViewState*)arg;
+            s->scanIndex = idx;
+            s->scanDesc = ((SubqueryScanState*)plan)->ss.ss_ScanTupleSlot->tts_tupleDescriptor;
+            return true;
+        }
+    }
+    return planstate_tree_walker(plan, FindViewInput, arg);
+}
+
+void LakeViewBegin(ModifyTableState* node, ResultRelInfo* info, int eflags)
+{
+    if (u_sess->utils_cxt.XactIsoLevel != XACT_READ_COMMITTED || node->mt_nplans != 1 || node->isReplace)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("native GV writes require a single target at READ COMMITTED")));
+    Relation view = info->ri_RelationDesc;
+    if (view->trigdesc->numtriggers == 1)
+        CheckProjection(get_view_query(view), view);
+    EState* estate = node->ps.state;
+    MemoryContext prev = MemoryContextSwitchTo(estate->es_query_cxt);
+    LakeViewState* state = (LakeViewState*)palloc0(sizeof(LakeViewState));
+    state->perTuple = GetPerTupleMemoryContext(estate);
+    if (node->operation != CMD_INSERT) {
+        state->identity = ExecFindJunkAttribute(info->ri_junkFilter, LAKE_VIEW_ID);
+        state->old = ExecFindJunkAttribute(info->ri_junkFilter, LAKE_VIEW_OLD);
+        if (state->identity <= 0 || state->old <= 0)
+            InvalidViewPlan("missing target identity or OLD");
+        (void)FindViewInput(node->mt_plans[0], state);
+        /* A statically empty target can be replaced by a Result plan. */
+        if (state->scanDesc && state->scanDesc->natts != view->rd_att->natts + 1)
+            InvalidViewPlan("unexpected recheck descriptor");
+        state->latest = MakeSingleTupleTableSlot(view->rd_att);
+        state->scanned = MakeSingleTupleTableSlot(view->rd_att);
+        HASHCTL ctl = {};
+        ctl.keysize = ctl.entrysize = sizeof(int64);
+        ctl.hcxt = estate->es_query_cxt;
+        state->written = hash_create("GV modified row ids", 64, &ctl, HASH_CONTEXT | HASH_BLOBS | HASH_ELEM);
+    }
+    if (!(eflags & EXEC_FLAG_EXPLAIN_ONLY))
+        state->store = LakeViewStoreOpen(view, estate->es_query_cxt, node->operation == CMD_INSERT);
+    info->ri_FdwState = state;
+    MemoryContextSwitchTo(prev);
+}
+
+void LakeViewEnd(ResultRelInfo* info)
+{
+    LakeViewState* state = (LakeViewState*)info->ri_FdwState;
+    info->ri_FdwState = NULL;
+    LakeViewStoreClose(state->store);
+    if (state->scanned)
+        ExecDropSingleTupleTableSlot(state->scanned);
+    if (state->latest)
+        ExecDropSingleTupleTableSlot(state->latest);
+    if (state->written)
+        hash_destroy(state->written);
+}
+
+uint64 LakeViewRechecks(ResultRelInfo* info)
+{
+    return ((LakeViewState*)info->ri_FdwState)->rechecks;
+}
+
+/* Replace exactly the input above the physical branches. Row marks restore
+ * the other side(s) of UPDATE FROM from this candidate, so a lock
+ * wait does not cause a different source row to be selected. */
+static TupleTableSlot* RecheckViewInput(LakeViewState* state, EState* estate, EPQState* epq)
+{
+    if (!state->scanIndex || !state->scanDesc)
+        InvalidViewPlan("missing view recheck scan");
+    tableam_tslot_getallattrs(state->latest);
+    int n = state->scanDesc->natts;
+    Datum* values = (Datum*)palloc(sizeof(Datum) * n);
+    bool* nulls = (bool*)palloc(sizeof(bool) * n);
+    for (int i = 0; i < n - 1; ++i) {
+        values[i] = state->latest->tts_values[i];
+        nulls[i] = state->latest->tts_isnull[i];
+    }
+    values[n - 1] = Int64GetDatum(state->rowid);
+    nulls[n - 1] = false;
+    HeapTuple fresh = heap_form_tuple(state->scanDesc, values, nulls);
+    state->rechecks++;
+    MemoryContext prev = MemoryContextSwitchTo(estate->es_query_cxt);
+    EvalPlanQualBegin(epq, estate);
+    EvalPlanQualSetTuple(epq, state->scanIndex, fresh);
+    EvalPlanQualFetchRowMarks(epq);
+    TupleTableSlot* checked = EvalPlanQualNext(epq);
+    if (!TupIsNull(checked))
+        (void)ExecMaterializeSlot(checked);
+    EvalPlanQualSetTuple(epq, state->scanIndex, NULL);
+    MemoryContextSwitchTo(prev);
+    return checked;
+}
+
+bool LakeViewRecheck(EState* estate, ResultRelInfo* info, TupleTableSlot** value,
+    TupleTableSlot** planSlot, EPQState* epq, ModifyTableState* node)
+{
+    LakeViewState* state = (LakeViewState*)info->ri_FdwState;
+    AutoContextSwitch context(state->perTuple);
+    bool missing = false;
+    Datum id = ExecGetJunkAttribute(*planSlot, state->identity, &missing);
+    if (missing || DatumGetInt64(id) < 0)
+        InvalidViewPlan("missing nonnegative target row id");
+    int64 rowid = DatumGetInt64(id);
+    if (hash_search(state->written, &rowid, HASH_FIND, NULL))
+        return false;
+
+    Datum data = ExecGetJunkAttribute(*planSlot, state->old, &missing);
+    if (missing)
+        InvalidViewPlan("missing OLD tuple");
+    HeapTupleData old = {};
+    old.t_data = DatumGetHeapTupleHeader(data);
+    old.t_len = HeapTupleHeaderGetDatumLength(old.t_data);
+    ItemPointerSetInvalid(&old.t_self);
+    if (HeapTupleHeaderGetTypeId(old.t_data) != info->ri_RelationDesc->rd_rel->reltype)
+        InvalidViewPlan("unexpected OLD row type");
+    state->rowid = rowid;
+    MemoryContext prev = MemoryContextSwitchTo(state->scanned->tts_mcxt);
+    ExecStoreTuple(heap_copytuple(&old), state->scanned, InvalidBuffer, true);
+    MemoryContextSwitchTo(prev);
+    bool changed = false;
+    if (!LakeViewStoreLockLatest(state->store, rowid, state->scanned, state->latest, &changed)) {
+        return false;
+    }
+    if (changed) {
+        TupleTableSlot* checked = RecheckViewInput(state, estate, epq);
+        if (TupIsNull(checked))
+            return false;
+        if (node->operation == CMD_UPDATE)
+            *value = ExecFilterJunk(info->ri_junkFilter, checked);
+        *planSlot = checked;
+    }
+    state->prepared = true;
+    return true;
+}
