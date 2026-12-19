@@ -871,7 +871,7 @@ static int64 GvStageCandidate(Oid hostOid)
         psprintf("SELECT s.* FROM ONLY %s s WHERE NOT EXISTS "
                  "(SELECT 1 FROM ONLY %s d WHERE s.row_id=d.row_id) "
                  "UNION ALL SELECT * FROM ONLY %s ORDER BY row_id", old, del, dt);
-    int64 rows = LakeStageGvInsert(candidate, query);
+    int64 rows = LakeStageGvInsert(candidate, query, LAKE_REFERENCE_LOCAL_ID_START);
     if (rows < 0)
         LakeTxnReleaseReadView(candidate);
     else

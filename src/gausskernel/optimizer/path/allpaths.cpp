@@ -15,6 +15,7 @@
  */
 #include "postgres.h"
 #include "access/og_lake.h"
+#include "access/lake_view.h"
 #include "knl/knl_variable.h"
 
 #include <math.h>
@@ -2916,7 +2917,7 @@ static void set_subquery_pathlist(PlannerInfo* root, RelOptInfo* rel, Index rti,
      * 1. reloptkind only be RELOPT_BASEREL and RELOPT_OTHER_MEMBER_REL
      * 2. do not support rewrite rte on upper level
      */
-    if (judge_predpush_subquery(root, safe_pushdown, rel, rti, rte))
+    if (!LakeViewScan(rte) && judge_predpush_subquery(root, safe_pushdown, rel, rti, rte))
     {
         safe_predpush = predpush_subquery(root, rel, rti, rte, subquery, unsafeColumns);
     }
@@ -2957,6 +2958,10 @@ static void set_subquery_pathlist(PlannerInfo* root, RelOptInfo* rel, Index rti,
             if (can_push_qual_into_subquery(root, rinfo, rte, rti, clause, unsafeColumns)) {
                 /* Push it down */
                 subquery_push_qual(subquery, rte, rti, clause);
+                /* EPQ injects a fresh tuple above the physical scans. Retain
+                 * a copy of pushed restrictions here for that recheck. */
+                if (LakeViewScan(rte))
+                    upperrestrictlist = lappend(upperrestrictlist, rinfo);
             } else {
                 /* Keep it in the upper query */
                 upperrestrictlist = lappend(upperrestrictlist, rinfo);

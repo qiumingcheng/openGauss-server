@@ -14,6 +14,7 @@
  */
 #include "postgres.h"
 #include "access/og_lake.h"
+#include "access/lake_view.h"
 #include "knl/knl_variable.h"
 
 #include "access/sysattr.h"
@@ -1726,6 +1727,10 @@ static void rewriteTargetListUD(Query* parsetree, RangeTblEntry* target_rte, Rel
     }
 #endif
 
+    if (LakeViewTarget(target_relation) && list_length(parsetree->resultRelations) == 1) {
+        LakeViewJunk(parsetree, target_relation, rtindex);
+        return;
+    }
     if(LakeNativePartitionAddUpdateTargets(parsetree,target_rte,target_relation))return;
 
     if (target_relation->rd_rel->relkind == RELKIND_RELATION || target_relation->rd_rel->relkind == RELKIND_MATVIEW) {
@@ -1860,6 +1865,12 @@ void rewriteTargetListMerge(Query* parsetree, Index result_relation, List* range
 
     parsetree->targetList = expandTargetTL(parsetree->targetList, parsetree);
 
+    if (LakeViewTarget(rel)) {
+        LakeViewJunk(parsetree, rel, parsetree->mergeTarget_relation);
+        heap_close(rel, NoLock);
+        return;
+    }
+
     /* Foreign MERGE targets do not have a heap ctid. Let the FDW add a
      * stable row identity and any old-row value required by its callbacks. */
     if (rel->rd_rel->relkind == RELKIND_FOREIGN_TABLE || rel->rd_rel->relkind == RELKIND_STREAM) {
@@ -1984,6 +1995,7 @@ static Query* ApplyRetrieveRule(Query* parsetree, RewriteRule* rule, int rt_inde
     bool is_flt_frame = parsetree->is_flt_frame;
     /* b_format view sql security option use */
     Oid checkAsUser = InvalidOid;
+    bool viewWrite = false;
 
     if (list_length(rule->actions) != 1) {
         ereport(ERROR, (errcode(ERRCODE_OPTIMIZER_INCONSISTENT_STATE), errmsg("expected just one rule action")));
@@ -2028,8 +2040,10 @@ static Query* ApplyRetrieveRule(Query* parsetree, RewriteRule* rule, int rt_inde
          */
         if (parsetree->commandType == CMD_INSERT)
             return parsetree;
-        else if (parsetree->commandType == CMD_UPDATE || parsetree->commandType == CMD_DELETE) {
+        else if (parsetree->commandType == CMD_UPDATE || parsetree->commandType == CMD_DELETE ||
+                 (parsetree->commandType == CMD_MERGE && LakeViewTarget(relation))) {
             RangeTblEntry* newrte = NULL;
+            viewWrite = list_length(parsetree->resultRelations) == 1 && LakeViewTarget(relation);
 
             rte = rt_fetch(rt_index, parsetree->rtable);
             newrte = (RangeTblEntry*)copyObject(rte);
@@ -2060,6 +2074,28 @@ static Query* ApplyRetrieveRule(Query* parsetree, RewriteRule* rule, int rt_inde
             parsetree->returningList = (List*)copyObject(parsetree->returningList);
             ChangeVarNodes((Node*)parsetree->returningList, rt_index, linitial2_int(parsetree->resultRelations), 0);
 
+            /* Expand whole-row references using the public descriptor,
+             * before adding the private identity to the target input.
+             * Column references keep their original RTE and nesting level. */
+            if (viewWrite && attribute_used((Node*)parsetree, rt_index, InvalidAttrNumber, 0)) {
+                parsetree->targetList = (List*)ReplaceVarsFromTargetList((Node*)parsetree->targetList,
+                    rt_index, 0, rte, NIL, REPLACEVARS_CHANGE_VARNO, rt_index, &parsetree->hasSubLinks);
+                parsetree->jointree = (FromExpr*)ReplaceVarsFromTargetList((Node*)parsetree->jointree,
+                    rt_index, 0, rte, NIL, REPLACEVARS_CHANGE_VARNO, rt_index, &parsetree->hasSubLinks);
+            }
+
+            /* MERGE evaluates WHEN and SET against the target tuple, while
+             * ON and the row identity still need the expanded input. */
+            if (viewWrite && parsetree->commandType == CMD_MERGE) {
+                ListCell* cell = NULL;
+                parsetree->mergeActionList = (List*)copyObject(parsetree->mergeActionList);
+                foreach (cell, parsetree->mergeActionList) {
+                    MergeAction* action = (MergeAction*)lfirst(cell);
+                    ChangeVarNodes((Node*)action->targetList, rt_index, parsetree->resultRelation, 0);
+                    ChangeVarNodes(action->qual, rt_index, parsetree->resultRelation, 0);
+                }
+            }
+
             /* rtindex and vars in withCheckOptions also need to change */
             parsetree->withCheckOptions = (List*)copyObject(parsetree->withCheckOptions);
             ChangeVarNodes((Node*)parsetree->withCheckOptions, rt_index, linitial2_int(parsetree->resultRelations), 0);
@@ -2086,6 +2122,8 @@ static Query* ApplyRetrieveRule(Query* parsetree, RewriteRule* rule, int rt_inde
     rule_action = (Query*)copyObject(linitial(rule->actions));
 
     AcquireRewriteLocks(rule_action, forUpdatePushedDown);
+    if (viewWrite)
+        LakeViewExpand(rule_action, relation, rt_fetch(rt_index, parsetree->rtable));
 
     /*
      * If FOR [KEY] UPDATE/SHARE of view, mark all the contained tables as implicit
@@ -2891,6 +2929,8 @@ Query* get_view_query(Relation view)
 bool view_has_instead_trigger(Relation view, CmdType event)
 {
     TriggerDesc *trigDesc = view->trigdesc;
+    if (event == CMD_MERGE && LakeViewTarget(view))
+        return true;
 
     switch (event) {
         case CMD_INSERT:

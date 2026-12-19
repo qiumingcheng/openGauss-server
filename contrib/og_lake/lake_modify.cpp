@@ -11,6 +11,7 @@
 #include "access/transam.h"
 #include "access/datavec/diskann.h"
 #include "access/og_lake.h"
+#include "access/lake_view.h"
 #include "access/og_lake_modify_cost.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_statistic.h"
@@ -1010,6 +1011,8 @@ bool LakeRecheckModifyTarget(EState* estate, ResultRelInfo* info,
     TupleTableSlot** valueSlot, TupleTableSlot** planSlot,
     EPQState* epqstate, ModifyTableState* node)
 {
+    if (LakeViewWriting(info))
+        return LakeViewRecheck(estate, info, valueSlot, planSlot, epqstate, node);
     if(info&&LakeHasNativePartitionMarker(info->ri_RelationDesc))
         return LakeNativePartitionRecheckMutation(estate,info,valueSlot,planSlot,epqstate,node);
     if (info == NULL || info->ri_FdwRoutine == NULL ||
@@ -1102,6 +1105,8 @@ bool LakeMergeRecheckFailed(ResultRelInfo* info)
 
 bool LakeMergeRecheckRetry(ResultRelInfo* info, TupleTableSlot** slot)
 {
+    if (LakeViewWriting(info))
+        return LakeViewMergeRetry(info, slot);
     LakeModifyState* state = LakeMergeStateFor(info);
     if (state == NULL || state->retry_slot == NULL)
         return false;
@@ -1113,6 +1118,8 @@ bool LakeMergeRecheckRetry(ResultRelInfo* info, TupleTableSlot** slot)
 
 void LakeMergeRecheckDiscard(ResultRelInfo* info)
 {
+    if (LakeViewWriting(info))
+        return LakeViewMergeDiscard(info);
     LakeModifyState* state = LakeMergeStateFor(info);
     if (state != NULL && state->retry_prepared) {
         LakeReleasePreparedTarget(state);

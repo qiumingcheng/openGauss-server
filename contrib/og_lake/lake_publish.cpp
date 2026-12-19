@@ -1319,7 +1319,7 @@ static void LakeCheckEmptyGvCandidate(LakeTxnTable* table)
 
 /* The cursor uses the original anti-join and external sort. Only its bounded
  * fetch and the Arrow batch are resident, regardless of snapshot size. */
-static void LakeWriteGvBatch(LakeInsertWriter* writer, SPITupleTable* rows, uint32 count)
+static void LakeWriteGvBatch(LakeInsertWriter* writer, SPITupleTable* rows, uint32 count, int64 rowIdLimit)
 {
     TupleDesc desc = rows->tupdesc;
     LakeInlineBinding* binding = writer->binding;
@@ -1343,7 +1343,9 @@ static void LakeWriteGvBatch(LakeInsertWriter* writer, SPITupleTable* rows, uint
                 LakeTemporalValidateDatum(col->type, writer->values[i]);
         }
         int64 id = DatumGetInt64(writer->values[desc->natts - 1]);
-        if (id < 0 || id >= LAKE_REFERENCE_LOCAL_ID_START)
+        /* The legacy adapter reserves a range for local references. A GV
+         * business view stores an independent bigint sequence as payload. */
+        if (id < 0 || id >= rowIdLimit)
             ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("invalid GV compaction row_id")));
         LakeWriteInsertRow(writer);
     }
@@ -1352,7 +1354,7 @@ static void LakeWriteGvBatch(LakeInsertWriter* writer, SPITupleTable* rows, uint
 /* Negative means no adoption and the SQL caller keeps the general path.
  * Once an output is started a failure aborts the operation, never retries it
  * as an INSERT in the same transaction. */
-int64 LakeStageGvInsert(LakeTxnTable* target, const char* query)
+int64 LakeStageGvInsert(LakeTxnTable* target, const char* query, int64 rowIdLimit)
 {
     LakeInlineBinding* binding = target->binding;
     if (!LakeDirectInsertEligible(target) || binding->partition.enabled || target->pending ||
@@ -1410,7 +1412,7 @@ int64 LakeStageGvInsert(LakeTxnTable* target, const char* query)
         MemoryContext scratch = AllocSetContextCreate(context, "GV input batch", ALLOCSET_DEFAULT_SIZES);
         while (count != 0) {
             MemoryContext caller = MemoryContextSwitchTo(scratch);
-            LakeWriteGvBatch(&writer, rows, count);
+            LakeWriteGvBatch(&writer, rows, count, rowIdLimit);
             MemoryContextSwitchTo(caller);
             MemoryContextReset(scratch);
             SPI_freetuptable(rows);

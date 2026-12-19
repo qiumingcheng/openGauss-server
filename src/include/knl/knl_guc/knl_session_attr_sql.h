@@ -133,6 +133,7 @@ typedef struct knl_session_attr_sql {
     bool enable_functional_dependency;
 #endif
     bool enable_ai_stats;
+    bool enable_native_lake_dml;
     int  multi_stats_type;
 
 #ifdef DEBUG_BOUNDED_SORT

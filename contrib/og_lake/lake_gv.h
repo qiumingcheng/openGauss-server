@@ -20,7 +20,7 @@ extern void LakeGvStats(LakeGvState* gv, LakeSourceStats* stats);
 extern bool LakeGvHost(Oid relationOid);
 /* A current read never substitutes a transaction-bound historical view. */
 extern LakeTxnTable* LakeTxnReadCurrentTable(Oid relationOid, Snapshot snapshot);
-extern int64 LakeStageGvInsert(LakeTxnTable* target, const char* query);
+extern int64 LakeStageGvInsert(LakeTxnTable* target, const char* query, int64 rowIdLimit);
 extern LakeGvState* LakeGvOpen(LakeTxnTable* table, bool writing, CommandId cid);
 extern void LakeGvClose(LakeGvState* gv);
 extern void LakeGvRescan(LakeGvState* gv);

@@ -1,0 +1,5 @@
+comment = 'GV dual-view compatibility layer for og_lake'
+default_version = '1.0'
+module_pathname = '$libdir/og_lake'
+relocatable = false
+requires = 'og_lake_gv'

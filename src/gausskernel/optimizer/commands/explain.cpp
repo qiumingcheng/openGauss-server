@@ -16,6 +16,7 @@
 #include "executor/node/nodeAnnIndexscan.h"
 #include "access/datavec/diskann.h"
 #include "access/og_lake.h"
+#include "access/lake_view.h"
 #include "access/og_lake_explain.h"
 #include "access/og_lake_modify_cost.h"
 #include "knl/knl_variable.h"
@@ -2914,13 +2915,20 @@ static void ExplainNode(
             ModifyTable* mt = (ModifyTable*)plan;
             ListCell* elt = NULL;
             ListCell* lc = NULL;
+            if (IsA(plan, ModifyTable) && es->verbose &&
+                LakeViewWriting(((ModifyTableState*)planstate)->resultRelInfo)) {
+                ExplainPropertyText("Lake View Write", "Native", es);
+                if (es->analyze)
+                    ExplainPropertyLong("Lake View Rechecks",
+                        (long)LakeViewRechecks(((ModifyTableState*)planstate)->resultRelInfo), es);
+            }
             if (IsA(plan, ModifyTable) && es->verbose && es->costs)
                 LakeExplainModifyCost((ModifyTableState*)planstate, es);
             if (mt->operation == CMD_MERGE) {
                 bool lakeMerge = false;
 #ifndef ENABLE_MULTIPLE_NODES
                 ResultRelInfo* target = IsA(plan, ModifyTable) ? ((ModifyTableState*)planstate)->resultRelInfo : NULL;
-                lakeMerge = target != NULL && LakeIsNativeForeignRelation(target->ri_RelationDesc);
+                lakeMerge = target != NULL && (LakeIsNativeForeignRelation(target->ri_RelationDesc) || LakeViewWriting(target));
 #endif
                 if (es->analyze) {
                     if (t_thrd.explain_cxt.explain_perf_mode != EXPLAIN_NORMAL && es->planinfo != NULL

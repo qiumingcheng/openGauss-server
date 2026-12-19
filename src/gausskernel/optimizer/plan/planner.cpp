@@ -15,6 +15,7 @@
  */
 #include "postgres.h"
 #include "access/og_lake.h"
+#include "access/lake_view.h"
 #include "knl/knl_variable.h"
 
 #include <limits.h>
@@ -6497,7 +6498,8 @@ static void preprocess_rowmarks(PlannerInfo* root)
         PlanRowMark* newrc = NULL;
 
         i++;
-        if (!bms_is_member(i, rels))
+        /* EPQ substitutes the latest view tuple, not the original source copy. */
+        if (!bms_is_member(i, rels) || LakeViewScan(rte))
             continue;
 
         newrc = makeNode(PlanRowMark);

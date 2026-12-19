@@ -42,6 +42,7 @@
 
 #include "postgres.h"
 #include "access/og_lake.h"
+#include "access/lake_view.h"
 #include "knl/knl_variable.h"
 
 #include "access/htup.h"
@@ -1702,6 +1703,8 @@ void CheckValidResultRel(Relation resultRel, CmdType operation)
              * got the information handy (and given that we really shouldn't
              * get here anyway, it's not worth great exertion to get).
              */
+            if (operation == CMD_MERGE && LakeViewTarget(resultRel))
+                break;
             switch (operation) {
                 case CMD_INSERT:
                     if (trigDesc == NULL || !trigDesc->trig_insert_instead_row) {

@@ -86,6 +86,7 @@
 #include "vecexecutor/vecmergeinto.h"
 #include "access/heapam.h"
 #include "access/og_lake.h"
+#include "access/lake_view.h"
 #include "access/ustore/knl_uheap.h"
 #include "access/ustore/knl_whitebox_test.h"
 #ifdef ENABLE_HTAP
@@ -1178,7 +1179,10 @@ TupleTableSlot* ExecInsertT(ModifyTableState* state, TupleTableSlot* slot, Tuple
      * Note: We fire INSREAD OF ROW TRIGGERS for every attempted insertion except
      * for a MERGE or INSERT ... ON DUPLICATE KEY UPDATE statement.
      */
-    if (
+    if (LakeViewWriting(result_rel_info)) {
+        LakeViewWrite(result_rel_info, slot, CMD_INSERT);
+        new_id = InvalidOid;
+    } else if (
 #ifdef ENABLE_MULTIPLE_NODES	
         state->operation != CMD_MERGE && state->mt_upsert->us_action == UPSERT_NONE &&
 #endif		
@@ -1768,7 +1772,9 @@ TupleTableSlot* ExecDelete(ItemPointer tupleid, Oid deletePartitionOid, int2 buc
     }
 
     /* INSTEAD OF ROW DELETE Triggers */
-    if (result_rel_info->ri_TrigDesc && result_rel_info->ri_TrigDesc->trig_delete_instead_row) {
+    if (LakeViewWriting(result_rel_info)) {
+        slot = LakeViewWrite(result_rel_info, NULL, CMD_DELETE);
+    } else if (result_rel_info->ri_TrigDesc && result_rel_info->ri_TrigDesc->trig_delete_instead_row) {
         HeapTupleData tuple;
 
         Assert(oldtuple != NULL);
@@ -2069,7 +2075,8 @@ end:;
             errno_t errorNo = EOK;
             errorNo = memset_s(&tbuf, sizeof(tbuf), 0, sizeof(tbuf));
             securec_check(errorNo, "\0", "\0");
-            if (result_rel_info->ri_FdwRoutine||LakeHasNativePartitionMarker(result_relation_desc)) {
+            if (result_rel_info->ri_FdwRoutine || LakeHasNativePartitionMarker(result_relation_desc) ||
+                LakeViewWriting(result_rel_info)) {
                 /* FDW/native lake adapter provided the deleted business row;
                  * it has no local tupleid to fetch for DELETE RETURNING. */
                 Assert(!TupIsNull(slot));
@@ -2253,7 +2260,10 @@ TupleTableSlot* ExecUpdate(ItemPointer tupleid,
     }
 
     /* INSTEAD OF ROW UPDATE Triggers */
-    if (
+    if (LakeViewWriting(result_rel_info)) {
+        slot = LakeViewWrite(result_rel_info, slot, CMD_UPDATE);
+        tuple = tableam_tslot_get_tuple_from_slot(result_relation_desc, slot);
+    } else if (
 #ifdef ENABLE_MULTIPLE_NODES
         node->operation != CMD_MERGE &&
 #endif
@@ -3869,7 +3879,7 @@ static TupleTableSlot* ExecModifyTable(PlanState* state)
                 bool isNull = false;
 
                 relkind = result_rel_info->ri_RelationDesc->rd_rel->relkind;
-                if(LakeHasNativePartitionMarker(result_rel_info->ri_RelationDesc)) {
+                if (LakeViewWriting(result_rel_info) || LakeHasNativePartitionMarker(result_rel_info->ri_RelationDesc)) {
                     /* A canonical leaf locator replaces physical heap address
                      * extraction. RecheckMutation validates it before use. */
                 } else if (relkind == RELKIND_RELATION || RELKIND_IS_SEQUENCE(relkind)) {
@@ -4752,6 +4762,8 @@ ModifyTableState* ExecInitModifyTable(ModifyTable* node, EState* estate, int efl
         mt_state->partExprKeyStrArray[relIndex] = partExprKeyStr;
     }
 
+    if (resultRelationNum == 1 && LakeViewTarget(mt_state->resultRelInfo->ri_RelationDesc))
+        LakeViewBegin(mt_state, mt_state->resultRelInfo, eflags);
     if(operation==CMD_UPDATE||operation==CMD_DELETE) {
         for(int target=0;target<resultRelationNum;++target) {
             ResultRelInfo* info=mt_state->resultRelInfo+target;
@@ -4787,6 +4799,8 @@ void ExecEndModifyTable(ModifyTableState* node)
      */
     for (i = 0; i < node->mt_nplans; i++) {
         ResultRelInfo* result_rel_info = node->resultRelInfo + i;
+        if (LakeViewWriting(result_rel_info))
+            LakeViewEnd(result_rel_info);
         if(LakeHasNativePartitionMarker(result_rel_info->ri_RelationDesc))
             LakeNativePartitionEndModify(result_rel_info);
 

@@ -24,6 +24,7 @@
 #include "pgstat.h"
 
 #include "access/og_lake.h"
+#include "access/lake_view.h"
 #include "access/sysattr.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/makefuncs.h"
@@ -812,6 +813,22 @@ static void checkUnsupportedCases(ParseState* pstate, MergeStmt* stmt, bool lake
     /* Check unsupported relation kind. Only a native lake foreign target has
      * the complete MERGE planner and executor contract in this branch. */
     bool foreign_merge_target = LakeIsNativeForeignRelation(targetrel);
+    bool viewTarget = LakeViewTarget(targetrel);
+    if (viewTarget) {
+        bool seenInsert = false;
+        bool seenUpdate = false;
+        ListCell* cell = NULL;
+        foreach (cell, stmt->mergeWhenClauses) {
+            MergeWhenClause* action = (MergeWhenClause*)lfirst(cell);
+            if (stmt->is_insert_update || lakeActions ||
+                !((action->commandType == CMD_UPDATE && !seenUpdate) ||
+                  (action->commandType == CMD_INSERT && !seenInsert)))
+                ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                    errmsg("GV view MERGE supports one matched UPDATE and one unmatched INSERT")));
+            seenUpdate |= action->commandType == CMD_UPDATE;
+            seenInsert |= action->commandType == CMD_INSERT;
+        }
+    }
 #ifdef ENABLE_MULTIPLE_NODES
     bool allowLakeActions = false;
 #else
@@ -820,7 +837,7 @@ static void checkUnsupportedCases(ParseState* pstate, MergeStmt* stmt, bool lake
     if (lakeActions && !allowLakeActions)
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
             errmsg("MERGE BY SOURCE and star actions require a single-node native lake target")));
-    if (!(RelationIsCUFormat(targetrel) || RelationIsRowFormat(targetrel) || foreign_merge_target))
+    if (!(RelationIsCUFormat(targetrel) || RelationIsRowFormat(targetrel) || foreign_merge_target || viewTarget))
         ereport(ERROR,
             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                 errmsg("Target relation type is not supported for %s",
