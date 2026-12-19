@@ -199,10 +199,26 @@ void LakeTxnRejectBoundSnapshotWrite(Oid serverOid)
     }
 }
 
-static inline void LakeTxnPinCatalogRead(LakeTxnCatalog* catalog)
+/* Registration can fail at the shared pin limit. Only link fully registered
+ * objects: the caller frees their context on error, before subabort walks it. */
+static void LakeLinkJournal(LakeTxnState* state, LakeTxnTable* table, bool newCatalog)
 {
-    if (catalog != NULL && catalog->active && !catalog->snapshot_bound && catalog->read_snapshot >= 0)
+    LakeTxnCatalog* catalog = table->catalog;
+    if (catalog->active && !catalog->snapshot_bound && catalog->read_snapshot >= 0)
         LakeSnapshotPinRegister(catalog->server_oid, catalog->read_snapshot, "TXN_READ", (uint64)catalog);
+    table->next = catalog->tables;
+    catalog->tables = table;
+    if (newCatalog) {
+        catalog->next = state->catalogs;
+        state->catalogs = catalog;
+    }
+}
+
+static void LakeLinkReadView(LakeTxnState* state, LakeTxnTable* view, int64 snapshotId)
+{
+    LakeSnapshotPinRegister(view->catalog->server_oid, snapshotId, "STATEMENT_VIEW", (uint64)view);
+    view->read_next = state->read_views;
+    state->read_views = view;
 }
 
 void LakeTxnBindCatalogSnapshot(Oid serverOid, const char* serverName, int64 snapshotId,
@@ -247,9 +263,9 @@ void LakeTxnBindCatalogSnapshot(Oid serverOid, const char* serverName, int64 sna
         catalog->bound_visible_head = visibleHead;
         catalog->owner_subid = GetCurrentSubTransactionId();
         catalog->active = true;
+        LakeSnapshotPinRegister(serverOid, snapshotId, "BOUND_SNAPSHOT", (uint64)catalog);
         catalog->next = state->catalogs;
         state->catalogs = catalog;
-        LakeSnapshotPinRegister(serverOid, snapshotId, "BOUND_SNAPSHOT", (uint64)catalog);
         MemoryContextSwitchTo(caller);
     }
     PG_CATCH();
@@ -365,13 +381,6 @@ LakeTxnTable* LakeTxnAdoptCreatedTable(LakeTxnCatalog* catalog,
             /* Already charged into this pending object's staged_bytes. */
             LakeCopyColumnDefault(&binding->columns[i],&input->columns[i],NULL); }
         table->descriptor=LakeTxnCopyHostDescriptor(binding,RelationGetDescr(relation)); heap_close(relation,NoLock);
-        HASHCTL control; errno_t rc=memset_s(&control,sizeof(control),0,sizeof(control));securec_check(rc,"","");
-        control.hcxt=context;control.keysize=sizeof(LakeOriginKey);control.entrysize=sizeof(LakeOriginEntry);
-        table->origin_index=hash_create("Native lake origin versions",16,&control,HASH_ELEM|HASH_BLOBS|HASH_CONTEXT);
-        control.keysize=sizeof(uint64);control.entrysize=sizeof(LakeLogicalOriginEntry);
-        table->logical_origin_index=hash_create("Native lake logical origins",16,&control,HASH_ELEM|HASH_BLOBS|HASH_CONTEXT);
-        control.keysize=sizeof(uint64);control.entrysize=sizeof(LakeTokenEntry);
-        table->token_index=hash_create("Native lake local versions",128,&control,HASH_ELEM|HASH_BLOBS|HASH_CONTEXT);
         LakePendingTable* pending=(LakePendingTable*)palloc0(sizeof(LakePendingTable));
         pending->object_token=token;pending->relation_oid=input->relation_oid;
         pending->owner_subid=table->owner_subid;pending->create_command_id=GetCurrentCommandId(false);
@@ -392,11 +401,10 @@ LakeTxnTable* LakeTxnAdoptCreatedTable(LakeTxnCatalog* catalog,
         LakeObjectTokenEntry* byToken=(LakeObjectTokenEntry*)hash_search(state->objects_by_token,&token,HASH_ENTER,&found);
         if(found) ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("native lake object token was reused")));
         tokenIndexed=true;byToken->object=pending;
-        table->next=catalog->tables;catalog->tables=table;
+        LakeHostReserveDeferredPublish(input, GetCurrentSubTransactionId());
         catalog->read_snapshot=catalog->read_snapshot<0?input->snapshot_id:
             (LakeRowLocksEnabled()?Min(catalog->read_snapshot,input->snapshot_id):input->snapshot_id);
-        LakeTxnPinCatalogRead(catalog);
-        LakeHostReserveDeferredPublish(input, GetCurrentSubTransactionId());
+        LakeLinkJournal(state, table, false);
         state->staged_bytes+=charge;state->writable_server=input->server_oid;
         MemoryContextSwitchTo(caller);
     }
@@ -506,35 +514,13 @@ LakeTxnTable* LakeTxnReadTable(Oid relationOid, Snapshot snapshot)
          * new independent persistent copy of host default expression text. */
         LakeReserveColumnMapBytes(binding,LakeTxnHostConstraintBytes(binding,RelationGetDescr(host)));
         result->descriptor = LakeTxnCopyHostDescriptor(binding,RelationGetDescr(host));
-        HASHCTL hashControl;
-        errno_t rc = memset_s(&hashControl, sizeof(hashControl), 0, sizeof(hashControl));
-        securec_check(rc, "", "");
-        hashControl.hcxt = tableContext;
-        hashControl.keysize = sizeof(LakeOriginKey);
-        hashControl.entrysize = sizeof(LakeOriginEntry);
-        result->origin_index = hash_create("Native lake origin versions", 128, &hashControl,
-            HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-        hashControl.keysize=sizeof(uint64);hashControl.entrysize=sizeof(LakeLogicalOriginEntry);
-        result->logical_origin_index=hash_create("Native lake logical origins",128,&hashControl,
-            HASH_ELEM|HASH_BLOBS|HASH_CONTEXT);
-        hashControl.keysize = sizeof(uint64);
-        hashControl.entrysize = sizeof(LakeTokenEntry);
-        result->token_index = hash_create("Native lake local versions", 128, &hashControl,
-            HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
         result->catalog = catalog;
         result->owner_subid = GetCurrentSubTransactionId();
         result->active = true;
         result->statement_snapshot=tableSnapshot;result->statement_rc=statementRc;
         if(statementRc)catalog->read_snapshot=Min(catalog->read_snapshot,binding->snapshot_id);
         heap_close(host, NoLock);
-        /* Link only after construction succeeds; error cleanup owns all else. */
-        result->next = catalog->tables;
-        catalog->tables = result;
-        if (newCatalogContext != NULL) {
-            catalog->next = state->catalogs;
-            state->catalogs = catalog;
-        }
-        LakeTxnPinCatalogRead(catalog);
+        LakeLinkJournal(state, result, newCatalogContext != NULL);
         MemoryContextSwitchTo(previous);
     }
     PG_CATCH();
@@ -636,16 +622,8 @@ LakeTxnTable* LakeTxnReadNativePartitionTable(Relation parent,
         result->catalog=catalog;
         result->owner_subid=GetCurrentSubTransactionId();result->active=true;result->statement_rc=true;
         result->native_leaf_partition_oid=identity->leaf_partition_oid;result->native_partition_no=identity->partition_no;
-        HASHCTL control={};control.hcxt=tableContext;control.keysize=sizeof(LakeOriginKey);control.entrysize=sizeof(LakeOriginEntry);
-        result->origin_index=hash_create("Native leaf origin versions",128,&control,HASH_ELEM|HASH_BLOBS|HASH_CONTEXT);
-        control.keysize=sizeof(uint64);control.entrysize=sizeof(LakeLogicalOriginEntry);
-        result->logical_origin_index=hash_create("Native leaf logical origins",128,&control,HASH_ELEM|HASH_BLOBS|HASH_CONTEXT);
-        control.entrysize=sizeof(LakeTokenEntry);
-        result->token_index=hash_create("Native leaf local versions",128,&control,HASH_ELEM|HASH_BLOBS|HASH_CONTEXT);
         catalog->read_snapshot=catalog->read_snapshot<0?own.binding->snapshot_id:Min(catalog->read_snapshot,own.binding->snapshot_id);
-        result->next=catalog->tables;catalog->tables=result;
-        if(newCatalogContext){catalog->next=state->catalogs;state->catalogs=catalog;}
-        LakeTxnPinCatalogRead(catalog);
+        LakeLinkJournal(state, result, newCatalogContext != NULL);
         MemoryContextSwitchTo(caller);
     } PG_CATCH(); {
         MemoryContextSwitchTo(caller);
@@ -674,6 +652,12 @@ Snapshot LakeTxnBusinessSnapshot(const LakeTxnTable* table)
 static LakeTxnTable* LakeTxnCreateStatementView(LakeTxnTable* root,Oid relationOid,Snapshot snapshot)
 {
     if(!LakeRowLocksEnabled())return root;
+    /* A concurrent 0.16 -> 0.17 upgrade changes origin lookup from version
+     * to logical row. Never reinterpret entries written under the old key. */
+    if (!root->statement_rc && LakeTxnIndexCount(root->origin_index) != 0)
+        ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+            errmsg("native lake row locking changed after a row was modified"),
+            errhint("Retry the transaction after the extension upgrade.")));
     LakeTxnState* state=LakeGetTransactionState();
     MemoryContext caller=CurrentMemoryContext;
     MemoryContext context=AllocSetContextCreate(state->context,"Native lake statement view",
@@ -707,9 +691,9 @@ static LakeTxnTable* LakeTxnCreateStatementView(LakeTxnTable* root,Oid relationO
         view->pending=root->pending;
         view->native_leaf_partition_oid=root->native_leaf_partition_oid;view->native_partition_no=root->native_partition_no;
         view->owner_subid=GetCurrentSubTransactionId();view->active=true;view->journal=root;
-        view->statement_snapshot=registered;view->statement_rc=true;root->statement_rc=true;
-        view->read_next=state->read_views;state->read_views=view;
-        LakeSnapshotPinRegister(view->catalog->server_oid,view->binding->snapshot_id,"STATEMENT_VIEW",(uint64)view);
+        view->statement_snapshot=registered;view->statement_rc=true;
+        LakeLinkReadView(state, view, binding->snapshot_id);
+        root->statement_rc = true;
         MemoryContextSwitchTo(caller);
     }
     PG_CATCH();
@@ -750,9 +734,7 @@ static LakeTxnTable* LakeTxnCreateBoundSnapshotReadView(LakeTxnCatalog* bound, O
         view->statement_snapshot = registered;
         view->statement_rc = true;
         view->stream_readonly = true;
-        view->read_next = state->read_views;
-        state->read_views = view;
-        LakeSnapshotPinRegister(bound->server_oid, bound->bound_snapshot_id, "STATEMENT_VIEW", (uint64)view);
+        LakeLinkReadView(state, view, bound->bound_snapshot_id);
         MemoryContextSwitchTo(caller);
     }
     PG_CATCH();
@@ -827,6 +809,22 @@ static LakeRowLocator LakeResolvedLocator(LakeTxnTable* view,const LakeInlineRow
     return locator;
 }
 
+/* A statement snapshot can see a newer version of the same logical row.
+ * Keep the exact version in identity->origin for conflict checks. Legacy
+ * fixed-snapshot tables still distinguish origins by (row_id, begin). */
+static LakeOriginKey LakeJournalOriginKey(const LakeTxnTable* table, int64 rowId, uint64 begin)
+{
+    return {(uint64)rowId, table->statement_rc ? 0 : begin};
+}
+
+static LakeTxnIdentity* LakeJournalOrigin(const LakeTxnTable* table, int64 rowId, uint64 begin)
+{
+    if (table->origin_index == NULL) return NULL;
+    LakeOriginKey key = LakeJournalOriginKey(table, rowId, begin);
+    LakeOriginEntry* entry = (LakeOriginEntry*)hash_search(table->origin_index, &key, HASH_FIND, NULL);
+    return entry == NULL ? NULL : entry->identity;
+}
+
 bool LakeTxnResolveLatestRow(LakeTxnTable* table,int64 rowId,CommandId limit,
     TupleTableSlot* output,LakeRowLocator* locator,LakeTxnTable** resolvedView)
 {
@@ -837,10 +835,9 @@ bool LakeTxnResolveLatestRow(LakeTxnTable* table,int64 rowId,CommandId limit,
         ereport(ERROR,(errcode(ERRCODE_DATATYPE_MISMATCH),errmsg("native lake latest-row output requires the business row descriptor")));
     ExecClearTuple(output);
     if(resolvedView!=NULL)*resolvedView=table;
-    uint64 key=(uint64)rowId;
-    LakeLogicalOriginEntry* own=(LakeLogicalOriginEntry*)hash_search(root->logical_origin_index,&key,HASH_FIND,NULL);
-    if(own!=NULL) {
-        LakeTxnRow* row=LakeTxnVisibleVersion(own->identity,limit);
+    LakeTxnIdentity* own = LakeJournalOrigin(root, rowId, 0);
+    if (own != NULL) {
+        LakeTxnRow* row = LakeTxnVisibleVersion(own, limit);
         if(row!=NULL) {
             if(!LakeTxnRowHasPayload(row))return false;
             LakeInlineRowIdentity identity;errno_t rc=memset_s(&identity,sizeof(identity),0,sizeof(identity));securec_check(rc,"","");
@@ -911,9 +908,7 @@ bool LakeTxnPristineModifyRoot(const LakeTxnTable* root)
         !OidIsValid(root->native_leaf_partition_oid)&&root->pending==NULL&&
         root->first_modify==NULL&&root->active_rows==0&&root->identities==NULL&&
         root->delete_attempts==NULL&&root->rows==NULL&&root->tail==NULL&&
-        root->origin_index!=NULL&&root->logical_origin_index!=NULL&&root->token_index!=NULL&&
-        hash_get_num_entries(root->origin_index)==0&&hash_get_num_entries(root->logical_origin_index)==0&&
-        hash_get_num_entries(root->token_index)==0;
+        LakeTxnIndexCount(root->origin_index) == 0 && LakeTxnIndexCount(root->token_index) == 0;
 }
 
 bool LakeTxnFirstModifyHistoryEnabled(const LakeTxnState* state)
@@ -1060,22 +1055,40 @@ bool LakeTxnHidesInlineRow(LakeTxnTable* table, int64 rowId, int64 begin, Comman
 {
     table=LakeTxnJournalTable(table);
     if(table->stream_readonly)return false; /* admission excludes own writes */
-    if(table->statement_rc) {
-        uint64 key=(uint64)rowId;
-        LakeLogicalOriginEntry* logical=(LakeLogicalOriginEntry*)hash_search(table->logical_origin_index,&key,HASH_FIND,NULL);
-        return logical!=NULL&&LakeTxnVisibleVersion(logical->identity,commandLimit)!=NULL;
-    }
-    LakeOriginKey key = {(uint64)rowId, (uint64)begin};
-    LakeOriginEntry* found = (LakeOriginEntry*)hash_search(table->origin_index, &key, HASH_FIND, NULL);
-    return found != NULL && LakeTxnVisibleVersion(found->identity, commandLimit) != NULL;
+    LakeTxnIdentity* identity = LakeJournalOrigin(table, rowId, begin);
+    return identity != NULL && LakeTxnVisibleVersion(identity, commandLimit) != NULL;
 }
 
 bool LakeTxnTableHasChanges(const LakeTxnTable* table)
 {
-    if(table->journal!=NULL)table=table->journal;
-    for (LakeTxnIdentity* identity = table->identities; identity != NULL; identity = identity->next)
-        if (identity->head != NULL && (identity->committed_origin || LakeTxnRowHasPayload(identity->head))) return true;
-    return false;
+    if (table->journal != NULL) table = table->journal;
+    /* Insert then delete leaves no live row and no committed origin. */
+    return table->active_rows != 0 || LakeTxnIndexCount(table->origin_index) != 0;
+}
+
+static void LakeEnsureJournalIndexes(LakeTxnTable* table, bool needOrigin)
+{
+    if (table->token_index != NULL && (!needOrigin || table->origin_index != NULL)) return;
+    HASHCTL control = {};
+    control.hcxt = table->context;
+    const int flags = HASH_ELEM | HASH_BLOBS | HASH_CONTEXT;
+    if (table->token_index == NULL) {
+        control.keysize = sizeof(uint64);
+        control.entrysize = sizeof(LakeTokenEntry);
+        table->token_index = hash_create("Native lake local versions", 128, &control, flags);
+    }
+    if (needOrigin && table->origin_index == NULL) {
+        control.keysize = sizeof(LakeOriginKey);
+        control.entrysize = sizeof(LakeOriginEntry);
+        table->origin_index = hash_create("Native lake origins", 128, &control, flags);
+    }
+}
+
+static void LakeSetJournalHead(LakeTxnTable* table, LakeTxnIdentity* identity, LakeTxnRow* head)
+{
+    if (LakeTxnRowHasPayload(identity->head)) --table->active_rows;
+    identity->head = head;
+    if (LakeTxnRowHasPayload(head)) ++table->active_rows;
 }
 
 /* Append an immutable after-image or tombstone. Construct everything before
@@ -1123,15 +1136,16 @@ static void LakeAppendVersion(LakeTxnTable* table, LakeTxnIdentity* identity,
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("native lake inline transaction exceeds the write-set limit")));
     if (state->next_token == PG_UINT64_MAX || table->active_rows == PG_INT64_MAX)
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("native lake transaction identity space is exhausted")));
+    LakeEnsureJournalIndexes(table, newOrigin != NULL);
     MemoryContext previous = CurrentMemoryContext;
     MemoryContext scratch = AllocSetContextCreate(state->context, "Native lake input row",
         ALLOCSET_DEFAULT_MINSIZE, ALLOCSET_DEFAULT_INITSIZE, ALLOCSET_DEFAULT_MAXSIZE);
     LakeTxnRow* volatile ownedRow = NULL;
     LakeTxnIdentity* volatile ownedIdentity = NULL;
-    volatile bool tokenIndexed = false, originIndexed = false,logicalIndexed=false;
+    volatile bool tokenIndexed = false, originIndexed = false;
     uint64 token = state->next_token;
-    LakeOriginKey key = {newOrigin == NULL ? 0 : (uint64)newOrigin->row_id,
-        newOrigin == NULL ? 0 : newOrigin->begin_snapshot};
+    LakeOriginKey key = {};
+    if (newOrigin != NULL) key = LakeJournalOriginKey(table, newOrigin->row_id, newOrigin->begin_snapshot);
     PG_TRY();
     {
         MemoryContextSwitchTo(scratch);
@@ -1145,12 +1159,13 @@ static void LakeAppendVersion(LakeTxnTable* table, LakeTxnIdentity* identity,
                 nulls[h]=slot->tts_isnull[h];values[h]=slot->tts_values[h];
                 if (!nulls[h] && (LakeNativeTypeByOid(table->binding->columns[i].type)->fixed_width<0||
                     table->binding->columns[i].type==NUMERICOID))
-                    values[h] = PointerGetDatum(PG_DETOAST_DATUM_COPY(values[h]));
+                    values[h] = PointerGetDatum(PG_DETOAST_DATUM(values[h]));
             }
             flat = heap_form_tuple(table->descriptor, values, nulls);
         }
         Size journalBytes = sizeof(LakeTxnRow) + sizeof(LakeTokenEntry) +
-            (identity == NULL ? sizeof(LakeTxnIdentity) + sizeof(LakeOriginEntry) + sizeof(LakeLogicalOriginEntry) : 0);
+            (identity == NULL ? sizeof(LakeTxnIdentity) : 0) +
+            (newOrigin != NULL ? sizeof(LakeOriginEntry) : 0);
         Size bytes=journalBytes+(!spillEnabled&&flat!=NULL?(Size)flat->t_len+sizeof(HeapTupleData):0);
         if (bytes > LAKE_INLINE_TXN_MEMORY_LIMIT || state->staged_bytes > LAKE_INLINE_TXN_MEMORY_LIMIT - bytes)
             ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
@@ -1162,7 +1177,6 @@ static void LakeAppendVersion(LakeTxnTable* table, LakeTxnIdentity* identity,
         bytes=journalBytes+residentBytes;
         if (identity == NULL) {
             ownedIdentity = (LakeTxnIdentity*)palloc0(sizeof(LakeTxnIdentity));
-            ownedIdentity->owner_subid = GetCurrentSubTransactionId();
             if (newOrigin != NULL) { ownedIdentity->committed_origin = true; ownedIdentity->origin = *newOrigin; }
         }
         LakeTxnIdentity* target = identity == NULL ? ownedIdentity : identity;
@@ -1171,9 +1185,8 @@ static void LakeAppendVersion(LakeTxnTable* table, LakeTxnIdentity* identity,
         ownedRow->charged_bytes = bytes;
         ownedRow->command_id = commandId;
         ownedRow->owner_subid = GetCurrentSubTransactionId();
-        ownedRow->local_token = token;
         ownedRow->statement_token = statementToken;
-        ownedRow->active = true;
+        ownedRow->prev = table->tail;
         bool existed = false;
         LakeTokenEntry* tokenEntry = (LakeTokenEntry*)hash_search(table->token_index, &token, HASH_ENTER, &existed);
         if (existed) ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("duplicate native lake local version token")));
@@ -1184,17 +1197,9 @@ static void LakeAppendVersion(LakeTxnTable* table, LakeTxnIdentity* identity,
             if (existed) ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("duplicate native lake origin version")));
             originIndexed = true;
             originEntry->identity = target;
-            if(table->statement_rc) {
-                uint64 rowid=(uint64)newOrigin->row_id;
-                LakeLogicalOriginEntry* logical=(LakeLogicalOriginEntry*)hash_search(table->logical_origin_index,&rowid,HASH_ENTER,&existed);
-                if(existed)ereport(ERROR,(errcode(ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION),errmsg("native lake logical row was already modified")));
-                logicalIndexed=true;logical->identity=target;
-            }
         }
         if (ownedIdentity != NULL) { ownedIdentity->next = table->identities; table->identities = ownedIdentity; }
-        if (LakeTxnRowHasPayload(target->head)) --table->active_rows;
-        target->head = ownedRow;
-        if (LakeTxnRowHasPayload(ownedRow)) ++table->active_rows;
+        LakeSetJournalHead(table, target, ownedRow);
         if (table->tail != NULL) table->tail->next = ownedRow; else table->rows = ownedRow;
         table->tail = ownedRow;
         ++state->next_token;
@@ -1207,7 +1212,6 @@ static void LakeAppendVersion(LakeTxnTable* table, LakeTxnIdentity* identity,
         MemoryContextSwitchTo(previous);
         if (tokenIndexed) (void)hash_search(table->token_index, &token, HASH_REMOVE, NULL);
         if (originIndexed) (void)hash_search(table->origin_index, &key, HASH_REMOVE, NULL);
-        if(logicalIndexed){uint64 rowid=(uint64)newOrigin->row_id;(void)hash_search(table->logical_origin_index,&rowid,HASH_REMOVE,NULL);}
         if (ownedRow != NULL&&ownedRow->payload_kind==LAKE_PAYLOAD_RESIDENT&&ownedRow->tuple!=NULL)
             heap_freetuple(ownedRow->tuple);
         if (ownedRow != NULL) pfree(ownedRow);
@@ -1232,7 +1236,8 @@ LakeTxnRow* LakeTxnResolvePrivateVersion(LakeTxnTable* table, const LakeRowLocat
     if(locator->source!=LAKE_LOCATOR_TXN)
         ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),errmsg("expected a transaction-private lake locator")));
     uint64 token=locator->local_version_token;
-    LakeTokenEntry* entry=(LakeTokenEntry*)hash_search(table->token_index,&token,HASH_FIND,NULL);
+    LakeTokenEntry* entry = table->token_index == NULL ? NULL :
+        (LakeTokenEntry*)hash_search(table->token_index, &token, HASH_FIND, NULL);
     if(entry==NULL || !LakeTxnRowHasPayload(entry->row))
         ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),errmsg("native lake private version is no longer available")));
     LakeTxnRow* row=entry->row;
@@ -1246,32 +1251,30 @@ LakeTxnRow* LakeTxnResolvePrivateVersion(LakeTxnTable* table, const LakeRowLocat
 void LakeTxnModifyRow(LakeTxnTable* table, const LakeRowLocator* locator,
     TupleTableSlot* newValue, CommandId commandId, uint64 statementToken)
 {
+    if (locator->source == LAKE_LOCATOR_TXN) {
+        LakeTxnIdentity* identity = LakeTxnResolvePrivateVersion(table, locator, commandId)->identity;
+        LakeAppendVersion(LakeTxnJournalTable(table), identity, NULL, newValue, commandId, statementToken);
+        return;
+    }
     LakeValidateInlineLocator(locator, table, LakeTxnNonce(), commandId);
-    if(locator->source==LAKE_LOCATOR_TXN) {
-        LakeTxnIdentity* identity=LakeTxnResolvePrivateVersion(table,locator,commandId)->identity;
-        LakeAppendVersion(LakeTxnJournalTable(table),identity,NULL,newValue,commandId,statementToken);return;
-    }
-    table=LakeTxnJournalTable(table);
-    LakeTxnIdentity* identity = NULL;
-    if (locator->source == LAKE_LOCATOR_INLINE || locator->source == LAKE_LOCATOR_FILE) {
-        if (locator->row_id >= LAKE_REFERENCE_LOCAL_ID_START)
-            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                errmsg("native lake committed row ID overlaps the fixed reference transaction-local range")));
-        LakeOriginKey key = {(uint64)locator->row_id, locator->begin_snapshot};
-        LakeOriginEntry* entry = (LakeOriginEntry*)hash_search(table->origin_index, &key, HASH_FIND, NULL);
-        if (entry != NULL) identity = entry->identity;
-        if(identity!=NULL && (identity->origin.source!=locator->source ||
-            (locator->source==LAKE_LOCATOR_FILE && (identity->origin.file_id!=locator->file_id ||
-                identity->origin.file_row_position!=locator->file_row_position))))
-            ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("one native lake logical version has multiple physical origins")));
-        if (identity != NULL && identity->head != NULL)
+    table = LakeTxnJournalTable(table);
+    if (locator->row_id >= LAKE_REFERENCE_LOCAL_ID_START)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("native lake committed row ID overlaps the fixed reference transaction-local range")));
+    LakeTxnIdentity* identity = LakeJournalOrigin(table, locator->row_id, locator->begin_snapshot);
+    if (identity != NULL) {
+        const LakeRowLocator* old = &identity->origin;
+        if (old->begin_snapshot != locator->begin_snapshot)
             ereport(ERROR, (errcode(ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION),
-                errmsg("native lake old version was already modified by another operation")));
-    } else {
-        identity=LakeTxnResolvePrivateVersion(table,locator,commandId)->identity;
+                errmsg("native lake logical row was already modified")));
+        if (old->source != locator->source || (locator->source == LAKE_LOCATOR_FILE &&
+            (old->file_id != locator->file_id || old->file_row_position != locator->file_row_position)))
+            ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+                errmsg("one native lake logical version has multiple physical origins")));
+        ereport(ERROR, (errcode(ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION),
+            errmsg("native lake old version was already modified by another operation")));
     }
-    LakeAppendVersion(table, identity, locator->source != LAKE_LOCATOR_TXN ? locator : NULL,
-        newValue, commandId, statementToken);
+    LakeAppendVersion(table, NULL, locator, newValue, commandId, statementToken);
 }
 
 LakeTxnRow* LakeTxnNextRow(LakeTxnTable* table, LakeTxnRow** cursor,
@@ -1389,11 +1392,46 @@ void LakeTxnSubCommit(void* pointer, SubTransactionId child, SubTransactionId pa
                 }
                 attemptLink = &attempt->next;
             }
-            for (LakeTxnIdentity* identity = table->identities; identity != NULL; identity = identity->next)
-                if (identity->owner_subid == child) identity->owner_subid = parent;
-            for (LakeTxnRow* row = table->rows; row != NULL; row = row->next)
-                if (row->owner_subid == child) row->owner_subid = parent;
+            /* A child owns a contiguous suffix. Released descendants have
+             * already transferred their entries to this child. */
+            for (LakeTxnRow* row = table->tail; row != NULL && row->owner_subid == child; row = row->prev)
+                row->owner_subid = parent;
         }
+    }
+}
+
+static void LakeRollbackTableRows(LakeTxnState* state, LakeTxnTable* table, SubTransactionId child, bool removeTable)
+{
+    while (table->tail != NULL && (removeTable || table->tail->owner_subid == child)) {
+        LakeTxnRow* row = table->tail;
+        LakeTxnIdentity* identity = row->identity;
+        Assert(identity->head == row);
+        LakeSetJournalHead(table, identity, row->previous_version);
+        if (identity->head == NULL) {
+            /* First versions prepend identities, so undo removes the first
+             * identity even if writes to different rows were interleaved. */
+            Assert(table->identities == identity);
+            table->identities = identity->next;
+            if (identity->committed_origin) {
+                const LakeRowLocator* origin = &identity->origin;
+                LakeOriginKey key = LakeJournalOriginKey(table, origin->row_id, origin->begin_snapshot);
+                (void)hash_search(table->origin_index, &key, HASH_REMOVE, NULL);
+            }
+            pfree(identity);
+        }
+        table->tail = row->prev;
+        if (table->tail != NULL) table->tail->next = NULL;
+        else table->rows = NULL;
+        (void)hash_search(table->token_index, &row->local_token, HASH_REMOVE, NULL);
+        Assert(state->staged_bytes >= row->charged_bytes);
+        state->staged_bytes -= row->charged_bytes;
+        if (row->payload_kind == LAKE_PAYLOAD_RESIDENT) {
+            Size bytes = sizeof(HeapTupleData) + (Size)row->payload_length;
+            Assert(state->resident_payload_bytes >= bytes);
+            state->resident_payload_bytes -= bytes;
+            heap_freetuple(row->tuple);
+        }
+        pfree(row);
     }
 }
 
@@ -1490,44 +1528,7 @@ void LakeTxnSubAbort(void* pointer, SubTransactionId child)
                     pfree(attempt);
                 } else attemptLink = &attempt->next;
             }
-            LakeTxnIdentity** identityLink = &table->identities;
-            while (*identityLink != NULL) {
-                LakeTxnIdentity* identity = *identityLink;
-                while (identity->head != NULL && (removeTable || identity->head->owner_subid == child))
-                    identity->head = identity->head->previous_version;
-                if (identity->head == NULL) {
-                    *identityLink = identity->next;
-                    if (identity->committed_origin) {
-                        LakeOriginKey key = {(uint64)identity->origin.row_id, identity->origin.begin_snapshot};
-                        (void)hash_search(table->origin_index, &key, HASH_REMOVE, NULL);
-                        uint64 rowid=(uint64)identity->origin.row_id;
-                        (void)hash_search(table->logical_origin_index,&rowid,HASH_REMOVE,NULL);
-                    }
-                    pfree(identity);
-                } else identityLink = &identity->next;
-            }
-            LakeTxnRow** rowLink = &table->rows;
-            table->tail = NULL;
-            table->active_rows = 0;
-            while (*rowLink != NULL) {
-                LakeTxnRow* row = *rowLink;
-                if (row->owner_subid == child || removeTable) {
-                    *rowLink = row->next;
-                    (void)hash_search(table->token_index, &row->local_token, HASH_REMOVE, NULL);
-                    Assert(state->staged_bytes >= row->charged_bytes);
-                    state->staged_bytes -= row->charged_bytes;
-                    if (row->payload_kind==LAKE_PAYLOAD_RESIDENT) {
-                        Size payloadBytes=sizeof(HeapTupleData)+(Size)row->payload_length;
-                        Assert(state->resident_payload_bytes>=payloadBytes);
-                        state->resident_payload_bytes-=payloadBytes;
-                        heap_freetuple(row->tuple);
-                    }
-                    pfree(row);
-                } else {
-                    if (row->identity->head == row && LakeTxnRowHasPayload(row)) ++table->active_rows;
-                    table->tail = row; rowLink = &row->next;
-                }
-            }
+            LakeRollbackTableRows(state, table, child, removeTable);
             if(!removeTable&&table->first_modify!=NULL&&table->first_modify->owner_subid==child) {
                 /* First admission required a pristine root. All child rows,
                  * identities and attempts have now been removed above, and
@@ -1594,8 +1595,7 @@ void LakeTxnForgetReadOnlyTableForRename(Oid relationOid)
             LakeTxnTable* table=*link;
             if(table->binding->relation_oid!=relationOid){link=&table->next;continue;}
             if(table->pending!=NULL || table->rows!=NULL || table->delete_attempts!=NULL || table->identities!=NULL ||
-               table->active_rows!=0 || hash_get_num_entries(table->origin_index)!=0 ||
-               hash_get_num_entries(table->logical_origin_index)!=0 || hash_get_num_entries(table->token_index)!=0)
+               table->active_rows != 0 || LakeTxnIndexCount(table->origin_index) != 0 || LakeTxnIndexCount(table->token_index) != 0)
                 ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("native lake column RENAME cannot forget a writable or local table")));
             *link=table->next;
             if(table->statement_snapshot!=NULL)

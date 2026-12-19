@@ -7,6 +7,7 @@ and a private storage directory and keeps them for inspection.
 """
 import argparse
 import concurrent.futures
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ from psycopg2.extras import register_default_json
 from native_cost_ledger import unique_object
 
 SHAPE = '(id int, txt text, flag int)'
+PARTITION_SHAPE = '(shard int,id int,val int)'
 OPTIONS = " SERVER lake_srv OPTIONS(binding_mode 'create',lake_schema 'main')"
 STAR = ' WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *'
 SYNC = STAR + ' WHEN NOT MATCHED BY SOURCE THEN DELETE'
@@ -474,7 +476,8 @@ class Suite:
             self.check(f'microbatch {epoch+1}', self.rows('micro'), sorted(expected.values()))
         self.result['micro'] = dict(batches=len(timings), per_batch=32, rows=len(expected), seconds=timings)
 
-    def partition(self):
+    @contextmanager
+    def partition_fixture(self, two_file_rows=False):
         # Use the actual two-leaf binding path from native_lake_costs.py.
         db = 'merge_part_' + self.token
         run(self.admin, f'CREATE DATABASE {db}')
@@ -483,15 +486,16 @@ class Suite:
         try:
             self.setup('0.35', 'partition')
             q = self.q
-            shape = '(shard int,id int,val int)'
-            q('CREATE TABLE parent ' + shape + ' PARTITION BY RANGE(shard) '
+            q('CREATE TABLE parent ' + PARTITION_SHAPE + ' PARTITION BY RANGE(shard) '
               '(PARTITION part_low VALUES LESS THAN(10),PARTITION part_high VALUES LESS THAN(20))')
             q('ALTER TABLE parent ENABLE ROW MOVEMENT')
             leaves, sources = [], []
             for name, shard in [('part_low',1),('part_high',11)]:
-                self.lake(name, shape)
+                self.lake(name, PARTITION_SHAPE)
                 q(f'INSERT INTO {name} VALUES({shard},{shard},0)')
                 if shard == 1:
+                    if two_file_rows:
+                        q(f'INSERT INTO {name} VALUES(2,2,0)')
                     q(f"SELECT og_lake.flush('{name}'::regclass)")
                 leaves.append(q("SELECT oid FROM pg_partition WHERE parentid='parent'::regclass "
                                 f"AND parttype='p' AND relname='{name}'")[0][0])
@@ -502,21 +506,26 @@ class Suite:
             q("SELECT og_lake.bind_native_partition_readonly('parent'::regclass,'lake_srv'::name,"
               f"ARRAY{leaves}::oid[],ARRAY{sources}::bigint[])")
             q("SELECT og_lake.enable_native_partition_insert('parent'::regclass)")
+            yield db
+        finally:
+            self.conn.close()
+            self.conn = main
+
+    def partition(self):
+        with self.partition_fixture():
+            q = self.q
             before = [(1,1,0),(11,11,0)]
             self.check('bound two-leaf fixture', self.rows('parent'), before)
             merge = "MERGE INTO parent t USING (SELECT 1 shard,1 id,3 val) s ON (t.id=s.id)"
             self.reject('partition parent guard', merge + SYNC, '0A000')
             self.check('no partition writes', self.rows('parent'), before)
-            self.lake('from_parts', shape)
+            self.lake('from_parts', PARTITION_SHAPE)
             self.reject('direct lake parent source guard',
                         'MERGE INTO from_parts t USING (SELECT * FROM parent) s ON (t.id=s.id)' + SYNC, '0A000')
             self.check('rejected source leaves target empty', self.rows('from_parts'), [])
             q('CREATE TABLE staged_parts AS SELECT * FROM parent')
             q('MERGE INTO from_parts t USING staged_parts s ON (t.id=s.id)' + SYNC)
             self.check('materialized two-leaf source', self.rows('from_parts'), before)
-        finally:
-            self.conn.close()
-            self.conn = main
 
     def large(self):
         # Deliberately separate source cardinality from write cardinality.

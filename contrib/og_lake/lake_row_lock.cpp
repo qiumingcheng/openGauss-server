@@ -60,7 +60,7 @@ extern void LakeTestRowHeadAfterEnsure(Oid relationOid,int64 rowId,const char* b
 extern void LakeTestRowHeadLockResult(Oid relationOid,int64 rowId,const char* binding,int attempt,uint32 count);
 extern void LakeTestRowHeadExhausted(Oid relationOid,int64 rowId,const char* binding);
 
-static char* LakeRowLockVersion(Oid* owner = NULL)
+static char* LakeRowLockVersion(void)
 {
     Relation relation=heap_open(ExtensionRelationId,AccessShareLock);
     ScanKeyData key;
@@ -72,33 +72,50 @@ static char* LakeRowLockVersion(Oid* owner = NULL)
         bool isnull=false;
         Datum value=tableam_tops_tuple_getattr(tuple,Anum_pg_extension_extversion,RelationGetDescr(relation),&isnull);
         if(!isnull) version=TextDatumGetCString(value);
-        if(owner!=NULL) *owner=((Form_pg_extension)GETSTRUCT(tuple))->extowner;
     }
     systable_endscan(scan);heap_close(relation,AccessShareLock);return version;
 }
 
+/* Resolve the contract once per lock operation, including all retries.
+ * Never cache the version across commands or an extension upgrade. */
+struct LakeRowHeadPolicy {
+    bool locks;
+    bool reclaim;
+    uint32 parent;
+};
+
+static LakeRowHeadPolicy LakeRowHeadPolicyFor(const char* version)
+{
+    uint32 parent = LakeNativePartitionContractCapabilities(version);
+    bool reclaim = (parent & LAKE_NATIVE_PARENT_READ) != 0 ||
+        (version != NULL && (strcmp(version, "0.18") == 0 || strcmp(version, "0.19") == 0 ||
+            strcmp(version, "0.20") == 0 || strcmp(version, "0.21") == 0 || strcmp(version, "0.22") == 0));
+    /* 0.17 has stable logical locks but no concurrent head reclamation. */
+    return {reclaim || (version != NULL && strcmp(version, "0.17") == 0), reclaim, parent};
+}
+
+static LakeRowHeadPolicy LakeReadRowHeadPolicy(void)
+{
+    char* version = LakeRowLockVersion();
+    LakeRowHeadPolicy policy = LakeRowHeadPolicyFor(version);
+    if (version != NULL)
+        pfree(version);
+    return policy;
+}
+
 bool LakeRowLocksEnabled(void)
 {
-    char* version=LakeRowLockVersion();
-    bool enabled=version!=NULL && (strcmp(version,"0.17")==0 || (strcmp(version,"0.18")==0||(strcmp(version,"0.19")==0||(strcmp(version,"0.20")==0||(strcmp(version,"0.21")==0||strcmp(version,"0.22")==0)))));
-    if(version!=NULL) pfree(version);
-    return enabled || LakeNativePartitionVersionEnabled();
+    return LakeReadRowHeadPolicy().locks;
 }
 
 bool LakeRowHeadReclaimEnabled(void)
 {
-    char* version=LakeRowLockVersion();
-    bool enabled=version!=NULL && (strcmp(version,"0.18")==0||(strcmp(version,"0.19")==0||(strcmp(version,"0.20")==0||(strcmp(version,"0.21")==0||strcmp(version,"0.22")==0))));
-    if(version!=NULL) pfree(version);
-    return enabled || LakeNativePartitionVersionEnabled();
+    return LakeReadRowHeadPolicy().reclaim;
 }
 
 bool LakeNativeRowHeadMaintenanceEnabled(void)
 {
-    char* version=LakeRowLockVersion();
-    const uint32 caps=LakeNativePartitionContractCapabilities(version);
-    if(version!=NULL)pfree(version);
-    return (caps&LAKE_NATIVE_PARENT_ROW_HEAD_MAINTENANCE)!=0;
+    return (LakeReadRowHeadPolicy().parent & LAKE_NATIVE_PARENT_ROW_HEAD_MAINTENANCE) != 0;
 }
 
 static void LakeBadRowHead(void)
@@ -428,7 +445,9 @@ void LakeDropRowLockBinding(Oid relationOid,Snapshot snapshot)
 
 void LakeLockLogicalRow(LakeTxnTable* table,int64 rowId)
 {
-    if(!LakeRowLocksEnabled()) return;
+    const LakeRowHeadPolicy policy = LakeReadRowHeadPolicy();
+    if (!policy.locks)
+        return;
     LakeTxnRequireActiveTable(table);
     if(table->binding->identity.kind!=LAKE_TABLE_PERMANENT || table->binding->binding_id==NULL ||
        table->binding->table_uuid==NULL || rowId<0 || rowId>=LAKE_REFERENCE_LOCAL_ID_START)
@@ -446,7 +465,7 @@ void LakeLockLogicalRow(LakeTxnTable* table,int64 rowId)
             DirectFunctionCall1(uuid_in,CStringGetDatum(table->binding->table_uuid))};
         LakeMetaRows* found=NULL;
         if(OidIsValid(table->native_leaf_partition_oid)) {
-            if(!LakeNativePartitionWriteVersionEnabled()||table->native_partition_no<=0||table->binding->read_only)
+            if(!(policy.parent & LAKE_NATIVE_PARENT_INSERT)||table->native_partition_no<=0||table->binding->read_only)
                 LakeBadRowHead();
             Oid typedTypes[7]={OIDOID,UUIDOID,OIDOID,INT8OID,UUIDOID,OIDOID,INT4OID};
             Datum typedArgs[7]={args[0],args[1],args[2],args[3],args[4],ObjectIdGetDatum(table->native_leaf_partition_oid),Int32GetDatum(table->native_partition_no)};
@@ -462,7 +481,7 @@ void LakeLockLogicalRow(LakeTxnTable* table,int64 rowId)
                 "JOIN og_lake_internal.relation_binding r ON r.relation_oid=h.relation_oid AND r.binding_id=h.binding_id "
                 "JOIN og_lake_internal.table_binding t ON t.binding_id=h.binding_id "
                 "WHERE h.relation_oid=$1 AND h.binding_id=$2 AND t.server_oid=$3 AND t.table_id=$4 AND t.table_uuid=$5";
-            found=LakeRowHeadQuery(LakeNativePartitionVersionEnabled()?
+            found=LakeRowHeadQuery((policy.parent & LAKE_NATIVE_PARENT_READ) != 0 ?
                 psprintf("%s AND h.leaf_partition_oid='0'::pg_catalog.oid AND h.partition_no=0",ordinary):ordinary,
                 5,types,args,true,SPI_OK_SELECT);
         }
@@ -475,7 +494,8 @@ void LakeLockLogicalRow(LakeTxnTable* table,int64 rowId)
         Oid rowType=INT8OID;Datum row=Int64GetDatum(rowId);
         MemoryContext attempts=AllocSetContextCreate(work,"Lake row-head ensure attempts",ALLOCSET_SMALL_SIZES);
         bool locked=false;
-        for(int attempt=0;attempt<(LakeRowHeadReclaimEnabled()?32:1) && !locked;++attempt) {
+        const int maxAttempts = policy.reclaim ? 32 : 1;
+        for (int attempt = 0; attempt < maxAttempts && !locked; ++attempt) {
             CHECK_FOR_INTERRUPTS();MemoryContextSwitchTo(work);MemoryContextReset(attempts);MemoryContextSwitchTo(attempts);
             LakeTestRowHeadBeforeEnsure(table->binding->relation_oid,rowId,table->binding->binding_id,attempt+1);
             LakeMetaRows* inserted=LakeRowHeadQuery(psprintf("INSERT INTO %s(row_id) VALUES($1) ON CONFLICT DO NOTHING",relation),
@@ -483,13 +503,21 @@ void LakeLockLogicalRow(LakeTxnTable* table,int64 rowId)
             if(inserted->count>1) LakeBadRowHead();
             CommandCounterIncrement();
             LakeTestRowHeadAfterEnsure(table->binding->relation_oid,rowId,table->binding->binding_id,attempt+1,inserted->count);
+            /* A newly inserted head is already exclusive: other writers must
+             * wait on its unique key and reclamation cannot see it. Existing
+             * heads still require a fresh snapshot and a real tuple lock. */
+            if (inserted->count == 1) {
+                LakeTestRowHeadLockResult(table->binding->relation_oid, rowId, table->binding->binding_id, attempt + 1, 1);
+                locked = true;
+                break;
+            }
             LakeMetaRows* foundHead=LakeRowHeadQuery(psprintf("SELECT row_id FROM %s WHERE row_id=$1 FOR UPDATE",relation),
                 1,&rowType,&row,false,SPI_OK_SELECT);
             if(foundHead->count>1) LakeBadRowHead();
             locked=foundHead->count==1;
             LakeTestRowHeadLockResult(table->binding->relation_oid,rowId,table->binding->binding_id,attempt+1,foundHead->count);
             if(!locked) {
-                if(!LakeRowHeadReclaimEnabled()) LakeMetadataRequireCount(foundHead,1,"locked stable row head");
+                if (!policy.reclaim) LakeMetadataRequireCount(foundHead,1,"locked stable row head");
                 /* A concurrent DELETE can retire the old ctid between ensure
                  * and locking. Retry the stable key, never an old address. */
                 CHECK_FOR_INTERRUPTS();pg_usleep(1000L);
@@ -1056,8 +1084,7 @@ Datum og_lake_row_lock_catalog_upgrade(PG_FUNCTION_ARGS)
 {
     LakeInlineRequireAdministrator();LakeTxnRejectBindingDdl();
     char* version=LakeRowLockVersion();
-    bool coordinated=LakeNativePartitionVersionEnabled();
-    if(!creating_extension || version==NULL || (!coordinated && (strcmp(version,"0.16")!=0 && strcmp(version,"0.17")!=0 && (strcmp(version,"0.18")!=0&&(strcmp(version,"0.19")!=0&&(strcmp(version,"0.20")!=0&&(strcmp(version,"0.21")!=0&&strcmp(version,"0.22")!=0)))))))
+    if (!creating_extension || version == NULL || (strcmp(version, "0.16") != 0 && !LakeRowHeadPolicyFor(version).locks))
         ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("row-head catalog initialization is restricted to extension 0.17/0.18 scripts")));
     pfree(version);
     /* openGauss sets pg_extension.extversion to the target BEFORE running the

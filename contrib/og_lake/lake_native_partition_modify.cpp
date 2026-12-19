@@ -4,6 +4,7 @@
 #include "postgres.h"
 #include "lake_native_partition.h"
 #include "lake_txn_private.h"
+#include "lake_modify.h"
 #include "lake_row_lock.h"
 #include "access/og_lake.h"
 #include "catalog/pg_type.h"
@@ -12,9 +13,7 @@
 #include "knl/knl_variable.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
-#include "nodes/makefuncs.h"
 #include "optimizer/planner.h"
-#include "parser/parsetree.h"
 #include "optimizer/stream_check.h"
 #include "utils/rel.h"
 
@@ -25,28 +24,15 @@ bool LakeNativePartitionAddUpdateTargets(Query* query,RangeTblEntry* rte,Relatio
        (query->commandType!=CMD_UPDATE&&query->commandType!=CMD_DELETE)||query->hasModifyingCTE||
        list_length(query->resultRelations)!=1||rte->relid!=RelationGetRelid(parent))
         ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("native parent mutation target rewrite is not activated or supported")));
-    Index target=linitial_int(query->resultRelations);
-    ListCell* cell=NULL;foreach(cell,query->targetList) {
-        TargetEntry* entry=(TargetEntry*)lfirst(cell);
-        if(entry->resjunk&&entry->resname&&(!strcmp(entry->resname,"og_lake_row_locator")||!strcmp(entry->resname,"og_lake_old_row")))
-            ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("duplicate native parent mutation target")));
-    }
-    Var* whole=makeWholeRowVar(rte,target,0,false);
-    FuncExpr* marker=makeFuncExpr(LakeLocatorMarkerOid(false),BYTEAOID,list_make1(copyObject(whole)),
-        InvalidOid,InvalidOid,COERCE_EXPLICIT_CALL);
-    TargetEntry* locator=makeTargetEntry((Expr*)marker,list_length(query->targetList)+1,pstrdup("og_lake_row_locator"),true);
-    locator->rtindex=target;query->targetList=lappend(query->targetList,locator);
-    TargetEntry* oldrow=makeTargetEntry((Expr*)whole,list_length(query->targetList)+1,pstrdup("og_lake_old_row"),true);
-    oldrow->rtindex=target;query->targetList=lappend(query->targetList,oldrow);return true;
+    LakeAddModifyTargets(query, rte);
+    return true;
 }
 
 static const uint64 LakeNativeMutationTag=UINT64CONST(0x4f474c504d555431);
-struct LakeNativeSeenVersion {
-    Oid leaf;
-    uint32 source;
-    uint64 row_id,birth,token,file_id,position;
+/* Leaves can reuse a row ID. Only private versions have a nonzero token. */
+struct LakeNativeSeenRow {
+    uint64 leaf, row_id, token;
 };
-struct LakeNativeSeenLogical { uint64 leaf,row_id; };
 struct LakeNativeMutationState {
     uint64 tag;
     MemoryContext context,rows;
@@ -58,7 +44,7 @@ struct LakeNativeMutationState {
     TupleTableSlot* latest;
     TupleDesc epq_descriptor;
     AttrNumber locator_attnum,oldrow_attnum;
-    HTAB *seen_versions,*seen_logical;
+    HTAB* seen;
     LakeTxnTable* prepared_view;
     LakeRowLocator prepared_locator;
     bool prepared;
@@ -75,22 +61,6 @@ static bool LakeNativeFindTargetScan(PlanState* node,void* pointer)
         ++target->found;target->descriptor=scan->ss.ss_ScanTupleSlot->tts_tupleDescriptor;
     }
     return planstate_tree_walker(node,LakeNativeFindTargetScan,pointer);
-}
-static AttrNumber LakeNativeJunk(List* target,const char* name,Oid type)
-{
-    AttrNumber number=ExecFindJunkAttributeInTlist(target,name);int found=0;
-    ListCell* cell=NULL;
-    foreach(cell,target) {
-        TargetEntry* entry=(TargetEntry*)lfirst(cell);
-        if(entry->resjunk&&entry->resname&&strcmp(entry->resname,name)==0) {
-            if(entry->resno!=number||exprType((Node*)entry->expr)!=type)
-                ereport(ERROR,(errcode(ERRCODE_DATATYPE_MISMATCH),errmsg("native mutation junk target %s changed type or slot",name)));
-            ++found;
-        }
-    }
-    if(!AttributeNumberIsValid(number)||found!=1)
-        ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("native mutation target requires one %s",name)));
-    return number;
 }
 static bool LakeNativeOwnStatementView(const LakeNativeMutationState* state,const LakeTxnTable* view)
 {
@@ -151,8 +121,8 @@ void LakeNativePartitionBeginMutation(ModifyTableState* node,ResultRelInfo* info
             LakeTxnCheckModify(state->views[i],info->ri_RelationDesc,node->operation);
         }
         List* targets=node->mt_plans[subplan]->plan->targetlist;
-        state->locator_attnum=LakeNativeJunk(targets,"og_lake_row_locator",BYTEAOID);
-        state->oldrow_attnum=LakeNativeJunk(targets,"og_lake_old_row",RelationGetDescr(info->ri_RelationDesc)->tdtypeid);
+        state->locator_attnum=LakeFindModifyJunk(targets,"og_lake_row_locator",BYTEAOID);
+        state->oldrow_attnum=LakeFindModifyJunk(targets,"og_lake_old_row",RelationGetDescr(info->ri_RelationDesc)->tdtypeid);
         LakeNativeTargetScan scan={info->ri_RangeTableIndex,NULL,0};
         (void)LakeNativeFindTargetScan(node->mt_plans[subplan],&scan);
         if(scan.found==0&&is_dummy_plan(node->mt_plans[subplan]->plan)) {
@@ -166,10 +136,8 @@ void LakeNativePartitionBeginMutation(ModifyTableState* node,ResultRelInfo* info
         }
         state->latest=MakeSingleTupleTableSlot(state->views[0]->descriptor);
         HASHCTL control={};control.hcxt=context;
-        control.keysize=sizeof(LakeNativeSeenVersion);control.entrysize=sizeof(LakeNativeSeenVersion);
-        state->seen_versions=hash_create("Native parent old leaf versions",128,&control,HASH_ELEM|HASH_BLOBS|HASH_CONTEXT);
-        control.keysize=sizeof(LakeNativeSeenLogical);control.entrysize=sizeof(LakeNativeSeenLogical);
-        state->seen_logical=hash_create("Native parent logical leaf identities",128,&control,HASH_ELEM|HASH_BLOBS|HASH_CONTEXT);
+        control.keysize = control.entrysize = sizeof(LakeNativeSeenRow);
+        state->seen = hash_create("Native parent modified rows", 128, &control, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
         state->tag=LakeNativeMutationTag;info->ri_FdwState=state;MemoryContextSwitchTo(caller);
     } PG_CATCH(); {
         MemoryContextSwitchTo(caller);LakeNativeCloseMutation(state);MemoryContextDelete(context);PG_RE_THROW();
@@ -191,87 +159,74 @@ static bool LakeNativeReadScanned(LakeNativeMutationState* state,TupleTableSlot*
     bool isnull=false;Datum value=ExecGetJunkAttribute(slot,state->locator_attnum,&isnull);
     if(isnull)ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("native parent old locator is NULL")));
     *locator=LakeDecodeRowLocator(value);*source=LakeNativeSourceView(state,locator);
-    LakeNativeSeenVersion key={};key.leaf=locator->leaf_oid;key.source=locator->source;
-    key.row_id=locator->row_id;key.birth=locator->begin_snapshot;key.token=locator->local_version_token;
-    key.file_id=locator->file_id;key.position=locator->file_row_position;
-    bool seen=false;(void)hash_search(state->seen_versions,&key,HASH_ENTER,&seen);return !seen;
+    LakeNativeSeenRow key = {locator->leaf_oid, (uint64)locator->row_id, locator->local_version_token};
+    bool seen = false;
+    (void)hash_search(state->seen, &key, HASH_ENTER, &seen);
+    return !seen;
 }
-bool LakeNativePartitionRecheckMutation(EState* estate,ResultRelInfo* info,
-    TupleTableSlot** valueSlot,TupleTableSlot** planSlot,EPQState* epq,ModifyTableState* node)
+
+/* Store any fresh read view in the mutation state immediately. Both rejection
+ * and errors use the same cleanup as a completed write. */
+static bool LakeNativePrepareMutation(LakeNativeMutationState* state, ResultRelInfo* info,
+    TupleTableSlot** valueSlot, TupleTableSlot** planSlot, EPQState* epq, ModifyTableState* node)
 {
-    auto* state=LakeNativeMutationFor(info);LakeNativeReleasePrepared(state);
-    if(!estate||!node||state->operation!=node->operation||!planSlot||TupIsNull(*planSlot)||!epq||
-       state->command!=estate->es_output_cid||!state->epq_descriptor)
-        ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),errmsg("native mutation target row is missing")));
-    /* A persistent slot must release its tuple before its owning row context
-     * resets. EPQ/RETURNING may borrow the previous row until this next call. */
-    ExecClearTuple(state->latest);MemoryContextReset(state->rows);
-    MemoryContext caller=MemoryContextSwitchTo(state->rows);
-    struct Attempt {LakeTxnTable* fresh;bool injected;};
-    Attempt* attempt=(Attempt*)palloc0(sizeof(Attempt));
-    bool accept=false;
-    PG_TRY(); {
-        LakeRowLocator scanned;LakeTxnTable* source=NULL;
-        if(LakeNativeReadScanned(state,*planSlot,&scanned,&source)) {
-            if(scanned.source==LAKE_LOCATOR_TXN) {
-                state->prepared_locator=scanned;state->prepared_view=source;state->prepared=true;accept=true;
-            } else {
-                LakeNativeSeenLogical key={};key.leaf=scanned.leaf_oid;key.row_id=scanned.row_id;
-                bool seen=false;(void)hash_search(state->seen_logical,&key,HASH_ENTER,&seen);
-                if(!seen) {
-                    LakeLockLogicalRow(source,scanned.row_id);
-                    LakeRowLocator latest;
-                    bool exists=LakeTxnResolveLatestRow(source,scanned.row_id,state->command,state->latest,&latest,&attempt->fresh);
-                    if(!exists&&info->ri_RelationDesc->rd_rel->relrowmovement)
-                        ereport(ERROR,(errcode(ERRCODE_TRANSACTION_ROLLBACK),errmsg("native parent row was concurrently deleted or moved"),
-                            errhint("Retry the statement using a fresh snapshot, as with native partition row movement.")));
-                    if(exists) {
-                        if(!attempt->fresh)ereport(ERROR,(errcode(ERRCODE_INTERNAL_ERROR),errmsg("native latest row has no typed view")));
-                        LakeValidateInlineLocator(&latest,attempt->fresh,LakeTxnNonce(),state->command);
-                        accept=true;
-                        if(latest.source==LAKE_LOCATOR_TXN||latest.begin_snapshot!=scanned.begin_snapshot) {
-                            int columns=state->views[0]->descriptor->natts;
-                            Datum* values=(Datum*)palloc0(sizeof(Datum)*(columns+2));
-                            bool* nulls=(bool*)palloc0(sizeof(bool)*(columns+2));
-                            tableam_tslot_getallattrs(state->latest);
-                            for(int i=0;i<columns;++i) {values[i]=state->latest->tts_values[i];nulls[i]=state->latest->tts_isnull[i];}
-                            HeapTuple business=heap_form_tuple(source->descriptor,values,nulls);
-                            values[columns]=HeapTupleGetDatum(business);values[columns+1]=PointerGetDatum(LakeEncodeRowLocator(&latest));
-                            HeapTuple tuple=heap_form_tuple(state->epq_descriptor,values,nulls);
-                            /* EPQ owns an executor tree beyond this row and the
-                             * lake target's End callback. Create its context
-                             * under the outer query, never the resettable rows. */
-                            MemoryContextSwitchTo(estate->es_query_cxt);
-                            EvalPlanQualBegin(epq,estate);EvalPlanQualSetTuple(epq,info->ri_RangeTableIndex,tuple);attempt->injected=true;
-                            EvalPlanQualFetchRowMarks(epq);TupleTableSlot* checked=EvalPlanQualNext(epq);
-                            if(!TupIsNull(checked))(void)ExecMaterializeSlot(checked);
-                            EvalPlanQualSetTuple(epq,info->ri_RangeTableIndex,NULL);attempt->injected=false;
-                            MemoryContextSwitchTo(state->rows);
-                            accept=!TupIsNull(checked);
-                            if(accept) {
-                                *planSlot=checked;
-                                if(state->operation==CMD_UPDATE) {
-                                    if(!valueSlot)ereport(ERROR,(errcode(ERRCODE_INTERNAL_ERROR),errmsg("native UPDATE has no paired value slot")));
-                                    *valueSlot=ExecFilterJunk(info->ri_junkFilter,checked);
-                                }
-                            }
-                        }
-                        if(accept) {
-                            state->prepared_locator=latest;state->prepared_view=attempt->fresh;state->prepared=true;attempt->fresh=NULL;
-                        }
-                    }
-                }
-            }
-        }
-        if(attempt->fresh&&!LakeNativeOwnStatementView(state,attempt->fresh))LakeTxnReleaseReadView(attempt->fresh);
-        MemoryContextSwitchTo(caller);
-    } PG_CATCH(); {
-        MemoryContextSwitchTo(caller);
-        if(attempt->injected)EvalPlanQualSetTuple(epq,info->ri_RangeTableIndex,NULL);
-        if(attempt->fresh&&!LakeNativeOwnStatementView(state,attempt->fresh))LakeTxnReleaseReadView(attempt->fresh);
-        PG_RE_THROW();
-    } PG_END_TRY();return accept;
+    LakeRowLocator scanned;
+    LakeTxnTable* source = NULL;
+    if (!LakeNativeReadScanned(state, *planSlot, &scanned, &source))
+        return false;
+    if (scanned.source == LAKE_LOCATOR_TXN) {
+        state->prepared_locator = scanned;
+        state->prepared_view = source;
+        return true;
+    }
+
+    LakeLockLogicalRow(source, scanned.row_id);
+    LakeRowLocator* latest = &state->prepared_locator;
+    if (!LakeTxnResolveLatestRow(source, scanned.row_id, state->command, state->latest, latest, &state->prepared_view)) {
+        if (info->ri_RelationDesc->rd_rel->relrowmovement)
+            ereport(ERROR, (errcode(ERRCODE_TRANSACTION_ROLLBACK), errmsg("native parent row was concurrently deleted or moved"),
+                errhint("Retry the statement using a fresh snapshot, as with native partition row movement.")));
+        return false;
+    }
+    if (state->prepared_view == NULL)
+        ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("native latest row has no typed view")));
+    LakeValidateInlineLocator(latest, state->prepared_view, LakeTxnNonce(), state->command);
+    if (latest->source != LAKE_LOCATOR_TXN && latest->begin_snapshot == scanned.begin_snapshot)
+        return true;
+
+    LakeEPQTarget target = {state->latest, state->epq_descriptor, latest, state->locator_attnum};
+    return LakeRecheckUpdatedRow(node->ps.state, info, valueSlot, planSlot, epq, node, target);
 }
+
+bool LakeNativePartitionRecheckMutation(EState* estate, ResultRelInfo* info,
+    TupleTableSlot** valueSlot, TupleTableSlot** planSlot, EPQState* epq, ModifyTableState* node)
+{
+    auto* state = LakeNativeMutationFor(info);
+    LakeNativeReleasePrepared(state);
+    if (!estate || !node || state->operation != node->operation || !planSlot || TupIsNull(*planSlot) || !epq ||
+        state->command != estate->es_output_cid || !state->epq_descriptor)
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE), errmsg("native mutation target row is missing")));
+    /* EPQ and RETURNING may borrow the previous row until this call. */
+    ExecClearTuple(state->latest);
+    MemoryContextReset(state->rows);
+    MemoryContext caller = MemoryContextSwitchTo(state->rows);
+    PG_TRY();
+    {
+        state->prepared = LakeNativePrepareMutation(state, info, valueSlot, planSlot, epq, node);
+        if (!state->prepared)
+            LakeNativeReleasePrepared(state);
+        MemoryContextSwitchTo(caller);
+    }
+    PG_CATCH();
+    {
+        MemoryContextSwitchTo(caller);
+        LakeNativeReleasePrepared(state);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+    return state->prepared;
+}
+
 TupleTableSlot* LakeNativePartitionExecMutation(EState* estate,ResultRelInfo* info,
     TupleTableSlot* value,TupleTableSlot* plan,CmdType operation)
 {

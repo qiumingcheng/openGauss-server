@@ -235,6 +235,7 @@ extern char* LakeLegacyDeleteName(const LakeInlineBinding* binding);
 extern Oid LakeFirstInlineCarrier(const LakeInlineBinding* binding, Snapshot snapshot);
 extern char* LakeInlineDeleteSource(const LakeInlineBinding* binding, Snapshot snapshot);
 extern void LakeLoadDataFiles(LakeInlineBinding* binding, Snapshot snapshot);
+extern LakeDataFile* LakeFindDataFile(LakeInlineBinding* binding, int64 id);
 /* Bounded physical index input, not a business-scan binding. One visible
  * source at most; no delete marks or inline rows. Paths are lexically checked;
  * the index I/O phase must validate realpath outside publication locks. */

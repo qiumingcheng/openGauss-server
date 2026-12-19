@@ -2,6 +2,7 @@
 #include "postgres.h"
 #include "knl/knl_variable.h"
 #include "lake_txn_private.h"
+#include "lake_modify.h"
 #include "lake_index_private.h"
 #include "lake_row_lock.h"
 #include "lake_native_partition.h"
@@ -39,21 +40,24 @@
 static const int LAKE_MODIFY_LOCATOR_VERSION = 2;
 static const int LAKE_MODIFY_PRIVATE_VERSION = 3; /* Locator ABI 2 plus numeric write estimates. */
 
-struct LakeSeenVersion { uint64 source; uint64 row_id; uint64 begin_snapshot; uint64 token; uint64 file_id; uint64 position; };
+/* Validated committed rows have token 0. A private version has row_id 0
+ * and a nonzero token. Only legacy contracts need the physical suffix. */
+struct LakeSeenVersion {
+    uint64 row_id, token;
+    uint64 source, begin_snapshot, file_id, position;
+};
+
 struct LakeModifyState {
     LakeTxnTable* table;
     LakeTxnTable* prepared_table;
     LakeRowLocator prepared_locator;
     /* Original scan identity is distinct from the fresh locator after EPQ.
      * Only a successful mutation may consume it for command deduplication. */
-    LakeRowLocator scanned_locator;
-    bool have_scanned_locator;
+    LakeSeenVersion scanned_key;
     TupleTableSlot* latest_slot;
     TupleDesc epq_scan_descriptor;
-    bool prepared;
     CmdType operation;
     bool recheck_failed;
-    bool recheck_retry;
     TupleTableSlot* retry_slot;
     bool retry_prepared;
     CommandId command_id;
@@ -61,7 +65,6 @@ struct LakeModifyState {
     AttrNumber locator_attnum;
     AttrNumber oldrow_attnum;
     HTAB* seen;
-    HTAB* seen_rows;
 };
 
 struct LakeTargetScan {
@@ -85,6 +88,11 @@ static void LakeAddForeignUpdateTargets(Query* query, RangeTblEntry* rte, Relati
     LakeRequireWriteVersion(query->commandType);
     if (list_length(query->resultRelations) != 1 || query->hasModifyingCTE)
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("native lake modification supports one target and no modifying CTE")));
+    LakeAddModifyTargets(query, rte);
+}
+
+void LakeAddModifyTargets(Query* query, RangeTblEntry* rte)
+{
     Index target = linitial_int(query->resultRelations);
     ListCell* cell = NULL;
     foreach(cell, query->targetList) {
@@ -643,18 +651,26 @@ void LakeExplainModifyCost(ModifyTableState* state, ExplainState* es)
     }
 }
 
-static AttrNumber LakeFindJunk(List* targetlist, const char* name, Oid expectedType)
+AttrNumber LakeFindModifyJunk(List* targetlist, const char* name, Oid expectedType)
 {
     AttrNumber number = ExecFindJunkAttributeInTlist(targetlist, name);
-    if (!AttributeNumberIsValid(number))
-        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("native lake junk target %s was lost", name)));
+    bool found = false;
     ListCell* cell = NULL;
     foreach(cell, targetlist) {
         TargetEntry* entry = (TargetEntry*)lfirst(cell);
-        if (entry->resno == number && entry->resjunk && exprType((Node*)entry->expr) == expectedType) return number;
+        if (!entry->resjunk || entry->resname == NULL || strcmp(entry->resname, name) != 0)
+            continue;
+        if (entry->resno != number || exprType((Node*)entry->expr) != expectedType)
+            ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH),
+                errmsg("native lake junk target %s changed type or slot", name)));
+        if (found)
+            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                errmsg("duplicate native lake junk target %s", name)));
+        found = true;
     }
-    ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH), errmsg("native lake junk target %s has the wrong type", name)));
-    return InvalidAttrNumber;
+    if (!found || !AttributeNumberIsValid(number))
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("native lake junk target %s was lost", name)));
+    return number;
 }
 
 static void LakeBeginForeignModifyImpl(ModifyTableState* node, ResultRelInfo* info, List* privateData, int subplanIndex, int eflags)
@@ -683,18 +699,15 @@ static void LakeBeginForeignModifyImpl(ModifyTableState* node, ResultRelInfo* in
     state->statement_token = LakeTxnNextStatementToken();
     if (node->operation != CMD_INSERT) {
         List* targetlist = node->mt_plans[subplanIndex]->plan->targetlist;
-        state->locator_attnum = LakeFindJunk(targetlist, "og_lake_row_locator", BYTEAOID);
-        state->oldrow_attnum = LakeFindJunk(targetlist, "og_lake_old_row", RelationGetDescr(info->ri_RelationDesc)->tdtypeid);
-        HASHCTL control;
-        errno_t rc = memset_s(&control, sizeof(control), 0, sizeof(control));
-        securec_check(rc, "", "");
-        control.keysize = sizeof(LakeSeenVersion); control.entrysize = sizeof(LakeSeenVersion);
+        state->locator_attnum = LakeFindModifyJunk(targetlist, "og_lake_row_locator", BYTEAOID);
+        state->oldrow_attnum = LakeFindModifyJunk(targetlist, "og_lake_old_row", RelationGetDescr(info->ri_RelationDesc)->tdtypeid);
+        const bool rowLocks = LakeRowLocksEnabled();
+        HASHCTL control = {};
+        control.keysize = rowLocks ? offsetof(LakeSeenVersion, source) : sizeof(LakeSeenVersion);
+        control.entrysize = control.keysize;
         control.hcxt = estate->es_query_cxt;
-        state->seen = hash_create("Native lake statement old versions", 128, &control, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-        if (LakeRowLocksEnabled()) {
-            control.keysize = sizeof(int64); control.entrysize = sizeof(int64);
-            state->seen_rows = hash_create("Native lake statement logical rows", 128, &control,
-                HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+        state->seen = hash_create("Native lake modified rows", 128, &control, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+        if (rowLocks) {
             state->latest_slot = MakeSingleTupleTableSlot(table->descriptor);
             LakeTargetScan target = {info->ri_RangeTableIndex, NULL};
             (void)LakeFindTargetScan(node->mt_plans[subplanIndex], &target);
@@ -788,8 +801,7 @@ static void LakeReleasePreparedTarget(LakeModifyState* state)
     if (state->prepared_table != NULL && state->prepared_table != state->table)
         LakeTxnReleaseReadView(state->prepared_table);
     state->prepared_table = NULL;
-    state->prepared = false;
-    state->have_scanned_locator = false;
+    state->scanned_key.source = 0;
 }
 
 static TupleTableSlot* LakeExecForeignInsert(EState*, ResultRelInfo* info, TupleTableSlot* slot, TupleTableSlot*)
@@ -801,7 +813,7 @@ static TupleTableSlot* LakeExecForeignInsert(EState*, ResultRelInfo* info, Tuple
 
 static bool LakeReadOldLocator(LakeModifyState* state, TupleTableSlot* planSlot, LakeRowLocator* locator)
 {
-    if (state->prepared) {
+    if (state->prepared_table != NULL) {
         *locator = state->prepared_locator;
         LakeValidateInlineLocator(locator, state->prepared_table, LakeTxnNonce(), state->command_id);
         return true;
@@ -812,8 +824,8 @@ static bool LakeReadOldLocator(LakeModifyState* state, TupleTableSlot* planSlot,
         ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("native lake old row locator is NULL")));
     *locator = LakeDecodeRowLocator(value);
     LakeValidateInlineLocator(locator, state->table, LakeTxnNonce(), state->command_id);
-    LakeSeenVersion key = {locator->source, (uint64)locator->row_id, locator->begin_snapshot,
-        locator->local_version_token, locator->file_id, locator->file_row_position};
+    LakeSeenVersion key = {(uint64)locator->row_id, locator->local_version_token, locator->source,
+        locator->begin_snapshot, locator->file_id, locator->file_row_position};
     bool found = false;
     (void)hash_search(state->seen, &key, HASH_FIND, &found);
     if (found) {
@@ -823,24 +835,21 @@ static bool LakeReadOldLocator(LakeModifyState* state, TupleTableSlot* planSlot,
                 errhint("Ensure that not more than one source row matches any one target row.")));
         return false;
     }
-    state->scanned_locator = *locator;
-    state->have_scanned_locator = true;
+    state->scanned_key = key;
     return true;
 }
 
 /* An EPQ-rejected join candidate did not modify its target. Keep it eligible
  * for another original join row which can pass the fresh SQL qualification.
  * This also serves legacy callbacks without the RC recheck entry. */
-static void LakeRememberModifiedTarget(LakeModifyState* state)
+static void LakeModifyScannedRow(LakeModifyState* state, const LakeRowLocator* locator, TupleTableSlot* value)
 {
-    if (!state->have_scanned_locator)
+    if (state->scanned_key.source == 0)
         ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("native lake modified target lost its original scan identity")));
-    const LakeRowLocator* locator = &state->scanned_locator;
-    LakeSeenVersion key = {locator->source, (uint64)locator->row_id, locator->begin_snapshot,
-        locator->local_version_token, locator->file_id, locator->file_row_position};
-    (void)hash_search(state->seen, &key, HASH_ENTER, NULL);
-    if (state->seen_rows != NULL && locator->source != LAKE_LOCATOR_TXN)
-        (void)hash_search(state->seen_rows, &locator->row_id, HASH_ENTER, NULL);
+    LakeTxnTable* table = state->prepared_table != NULL ? state->prepared_table : state->table;
+    LakeTxnModifyRow(table, locator, value, state->command_id, state->statement_token);
+    (void)hash_search(state->seen, &state->scanned_key, HASH_ENTER, NULL);
+    LakeReleasePreparedTarget(state);
 }
 
 /* A FULL join can emit source-only rows before the injected target.
@@ -882,6 +891,105 @@ static bool LakeMergeHasSource(TupleTableSlot* slot, AttrNumber marker)
     return !missing;
 }
 
+/* EPQ takes ownership of its input. MERGE can scan the business row
+ * directly. UPDATE/DELETE also need the composite old row and locator. */
+static HeapTuple LakeFormEPQTuple(const LakeEPQTarget& target)
+{
+    TupleTableSlot* row = target.row;
+    const int columns = row->tts_tupleDescriptor->natts;
+    if (target.scan->natts == columns)
+        return ExecCopySlotTuple(row);
+    if (target.scan->natts != columns + 2)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("native lake RC update has an unsupported target scan tuple shape")));
+
+    Datum* values = (Datum*)palloc(sizeof(Datum) * (columns + 2));
+    bool* nulls = (bool*)palloc0(sizeof(bool) * (columns + 2));
+    values[columns] = ExecFetchSlotTupleDatum(row);
+    values[columns + 1] = PointerGetDatum(LakeEncodeRowLocator(target.locator));
+    tableam_tslot_getallattrs(row);
+    for (int i = 0; i < columns; ++i) {
+        values[i] = row->tts_values[i];
+        nulls[i] = row->tts_isnull[i];
+    }
+    return heap_form_tuple(target.scan, values, nulls);
+}
+
+/* The caller owns the row context. The EPQ executor survives that context
+ * and must be initialized under the outer query, including for partitions. */
+bool LakeRecheckUpdatedRow(EState* estate, ResultRelInfo* info, TupleTableSlot** valueSlot,
+    TupleTableSlot** planSlot, EPQState* epqstate, ModifyTableState* node, const LakeEPQTarget& target)
+{
+    HeapTuple injected = LakeFormEPQTuple(target);
+    const AttrNumber sourceMarker = node->operation == CMD_MERGE ?
+        info->ri_mergeState->sourceMarker : InvalidAttrNumber;
+    const bool checkSource = AttributeNumberIsValid(sourceMarker);
+    const bool targetOnly = checkSource && !LakeMergeHasSource(*planSlot, sourceMarker);
+    TupleTableSlot* checked = NULL;
+    MemoryContext caller = MemoryContextSwitchTo(estate->es_query_cxt);
+    volatile bool installed = false;
+    PG_TRY();
+    {
+        EvalPlanQualBegin(epqstate, estate);
+        EvalPlanQualSetTuple(epqstate, info->ri_RangeTableIndex, injected);
+        installed = true;
+        if (targetOnly) {
+            checked = LakeMergeProbeSource(epqstate, info->ri_RangeTableIndex, target.locator_attnum);
+        } else {
+            EvalPlanQualFetchRowMarks(epqstate);
+            checked = checkSource ? LakeMergeNextTarget(epqstate, target.locator_attnum) :
+                EvalPlanQualNext(epqstate);
+        }
+        if (checkSource && (node->mt_merge_subcommands & MERGE_INSERT) &&
+            (targetOnly || !LakeMergeHasSource(checked, sourceMarker))) {
+            /* If the original match was lost, check the new key against
+             * the entire source, not just the old partner. A source-only
+             * INSERT for that key can already be in the private journal.
+             * Restart the statement instead of publishing both rows. */
+            TupleTableSlot* probe = checked;
+            if (!targetOnly) {
+                EvalPlanQualBegin(epqstate, estate);
+                probe = LakeMergeProbeSource(epqstate, info->ri_RangeTableIndex, target.locator_attnum);
+                checked = NULL;
+            }
+            if (LakeMergeHasSource(probe, sourceMarker))
+                ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                    errmsg("concurrent target update changed the source match in native lake MERGE"),
+                    errhint("Retry the transaction with a fresh snapshot.")));
+        }
+        if (!TupIsNull(checked))
+            (void)ExecMaterializeSlot(checked);
+        EvalPlanQualSetTuple(epqstate, info->ri_RangeTableIndex, NULL);
+        installed = false;
+        MemoryContextSwitchTo(caller);
+    }
+    PG_CATCH();
+    {
+        MemoryContextSwitchTo(caller);
+        if (installed)
+            EvalPlanQualSetTuple(epqstate, info->ri_RangeTableIndex, NULL);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    if (TupIsNull(checked))
+        return false;
+    if (node->operation == CMD_MERGE) {
+        /* Outer joins can still return a source-only row or change the
+         * match class. Neither can consume the original target action. */
+        bool missing = false;
+        (void)ExecGetJunkAttribute(checked, target.locator_attnum, &missing);
+        if (missing || (checkSource && !LakeMergeHasSource(checked, sourceMarker)) != targetOnly)
+            return false;
+    } else if (node->operation == CMD_UPDATE) {
+        if (valueSlot == NULL || info->ri_junkFilter == NULL)
+            ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("native lake EPQ update has no value slot")));
+        *valueSlot = ExecFilterJunk(info->ri_junkFilter, checked);
+    }
+    *planSlot = checked;
+    return true;
+}
+
 /* The row head carries only synchronization. Its tuple and TM status never
  * substitute for fetching the latest lake business version and locator. */
 bool LakeRecheckModifyTarget(EState* estate, ResultRelInfo* info,
@@ -901,7 +1009,6 @@ bool LakeRecheckModifyTarget(EState* estate, ResultRelInfo* info,
         return true;
     }
     state->recheck_failed = false;
-    state->recheck_retry = false;
     state->retry_slot = NULL;
     LakeReleasePreparedTarget(state);
     if (node == NULL || (node->operation != CMD_UPDATE && node->operation != CMD_DELETE && node->operation != CMD_MERGE) ||
@@ -916,17 +1023,7 @@ bool LakeRecheckModifyTarget(EState* estate, ResultRelInfo* info,
     if (scanned.source == LAKE_LOCATOR_TXN) {
         state->prepared_locator = scanned;
         state->prepared_table = state->table;
-        state->prepared = true;
         return true;
-    }
-    bool alreadySeen = false;
-    (void)hash_search(state->seen_rows, &scanned.row_id, HASH_FIND, &alreadySeen);
-    if (alreadySeen) {
-        if (node->operation == CMD_MERGE)
-            ereport(ERROR, (errcode(ERRCODE_CARDINALITY_VIOLATION),
-                errmsg("MERGE command cannot affect a native lake row a second time"),
-                errhint("Ensure that not more than one source row matches any one target row.")));
-        return false; /* Same command must not update its own output. */
     }
     LakeLockLogicalRow(state->table, scanned.row_id);
     ExecClearTuple(state->latest_slot);
@@ -941,151 +1038,61 @@ bool LakeRecheckModifyTarget(EState* estate, ResultRelInfo* info,
         ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("native lake latest row has no read binding")));
     LakeValidateInlineLocator(&latest, latestTable, LakeTxnNonce(), state->command_id);
 
-    if (latest.source == LAKE_LOCATOR_TXN || latest.begin_snapshot != scanned.begin_snapshot) {
-        /* EPQ consumes the target scan tuple layout captured at begin. MERGE
-         * may use the base N-column scan, while UPDATE/DELETE include the
-         * whole business row and refreshed locator as N+2 attributes. */
+    const bool changed = latest.source == LAKE_LOCATOR_TXN || latest.begin_snapshot != scanned.begin_snapshot;
+    if (changed) {
+        LakeEPQTarget target = {state->latest_slot, state->epq_scan_descriptor, &latest, state->locator_attnum};
         MemoryContext caller = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
-        int columns = state->table->descriptor->natts;
-        int scan_attrs = state->epq_scan_descriptor->natts;
-        if (scan_attrs != columns && scan_attrs != columns + 2)
-            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                errmsg("native lake RC update has an unsupported target scan tuple shape")));
-        Datum* values = (Datum*)palloc0(sizeof(Datum) * scan_attrs);
-        bool* nulls = (bool*)palloc0(sizeof(bool) * scan_attrs);
-        tableam_tslot_getallattrs(state->latest_slot);
-        for (int i = 0; i < columns; ++i) {
-            values[i] = state->latest_slot->tts_values[i];
-            nulls[i] = state->latest_slot->tts_isnull[i];
-        }
-        HeapTuple business = heap_form_tuple(state->table->descriptor, values, nulls);
-        if (scan_attrs == columns + 2) {
-            values[columns] = HeapTupleGetDatum(business);
-            values[columns + 1] = PointerGetDatum(LakeEncodeRowLocator(&latest));
-        }
-        HeapTuple injected = heap_form_tuple(state->epq_scan_descriptor, values, nulls);
+        TupleTableSlot* checked = *planSlot;
+        bool accepted = LakeRecheckUpdatedRow(estate, info, valueSlot, &checked, epqstate, node, target);
         MemoryContextSwitchTo(caller);
-        volatile bool installed = false;
-        TupleTableSlot* checked = NULL;
-        AttrNumber sourceMarker = node->operation == CMD_MERGE ?
-            info->ri_mergeState->sourceMarker : InvalidAttrNumber;
-        bool checkSource = AttributeNumberIsValid(sourceMarker);
-        bool targetOnly = checkSource && !LakeMergeHasSource(*planSlot, sourceMarker);
-        PG_TRY();
-        {
-            EvalPlanQualBegin(epqstate, estate);
-            EvalPlanQualSetTuple(epqstate, info->ri_RangeTableIndex, injected);
-            installed = true;
-            if (targetOnly) {
-                checked = LakeMergeProbeSource(epqstate, info->ri_RangeTableIndex, state->locator_attnum);
-            } else {
-                EvalPlanQualFetchRowMarks(epqstate);
-                checked = checkSource ? LakeMergeNextTarget(epqstate, state->locator_attnum) :
-                    EvalPlanQualNext(epqstate);
-            }
-            if (checkSource && (node->mt_merge_subcommands & MERGE_INSERT) &&
-                (targetOnly || !LakeMergeHasSource(checked, sourceMarker))) {
-                /* If the original match was lost, check the new key against
-                 * the entire source, not just the old partner. A source-only
-                 * INSERT for that key can already be in the private journal.
-                 * Restart the statement instead of publishing both rows. */
-                TupleTableSlot* probe = checked;
-                if (!targetOnly) {
-                    EvalPlanQualBegin(epqstate, estate);
-                    probe = LakeMergeProbeSource(epqstate, info->ri_RangeTableIndex, state->locator_attnum);
-                    checked = NULL;
-                }
-                if (LakeMergeHasSource(probe, sourceMarker))
-                    ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-                        errmsg("concurrent target update changed the source match in native lake MERGE"),
-                        errhint("Retry the transaction with a fresh snapshot.")));
-            }
-            if (!TupIsNull(checked)) (void)ExecMaterializeSlot(checked);
-            EvalPlanQualSetTuple(epqstate, info->ri_RangeTableIndex, NULL);
-            installed = false;
-        }
-        PG_CATCH();
-        {
-            MemoryContextSwitchTo(caller);
-            if (installed) EvalPlanQualSetTuple(epqstate, info->ri_RangeTableIndex, NULL);
-            PG_RE_THROW();
-        }
-        PG_END_TRY();
-        if (TupIsNull(checked)) {
-            if (latestTable != state->table) LakeTxnReleaseReadView(latestTable);
+        if (!accepted) {
+            if (latestTable != state->table)
+                LakeTxnReleaseReadView(latestTable);
             state->recheck_failed = true;
             return false;
         }
-        /* A MERGE EPQ plan is an outer join.  A non-NULL result can still
-         * represent NOT MATCHED when the refreshed target side is NULL.
-         * Treat the missing locator as a rejected MATCHED candidate so the
-         * caller can run the NOT MATCHED action list. */
         if (node->operation == CMD_MERGE) {
-            bool locator_is_null = false;
-            (void)ExecGetJunkAttribute(checked, state->locator_attnum, &locator_is_null);
-            /* Do not run a target-only action on a newly matched row. */
-            bool nowTargetOnly = checkSource && !LakeMergeHasSource(checked, sourceMarker);
-            if (locator_is_null || nowTargetOnly != targetOnly) {
-                if (latestTable != state->table) LakeTxnReleaseReadView(latestTable);
-                state->recheck_failed = true;
-                return false;
-            }
-            /* The matched action was projected before the row lock.  If EPQ
-             * refreshed the target, restart action selection with the fresh
-             * joined tuple so WHEN predicates and target references are
-             * evaluated against the committed version. */
+            /* Re-evaluate WHEN and SET against the refreshed joined row. */
             state->retry_slot = checked;
-            state->recheck_retry = true;
-            state->prepared_locator = latest;
-            state->prepared_table = latestTable;
-            state->prepared = true;
             state->retry_prepared = true;
-            return false;
-        }
-        *planSlot = checked;
-        if (node->operation == CMD_UPDATE) {
-            if (valueSlot == NULL || info->ri_junkFilter == NULL)
-                ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("native lake EPQ update has no value slot")));
-            *valueSlot = ExecFilterJunk(info->ri_junkFilter, checked);
+        } else {
+            *planSlot = checked;
         }
     }
     state->prepared_locator = latest;
     state->prepared_table = latestTable;
-    state->prepared = true;
-    return true;
+    return state->retry_slot == NULL;
+}
+
+static LakeModifyState* LakeMergeStateFor(ResultRelInfo* info)
+{
+    if (info == NULL || info->ri_FdwRoutine == NULL || !LakeIsNativeForeignRelation(info->ri_RelationDesc))
+        return NULL;
+    LakeModifyState* state = LakeModifyStateFor(info);
+    return state->operation == CMD_MERGE ? state : NULL;
 }
 
 bool LakeMergeRecheckFailed(ResultRelInfo* info)
 {
-    if (info == NULL || info->ri_FdwRoutine == NULL ||
-        !LakeIsNativeForeignRelation(info->ri_RelationDesc))
-        return false;
-    LakeModifyState* state = LakeModifyStateFor(info);
-    return state != NULL && state->operation == CMD_MERGE && state->recheck_failed;
+    LakeModifyState* state = LakeMergeStateFor(info);
+    return state != NULL && state->recheck_failed;
 }
 
 bool LakeMergeRecheckRetry(ResultRelInfo* info, TupleTableSlot** slot)
 {
-    if (info == NULL || info->ri_FdwRoutine == NULL ||
-        !LakeIsNativeForeignRelation(info->ri_RelationDesc))
-        return false;
-    LakeModifyState* state = LakeModifyStateFor(info);
-    if (state == NULL || state->operation != CMD_MERGE || !state->recheck_retry)
+    LakeModifyState* state = LakeMergeStateFor(info);
+    if (state == NULL || state->retry_slot == NULL)
         return false;
     if (slot != NULL)
         *slot = state->retry_slot;
     state->retry_slot = NULL;
-    state->recheck_retry = false;
     return true;
 }
 
 void LakeMergeRecheckDiscard(ResultRelInfo* info)
 {
-    if (info == NULL || info->ri_FdwRoutine == NULL ||
-        !LakeIsNativeForeignRelation(info->ri_RelationDesc))
-        return;
-    LakeModifyState* state = LakeModifyStateFor(info);
-    if (state->operation == CMD_MERGE && state->retry_prepared) {
+    LakeModifyState* state = LakeMergeStateFor(info);
+    if (state != NULL && state->retry_prepared) {
         LakeReleasePreparedTarget(state);
         state->retry_prepared = false;
     }
@@ -1096,10 +1103,7 @@ static TupleTableSlot* LakeExecForeignUpdate(EState*, ResultRelInfo* info, Tuple
     LakeModifyState* state = LakeModifyStateFor(info);
     LakeRowLocator locator;
     if (!LakeReadOldLocator(state, planSlot, &locator)) return NULL;
-    LakeTxnModifyRow(state->prepared ? state->prepared_table : state->table,
-        &locator, slot, state->command_id, state->statement_token);
-    LakeRememberModifiedTarget(state);
-    LakeReleasePreparedTarget(state);
+    LakeModifyScannedRow(state, &locator, slot);
     return slot;
 }
 
@@ -1122,10 +1126,7 @@ static TupleTableSlot* LakeExecForeignDelete(EState* estate, ResultRelInfo* info
     MemoryContext previous = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
     HeapTuple copy = heap_copytuple(&tuple);
     MemoryContextSwitchTo(previous);
-    LakeTxnModifyRow(state->prepared ? state->prepared_table : state->table,
-        &locator, NULL, state->command_id, state->statement_token);
-    LakeRememberModifiedTarget(state);
-    LakeReleasePreparedTarget(state);
+    LakeModifyScannedRow(state, &locator, NULL);
     ExecStoreTuple(copy, slot, InvalidBuffer, false);
     return slot;
 }

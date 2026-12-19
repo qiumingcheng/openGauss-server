@@ -102,7 +102,7 @@ void LakeValidateInlineLocator(const LakeRowLocator* value, const LakeTxnTable* 
 {
     LakeCheckLocatorShape(value);
     LakeTxnRequireActiveTable(table);
-    const LakeInlineBinding* binding=table->binding;
+    LakeInlineBinding* binding=table->binding;
     if((OidIsValid(table->native_leaf_partition_oid)&&!LakeNativePartitionVersionEnabled()) ||
        value->leaf_oid!=table->native_leaf_partition_oid || (value->source==LAKE_LOCATOR_FILE&&!LakeFileModificationsEnabled()))
         ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("native lake file modification requires extension 0.10; partitioned targets are not enabled")));
@@ -114,9 +114,8 @@ void LakeValidateInlineLocator(const LakeRowLocator* value, const LakeTxnTable* 
             LakeFindInlineSource(binding,value->inline_oid)==NULL : value->inline_oid!=binding->inline_oid)))
         ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),errmsg("native lake row locator does not match the active transaction binding")));
     if(value->source==LAKE_LOCATOR_FILE) {
-        const LakeDataFile* file=NULL;
-        for(int i=0;i<binding->file_count;++i)
-            if((uint64)binding->files[i].file_id==value->file_id)file=&binding->files[i];
+        const LakeDataFile* file = value->file_id <= (uint64)PG_INT64_MAX ?
+            LakeFindDataFile(binding, (int64)value->file_id) : NULL;
         if(file==NULL || value->file_row_position>=(uint64)file->record_count ||
             value->begin_snapshot>(uint64)binding->snapshot_id)
             ereport(ERROR,(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),errmsg("native lake file locator is outside its fixed scan binding")));

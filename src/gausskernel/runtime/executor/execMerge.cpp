@@ -400,7 +400,6 @@ static bool ExecMergeMatched(ModifyTableState* mtstate, EState* estate, TupleTab
     EPQState* epqstate = &mtstate->mt_epqstate;
     ResultRelInfo* saved_resultRelInfo = NULL;
     ResultRelInfo* resultRelInfo = estate->es_result_relation_info;
-    TupleTableSlot* saved_slot = slot;
     bool partKeyUpdated = ((ModifyTable*)mtstate->ps.plan)->partKeyUpdated;
 
     saved_resultRelInfo = resultRelInfo;
@@ -429,51 +428,28 @@ lmerge_matched:
                     return true;
 
                 case CMD_DELETE:
-                    (void)ExecDelete(tupleid,
-                        oldPartitionOid,
-                        bucketid,
-                        oldtuple,
-                        slot,
-                        epqstate,
-                        mtstate,
-                        mtstate->canSetTag);
-                    if (LakeMergeRecheckFailed(resultRelInfo)) {
-                        estate->es_result_relation_info = saved_resultRelInfo;
-                        return false;
-                    }
-                    if (LakeMergeRecheckRetry(resultRelInfo, &slot)) {
-                        saved_slot = slot;
-                        goto lmerge_matched;
-                    }
-                    estate->es_result_relation_info = saved_resultRelInfo;
-                    return true;
-
                 case CMD_UPDATE: {
                     TM_Result result = TM_Ok;
                     TM_FailureData tmfd;
-                    (void)ExecUpdate(tupleid,
-                        oldPartitionOid,
-                        bucketid,
-                        oldtuple,
-                        action_slot,
-                        saved_slot,
-                        epqstate,
-                        mtstate,
-                        mtstate->canSetTag,
-                        partKeyUpdated,
-                        &result,
-                        partExprKeyStr,
-                        &tmfd);
+                    if (action->commandType == CMD_DELETE) {
+                        (void)ExecDelete(tupleid, oldPartitionOid, bucketid, oldtuple, slot,
+                            epqstate, mtstate, mtstate->canSetTag);
+                    } else {
+                        (void)ExecUpdate(tupleid, oldPartitionOid, bucketid, oldtuple, action_slot, slot,
+                            epqstate, mtstate, mtstate->canSetTag, partKeyUpdated, &result, partExprKeyStr, &tmfd);
+                    }
 
-                    /* Native lake performs the row lock and EPQ inside its
-                     * FDW callback. A rejected candidate becomes NOT MATCHED. */
+                    /* Both actions use the same lake EPQ result. A refreshed
+                     * join row must start again at the first WHEN clause. */
                     if (LakeMergeRecheckFailed(resultRelInfo)) {
                         estate->es_result_relation_info = saved_resultRelInfo;
                         return false;
                     }
-                    if (LakeMergeRecheckRetry(resultRelInfo, &slot)) {
-                        saved_slot = slot;
+                    if (LakeMergeRecheckRetry(resultRelInfo, &slot))
                         goto lmerge_matched;
+                    if (action->commandType == CMD_DELETE) {
+                        estate->es_result_relation_info = saved_resultRelInfo;
+                        return true;
                     }
 
                     switch (result) {
@@ -569,7 +545,7 @@ lmerge_matched:
                                 Assert(oldPartitionOid == DatumGetObjectId(partoid));
                             }
 
-                            saved_slot = slot = epqslot;
+                            slot = epqslot;
                             *tupleid = tmfd.ctid;
                             goto lmerge_matched;
                         }

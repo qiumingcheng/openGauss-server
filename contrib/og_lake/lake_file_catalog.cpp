@@ -119,11 +119,19 @@ static char* LakeResolveDataFile(const char* root,const char* schema,const char*
     return path.data;
 }
 
-static LakeDataFile* LakeFindDataFile(LakeInlineBinding* binding, int64 id)
+/* LakeLoadDataFilesInternal verifies that file IDs strictly increase. */
+LakeDataFile* LakeFindDataFile(LakeInlineBinding* binding, int64 id)
 {
-    int low=0, high=binding->file_count;
-    while(low<high){int mid=low+(high-low)/2;if(binding->files[mid].file_id<id)low=mid+1;else high=mid;}
-    return low<binding->file_count&&binding->files[low].file_id==id?&binding->files[low]:NULL;
+    int low = 0;
+    int high = binding->file_count;
+    while (low < high) {
+        int mid = low + (high - low) / 2;
+        if (binding->files[mid].file_id < id)
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    return low < binding->file_count && binding->files[low].file_id == id ? &binding->files[low] : NULL;
 }
 
 static int64 LakeOptionalInteger(const LakeMetaRows* rows, uint32 row, int column)

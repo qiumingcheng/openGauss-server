@@ -17,7 +17,6 @@ static const Size LAKE_INLINE_TXN_MEMORY_LIMIT = 64 * 1024 * 1024;
 struct LakeTxnIdentity;
 struct LakeOriginKey { uint64 row_id; uint64 begin_snapshot; };
 struct LakeOriginEntry { LakeOriginKey key; LakeTxnIdentity* identity; };
-struct LakeLogicalOriginEntry { uint64 row_id; LakeTxnIdentity* identity; };
 struct LakeTokenEntry { uint64 token; struct LakeTxnRow* row; };
 
 enum LakeTxnPhase { LAKE_TXN_ACTIVE, LAKE_TXN_PUBLISHING, LAKE_TXN_CATALOG_READY };
@@ -37,13 +36,12 @@ struct LakeTxnRow {
     CommandId command_id;
     SubTransactionId owner_subid;
     uint64 local_token;
-    bool active;
+    LakeTxnRow* prev; /* Previous journal entry, across all logical rows. */
     LakeTxnRow* next;
 };
 struct LakeTxnIdentity {
     bool committed_origin;
     LakeRowLocator origin;
-    SubTransactionId owner_subid;
     LakeTxnRow* head;
     LakeTxnIdentity* next;
 };
@@ -107,9 +105,14 @@ struct LakeTxnTable {
     Oid native_leaf_partition_oid;
     int native_partition_no;
     ResourceOwner stream_snapshot_owner;
-    HTAB* logical_origin_index;
     LakeTxnTable* read_next;
 };
+/* Journal hashes are allocated on the first write that needs them. */
+static inline int64 LakeTxnIndexCount(HTAB* index)
+{
+    return index == NULL ? 0 : hash_get_num_entries(index);
+}
+
 struct LakeTxnCatalog {
     MemoryContext context;
     Oid server_oid;

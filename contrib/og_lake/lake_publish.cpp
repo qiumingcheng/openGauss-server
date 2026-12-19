@@ -43,6 +43,7 @@
 #include "utils/rel.h"
 #include "utils/reltrigger.h"
 #include "utils/snapmgr.h"
+#include <algorithm>
 
 struct LakeWriteColumn { const char* name; Oid type; };
 static const LakeWriteColumn snapshotColumns[] = {
@@ -76,8 +77,7 @@ static bool LakeDirectInsertEligible(const LakeTxnTable* input)
     if(OidIsValid(table->native_leaf_partition_oid)||!LakeDirectInsertVersionEnabled()||
        (LakeIdentityPartitioned(table->binding)&&!partitionAdapter)||table->pending||table->binding->identity.kind!=LAKE_TABLE_PERMANENT||
        !OidIsValid(LakeMetadataOwner()))return false;
-    for(const LakeTxnIdentity* identity=table->identities;identity;identity=identity->next)
-        if(identity->committed_origin)return false;
+    if (LakeTxnIndexCount(table->origin_index) != 0) return false;
     for(int c=0;c<table->binding->column_count;++c){Oid t=table->binding->columns[c].type;
         if(t!=BOOLOID&&t!=INT2OID&&t!=INT4OID&&t!=INT8OID&&t!=FLOAT4OID&&t!=FLOAT8OID&&t!=TEXTOID&&t!=BYTEAOID&&t!=UUIDOID&&t!=JSONOID&&t!=NUMERICOID&&
            !(partitionAdapter&&LakeNativeTypeIsTemporal(t)))return false;}
@@ -584,14 +584,6 @@ static int64 LakeNewIdentityCount(const LakeTxnTable* table)
     return count;
 }
 
-static int64 LakeEndedOriginCount(const LakeTxnTable* table)
-{
-    int64 count = 0;
-    for (LakeTxnIdentity* identity = table->identities; identity != NULL; identity = identity->next)
-        if (identity->committed_origin && identity->head != NULL) ++count;
-    return count;
-}
-
 /* A format-1.1 CREATE may leave an empty inline carrier without any global
  * statistics. Only a successful snapshot claim may initialize its allocator.
  * Check all MVCC-visible stored versions and file records, not just rows/files
@@ -602,7 +594,7 @@ static void LakeValidateUninitializedInlineTable(LakeTxnTable* table, Snapshot s
 {
     LakeInlineBinding* binding = table->binding;
     Oid ns = binding->metadata_schema_oid;
-    if (table->active_rows <= 0 || newIdentities != table->active_rows || LakeEndedOriginCount(table) != 0)
+    if (table->active_rows <= 0 || newIdentities != table->active_rows || LakeTxnIndexCount(table->origin_index) != 0)
         ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
             errmsg("native lake cannot initialize missing statistics for existing row identities")));
 
@@ -1586,13 +1578,6 @@ static HTAB* LakePublicationEmptyHash(const char* name,Size key,Size entry,Memor
     return hash_create(name,16,&control,HASH_ELEM|HASH_BLOBS|HASH_CONTEXT);
 }
 
-static const LakeDataFile* LakePublicationFile(const LakeInlineBinding* binding,uint64 fileId)
-{
-    for(int i=0;i<binding->file_count;++i)
-        if((uint64)binding->files[i].file_id==fileId)return &binding->files[i];
-    return NULL;
-}
-
 /* Metadata-only proof that an already checked immutable (file,position) still
  * addresses the same bytes and has the same deletion inputs. No SDK under PK. */
 static bool LakePublicationSameFile(const LakeDataFile* a,const LakeDataFile* b)
@@ -1608,9 +1593,26 @@ static bool LakePublicationSameFile(const LakeDataFile* a,const LakeDataFile* b)
         if(x->file_id!=y->file_id||x->begin_snapshot!=y->begin_snapshot||x->record_count!=y->record_count||
            x->file_bytes!=y->file_bytes||x->partial_max!=y->partial_max||strcmp(x->path,y->path)!=0)return false;
     }
-    for(int i=0;i<a->inline_delete_count;++i)
-        if(a->inline_delete_positions[i]!=b->inline_delete_positions[i])return false;
-    return true;
+    return a->inline_delete_count == 0 || memcmp(a->inline_delete_positions, b->inline_delete_positions,
+        sizeof(int64) * a->inline_delete_count) == 0;
+}
+
+/* Check both before and after claiming the snapshot. A different file or
+ * delete list must still trigger relocation (before) or retry (after). */
+static bool LakePublicationFileRowLive(LakeInlineBinding* before, LakeInlineBinding* now,
+    const LakeRowLocator* origin)
+{
+    if (origin->file_id > (uint64)PG_INT64_MAX)
+        return false;
+    int64 id = (int64)origin->file_id;
+    const LakeDataFile* file = LakeFindDataFile(now, id);
+    if (!LakePublicationSameFile(LakeFindDataFile(before, id), file) ||
+        origin->file_row_position >= (uint64)file->record_count)
+        return false;
+    /* LakeLoadFileDeletes loads positions in file_id, row_id order. */
+    const int64* positions = file->inline_delete_positions;
+    return file->inline_delete_count == 0 || !std::binary_search(positions,
+        positions + file->inline_delete_count, (int64)origin->file_row_position);
 }
 
 static bool LakePublicationInlineLive(const LakeInlineBinding* binding,const LakeRowLocator* origin,Snapshot snapshot)
@@ -1673,16 +1675,8 @@ static LakeTxnTable* LakePreparePublicationSources(LakeTxnTable* journal,LakeInl
         bool reusable=false;
         if(origin->source==LAKE_LOCATOR_INLINE)
             reusable=LakePublicationInlineLive(binding,origin,snapshot);
-        else if(origin->source==LAKE_LOCATOR_FILE) {
-            const LakeDataFile* oldFile=LakePublicationFile(journal->binding,origin->file_id);
-            const LakeDataFile* nowFile=LakePublicationFile(binding,origin->file_id);
-            reusable=LakePublicationSameFile(oldFile,nowFile);
-            if(reusable) {
-                if(origin->file_row_position>=(uint64)nowFile->record_count)reusable=false;
-                for(int d=0;d<nowFile->inline_delete_count;++d)
-                    if((uint64)nowFile->inline_delete_positions[d]==origin->file_row_position)reusable=false;
-            }
-        }
+        else if (origin->source == LAKE_LOCATOR_FILE)
+            reusable = LakePublicationFileRowLive(journal->binding, binding, origin);
         if(reusable) {
             local->origin.schema_version=binding->schema_version;local->origin.read_snapshot=binding->snapshot_id;
             continue;
@@ -1710,9 +1704,6 @@ static LakeTxnTable* LakePreparePublicationSources(LakeTxnTable* journal,LakeInl
         LakeTxnTable* clean=(LakeTxnTable*)palloc0(sizeof(LakeTxnTable));
         clean->context=scratch;clean->binding=binding;clean->descriptor=journal->descriptor;clean->catalog=catalog;
         clean->active=true;clean->statement_snapshot=snapshot;clean->statement_rc=true;
-        clean->origin_index=LakePublicationEmptyHash("Native lake empty origins",sizeof(LakeOriginKey),sizeof(LakeOriginEntry),scratch);
-        clean->logical_origin_index=LakePublicationEmptyHash("Native lake empty logical origins",sizeof(uint64),sizeof(LakeLogicalOriginEntry),scratch);
-        clean->token_index=LakePublicationEmptyHash("Native lake empty tokens",sizeof(uint64),sizeof(LakeTokenEntry),scratch);
         reader=LakeInlineReaderOpen(clean,GetCurrentCommandId(false));
         MemoryContext rows=AllocSetContextCreate(scratch,"Native lake publication source row",
             ALLOCSET_DEFAULT_MINSIZE,ALLOCSET_DEFAULT_INITSIZE,ALLOCSET_DEFAULT_MAXSIZE);
@@ -1772,12 +1763,9 @@ static bool LakePublicationSourcesStillLive(LakeTxnTable* prepared,Snapshot snap
         const LakeRowLocator* origin=&identity->origin;
         if(origin->source==LAKE_LOCATOR_INLINE) {
             if(!LakePublicationInlineLive(now,origin,snapshot))return false;
-        } else if(origin->source==LAKE_LOCATOR_FILE) {
-            const LakeDataFile* file=LakePublicationFile(now,origin->file_id);
-            if(!LakePublicationSameFile(LakePublicationFile(before,origin->file_id),file)||
-               origin->file_row_position>=(uint64)file->record_count)return false;
-            for(int d=0;d<file->inline_delete_count;++d)
-                if((uint64)file->inline_delete_positions[d]==origin->file_row_position)return false;
+        } else if (origin->source == LAKE_LOCATOR_FILE) {
+            if (!LakePublicationFileRowLive(before, now, origin))
+                return false;
         } else
             ereport(ERROR,(errcode(ERRCODE_DATA_CORRUPTED),errmsg("invalid native lake prepared source kind")));
     }
@@ -1991,7 +1979,7 @@ static void LakePublishInlineChangesImpl(LakeTxnState* state)
                  * all business writes. It shares this claim and outer TX; no
                  * increment occurs in failed/retried publication attempts. */
                 for(int i=0;i<tableCount;++i) if(LakeTxnTableHasChanges(published[i])) {
-                    int64 fresh=LakeNewIdentityCount(published[i]),ended=LakeEndedOriginCount(published[i]);
+                    int64 fresh=LakeNewIdentityCount(published[i]),ended=LakeTxnIndexCount(published[i]->origin_index);
                     if(fresh>PG_INT64_MAX-ended) ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),errmsg("lake analysis change count overflow")));
                     LakeAutoAnalyzeNotePublished(published[i]->binding,fresh+ended,ownWrites);
                 }
@@ -2004,7 +1992,7 @@ static void LakePublishInlineChangesImpl(LakeTxnState* state)
                     appendStringInfo(&changeText,insertFiles[i]?"inserted_into_table:%lld":"inlined_insert:%lld",
                         (long long)LakePermanentTableId(published[i]->binding));
                 }
-                for(int i=0;i<tableCount;++i) if(LakeEndedOriginCount(published[i])>0) {
+                for(int i=0;i<tableCount;++i) if(LakeTxnIndexCount(published[i]->origin_index)>0) {
                     if(changeText.len!=0) appendStringInfoChar(&changeText,',');
                     appendStringInfo(&changeText,"inlined_delete:%lld",(long long)LakePermanentTableId(published[i]->binding));
                 }
