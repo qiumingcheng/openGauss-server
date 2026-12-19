@@ -21,6 +21,7 @@
 #include <limits.h>
 #include <math.h>
 
+#include "access/og_lake_modify_cost.h"
 #include "access/skey.h"
 #include "access/transam.h"
 #include "access/sysattr.h"
@@ -10496,6 +10497,8 @@ static void PlanForeignModify(PlannerInfo* root, ModifyTable* node, List* result
 
         if (fdwroutine != NULL && fdwroutine->PlanForeignModify != NULL)
             fdw_private = fdwroutine->PlanForeignModify(root, node, rti, i);
+        else if (rt_fetch(rti, root->parse->rtable)->ispartrel)
+            fdw_private = LakePlanPartitionModifyCost(root, node, rti, i);
         else
             fdw_private = NIL;
         fdw_private_list = lappend(fdw_private_list, fdw_private);
@@ -10584,7 +10587,8 @@ static bool optplan_is_smp_dml_unsupport_tabletype(PlannerInfo *root, List* resu
  * make_modifytable
  *	  Build a ModifyTable plan node
  *
- * Currently, we don't charge anything extra for the actual table modification
+ * Native lake targets add their write estimate in PlanForeignModify after
+ * summing the inputs. Otherwise we don't charge for the table modification
  * work, nor for the WITH CHECK OPTIONS OR RETURNING expressions if any.	It
  * would only be window dressing, since these are always top-level nodes and
  * there is no way for the costs to change any higher-level planning choices.
@@ -11058,6 +11062,7 @@ static Plan* setPartitionParam(PlannerInfo* root, Plan* plan, RelOptInfo* rel)
         }
 
         switch (plan->type) {
+            case T_ForeignScan:
             case T_SeqScan:
             case T_CStoreScan:
 #ifdef ENABLE_HTAP

@@ -41,6 +41,7 @@
 #include "codegen/gscodegen.h"
 
 #include "postgres.h"
+#include "access/og_lake.h"
 #include "knl/knl_variable.h"
 
 #include "access/htup.h"
@@ -220,6 +221,7 @@ static void report_iud_time(QueryDesc *query)
  */
 void ExecutorStart(QueryDesc* queryDesc, int eflags)
 {
+    LakeCheckMetadataExecutor(queryDesc->plannedstmt,queryDesc->snapshot);
     gstrace_entry(GS_TRC_ID_ExecutorStart);
 
     /* it's unsafe to deal with plugins hooks as dynamic lib may be released */
@@ -1770,6 +1772,25 @@ void CheckValidResultRel(Relation resultRel, CmdType operation)
                         (fdwroutine->IsForeignRelUpdatable(resultRel) & (1 << CMD_DELETE)) == 0) {
                         ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                             errmsg("foreign table \"%s\" does not allow deletes", RelationGetRelationName(resultRel))));
+                    }
+                    break;
+                case CMD_MERGE:
+                    /* MERGE may dispatch matched rows through update or delete
+                     * and unmatched rows through insert. Require the complete
+                     * callback set before execution starts. */
+                    if (fdwroutine->ExecForeignInsert == NULL || fdwroutine->ExecForeignUpdate == NULL ||
+                        fdwroutine->ExecForeignDelete == NULL) {
+                        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                            errmsg("MERGE target foreign table must support inserts, updates and deletes")));
+                    }
+                    if (fdwroutine->IsForeignRelUpdatable != NULL) {
+                        int capabilities = fdwroutine->IsForeignRelUpdatable(resultRel);
+                        if ((capabilities & (1 << CMD_INSERT)) == 0 ||
+                            (capabilities & (1 << CMD_UPDATE)) == 0 ||
+                            (capabilities & (1 << CMD_DELETE)) == 0) {
+                            ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                errmsg("MERGE target foreign table must allow inserts, updates and deletes")));
+                        }
                     }
                     break;
                 default:

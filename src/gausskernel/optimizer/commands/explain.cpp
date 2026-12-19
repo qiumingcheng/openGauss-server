@@ -15,6 +15,9 @@
 #include "postgres.h"
 #include "executor/node/nodeAnnIndexscan.h"
 #include "access/datavec/diskann.h"
+#include "access/og_lake.h"
+#include "access/og_lake_explain.h"
+#include "access/og_lake_modify_cost.h"
 #include "knl/knl_variable.h"
 
 #include "access/tableam.h"
@@ -174,6 +177,7 @@ static void show_hash_info(HashState* hashstate, ExplainState* es);
 static void show_vechash_info(VecHashJoinState* hashstate, ExplainState* es);
 static void show_tidbitmap_info(BitmapHeapScanState *planstate, ExplainState *es);
 static void show_instrumentation_count(const char* qlabel, int which, const PlanState* planstate, ExplainState* es);
+static void show_instrumentation_value(const char* qlabel, double nfiltered, ExplainState* es);
 static void show_removed_rows(int which, const PlanState* planstate, int idx, int smpIdx, int* removeRows);
 static int check_integer_overflow(double var);
 static void show_foreignscan_info(ForeignScanState* fsstate, ExplainState* es);
@@ -182,6 +186,7 @@ static void show_detail_storage_info_json(Instrumentation* instr, StringInfo ins
 static void show_storage_filter_info(PlanState* planstate, ExplainState* es);
 static void show_llvm_info(const PlanState* planstate, ExplainState* es);
 static void show_modifytable_merge_info(const PlanState* planstate, ExplainState* es);
+static void show_lake_merge_actions(PlanState* planstate, List* ancestors, ExplainState* es);
 static void show_recursive_info(RecursiveUnionState* rustate, ExplainState* es);
 static void show_startwith_dfx(StartWithOpState* rustate, ExplainState* es);
 static const char* explain_get_index_name(Oid indexId);
@@ -999,6 +1004,8 @@ void ExplainOnePlan(
         eflags = 0; /* default run-to-completion flags */
     else
         eflags = EXEC_FLAG_EXPLAIN_ONLY;
+    if (es->analyze && es->verbose)
+        eflags |= EXEC_FLAG_EXPLAIN_VERBOSE;
     if (into != NULL)
         eflags |= GetIntoRelEFlags(into);
 
@@ -2211,6 +2218,8 @@ static void ExplainNode(
     char* pt_options = NULL;
     const char* pt_index_name = NULL;
     const char* pt_index_owner = NULL;
+    LakeExplainScanInfo lakeScan = {};
+    bool lake = false;
 
     if (is_pretty) {
         if (plan->plan_node_id == 0)
@@ -2243,6 +2252,15 @@ static void ExplainNode(
     /* Fetch plan node's plain text info */
     GetPlanNodePlainText(plan, &pname, &sname, &strategy, &operation, &pt_operation, &pt_options);
 
+    /* Keep the executor node type stable for structured-plan consumers. */
+    if (IsA(plan, ForeignScan) || IsA(plan, VecForeignScan)) {
+        lake = LakeGetExplainScanInfo((ForeignScanState*)planstate, &lakeScan);
+        if (lake && es->format == EXPLAIN_FORMAT_TEXT) {
+            pname = lakeScan.indexName == NULL ? pstrdup(lakeScan.method) :
+                psprintf("%s using %s", lakeScan.method, quote_identifier(lakeScan.indexName));
+        }
+    }
+
     ExplainOpenGroup("Plan", relationship ? NULL : "Plan", true, es);
 
     if (es->format == EXPLAIN_FORMAT_TEXT) {
@@ -2269,6 +2287,11 @@ static void ExplainNode(
         }
     } else {
         ExplainPropertyText("Node Type", sname, es);
+        if (lake) {
+            ExplainPropertyText("Lake Access Method", lakeScan.method, es);
+            if (lakeScan.indexName != NULL)
+                ExplainPropertyText("Index Name", lakeScan.indexName, es);
+        }
         if (strategy != NULL)
             ExplainPropertyText("Strategy", strategy, es);
         if (operation != NULL)
@@ -2891,7 +2914,14 @@ static void ExplainNode(
             ModifyTable* mt = (ModifyTable*)plan;
             ListCell* elt = NULL;
             ListCell* lc = NULL;
+            if (IsA(plan, ModifyTable) && es->verbose && es->costs)
+                LakeExplainModifyCost((ModifyTableState*)planstate, es);
             if (mt->operation == CMD_MERGE) {
+                bool lakeMerge = false;
+#ifndef ENABLE_MULTIPLE_NODES
+                ResultRelInfo* target = IsA(plan, ModifyTable) ? ((ModifyTableState*)planstate)->resultRelInfo : NULL;
+                lakeMerge = target != NULL && LakeIsNativeForeignRelation(target->ri_RelationDesc);
+#endif
                 if (es->analyze) {
                     if (t_thrd.explain_cxt.explain_perf_mode != EXPLAIN_NORMAL && es->planinfo != NULL
                         && es->planinfo->m_detailInfo != NULL) {
@@ -2900,9 +2930,21 @@ static void ExplainNode(
 
                     show_instrumentation_count("Merge Inserted", 1, planstate, es);
                     show_instrumentation_count("Merge Updated", 2, planstate, es);
-                    show_instrumentation_count("Merge Deleted", 3, planstate, es);
+                    if (lakeMerge && planstate->instrument != NULL) {
+                        /* Single-target lake MERGE counts only successful writes in
+                         * ModifyTable's processed rows. Skipped actions contribute zero. */
+                        const Instrumentation* instr = planstate->instrument;
+                        show_instrumentation_value("Merge Deleted",
+                            instr->ntuples - instr->nfiltered1 - instr->nfiltered2, es);
+                    } else {
+                        show_instrumentation_count("Merge Deleted", 3, planstate, es);
+                    }
                 }
                 show_modifytable_merge_info(planstate, es);
+                if (lakeMerge) {
+                    show_lake_merge_actions(planstate, ancestors, es);
+                    break;
+                }
 
                 foreach (lc, mt->mergeActionList) {
                     MergeAction* action = (MergeAction*)lfirst(lc);
@@ -3104,10 +3146,20 @@ static void ExplainNode(
                 show_pushdown_flag = PUSHDOWN_PREDICATE_FLAG;
             }
 
-            show_scan_qual(plan->qual, show_predicate_flag, planstate, ancestors, es);
+            if (lake) {
+                show_scan_qual(lakeScan.indexCond, "Index Cond", planstate, ancestors, es);
+                show_scan_qual(lakeScan.orderBy, "Order By", planstate, ancestors, es);
+            }
+            show_scan_qual(lake ? lakeScan.filter : plan->qual, show_predicate_flag, planstate, ancestors, es);
             show_pushdown_qual(planstate, ancestors, es, show_pushdown_flag);
-            if (plan->qual)
-                show_instrumentation_count("Rows Removed by Filter", 1, planstate, es);
+            if (plan->qual) {
+                /* ExecScan checks the original qual, including the index key
+                 * on fallback files. It records one combined rejection count. */
+                const char* label = "Rows Removed by Filter";
+                if (lake && lakeScan.indexCond && es->format == EXPLAIN_FORMAT_TEXT)
+                    label = lakeScan.filter ? "Rows Removed by Filter or Index Recheck" : "Rows Removed by Index Recheck";
+                show_instrumentation_count(label, 1, planstate, es);
+            }
             if (es->wlm_statistics_plan_max_digit == NULL) {
                 show_foreignscan_info((ForeignScanState*)planstate, es);
             }
@@ -7989,6 +8041,11 @@ static void show_instrumentation_count(const char* qlabel, int which, const Plan
             nfiltered = planstate->instrument->nfiltered2;
     }
 
+    show_instrumentation_value(qlabel, nfiltered, es);
+}
+
+static void show_instrumentation_value(const char* qlabel, double nfiltered, ExplainState* es)
+{
     if (t_thrd.explain_cxt.explain_perf_mode == EXPLAIN_NORMAL &&
         (nfiltered > 0 || es->format != EXPLAIN_FORMAT_TEXT)) {
         ExplainPropertyFloat(qlabel, nfiltered, 0, es);
@@ -8496,6 +8553,59 @@ static void show_wlm_explain_name(ExplainState* es, const char* plan_name, const
     appendStringInfoString(es->str, pname);
 
     es->indent++;
+}
+
+/* Keep the original WHEN order, including unconditional arms. Repeated
+ * match kinds must be distinct array elements in structured plans. */
+static void show_lake_merge_actions(PlanState* planstate, List* ancestors, ExplainState* es)
+{
+    ModifyTable* mt = (ModifyTable*)planstate->plan;
+    List* context = deparse_context_for_planstate((Node*)planstate, ancestors, es->rtable);
+    ListCell* lc = NULL;
+    ExplainOpenGroup("Merge Actions", "Merge Actions", false, es);
+    foreach (lc, mt->mergeActionList) {
+        MergeAction* action = (MergeAction*)lfirst(lc);
+        const char* match = action->bySource ? "NOT MATCHED BY SOURCE" :
+            (action->matched ? "MATCHED" : "NOT MATCHED");
+        const char* command = NULL;
+        switch (action->commandType) {
+            case CMD_UPDATE:
+                command = "UPDATE";
+                break;
+            case CMD_DELETE:
+                command = "DELETE";
+                break;
+            case CMD_INSERT:
+                command = "INSERT";
+                break;
+            case CMD_NOTHING:
+                command = "DO NOTHING";
+                break;
+            default:
+                elog(ERROR, "unknown lake MERGE action %d", (int)action->commandType);
+        }
+
+        /* The planner combines the WHEN and trailing WHERE into an implicit AND list. */
+        const char* condition = action->qual == NULL ? NULL :
+            deparse_expression((Node*)make_ands_explicit((List*)action->qual), context, true, false);
+        if (es->format == EXPLAIN_FORMAT_TEXT) {
+            char* clause = psprintf("WHEN %s%s%s THEN %s", match, condition ? " AND " : "",
+                condition ? condition : "", command);
+            ExplainPropertyText("Merge Action", clause, es);
+            if (t_thrd.explain_cxt.explain_perf_mode != EXPLAIN_NORMAL && es->planinfo->m_detailInfo) {
+                es->planinfo->m_detailInfo->set_plan_name<true, true>();
+                appendStringInfo(es->planinfo->m_detailInfo->info_str, "Merge Action: %s\n", clause);
+            }
+        } else {
+            ExplainOpenGroup("Merge Action", NULL, true, es);
+            ExplainPropertyText("Match", match, es);
+            if (condition != NULL)
+                ExplainPropertyText("Condition", condition, es);
+            ExplainPropertyText("Action", command, es);
+            ExplainCloseGroup("Merge Action", NULL, true, es);
+        }
+    }
+    ExplainCloseGroup("Merge Actions", "Merge Actions", false, es);
 }
 
 /*

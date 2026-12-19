@@ -69,6 +69,7 @@
 #include "knl/knl_variable.h"
 
 #include <math.h>
+#include "access/og_lake_modify_cost.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_partition_fn.h"
 #include "catalog/pg_proc.h"
@@ -6466,6 +6467,9 @@ void set_joinrel_size_estimates(PlannerInfo* root, RelOptInfo* rel, RelOptInfo* 
     SpecialJoinInfo* sjinfo, List* restrictlist)
 {
     rel->rows = calc_joinrel_size_estimate(root, outer_rel->rows, inner_rel->rows, sjinfo, restrictlist, true);
+    if (root->parse->commandType == CMD_MERGE && (sjinfo->jointype == JOIN_FULL || sjinfo->jointype == JOIN_LEFT) &&
+        list_length(restrictlist) == 1)
+        LakeEstimateMergeJoinRows(root, rel, sjinfo);
 
     /*
      * We should adjust joinrel's rows as max between outer_rel and inner_rel

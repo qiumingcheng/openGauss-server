@@ -23,6 +23,7 @@
  */
 
 #include "postgres.h"
+#include "access/og_lake_explain.h"
 #include "knl/knl_variable.h"
 
 #include "vecexecutor/vecexecutor.h"
@@ -143,6 +144,8 @@ VectorBatch* ExecVecScan(ScanState* node, ExecVecScanAccessMtd accessMtd, /* fun
              * The pack operator must be done defore the projection.
              */
             if (econtext->ecxt_scanbatch->m_sel) {
+                if (unlikely(node->ps.instrument != NULL && IsA(node->ps.plan, VecForeignScan)))
+                    LakeExplainVectorSelection((ForeignScanState*)node, econtext->ecxt_scanbatch->m_sel);
                 econtext->ecxt_scanbatch->Pack(econtext->ecxt_scanbatch->m_sel);
             }
 
