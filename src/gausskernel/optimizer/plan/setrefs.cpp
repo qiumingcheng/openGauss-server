@@ -16,6 +16,8 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "access/lake_view.h"
+#include "parser/parsetree.h"
 #include "knl/knl_variable.h"
 
 #include "access/transam.h"
@@ -1311,7 +1313,8 @@ static Plan* set_subqueryscan_references(PlannerInfo* root, SubqueryScan* plan, 
     }
     plan->subplan = set_plan_references(subroot, plan->subplan);
 
-    if (trivial_subqueryscan(plan)) {
+    if (trivial_subqueryscan(plan) &&
+        !LakeViewScan(rt_fetch(plan->scan.scanrelid, root->parse->rtable))) {
         /*
          * We can omit the SubqueryScan node and just pull up the subplan.
          */

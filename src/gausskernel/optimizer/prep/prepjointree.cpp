@@ -26,6 +26,7 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "access/lake_view.h"
 #include "knl/knl_variable.h"
 
 #include "catalog/pg_type.h"
@@ -942,6 +943,12 @@ Node* pull_up_subqueries_recurse(
 
         /* Init flag */
         rte->subquery_pull_up = false;
+
+        /* Both a projection and a direct UNION ALL need one target scan
+         * above the physical branches for EPQ. Read-only inputs can still
+         * be pulled up, including the same view used as a MERGE source. */
+        if (LakeViewScan(rte))
+            return jtnode;
 
         /*
          * Is this a subquery RTE, and if so, is the subquery simple enough to

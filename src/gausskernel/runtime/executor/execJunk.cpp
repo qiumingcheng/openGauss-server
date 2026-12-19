@@ -15,6 +15,7 @@
  */
 #include "postgres.h"
 #include "access/og_lake.h"
+#include "access/lake_view.h"
 #include "knl/knl_variable.h"
 
 #include "access/tableam.h"
@@ -224,7 +225,12 @@ void ExecInitJunkAttr(EState* estate, CmdType operation, List* targetlist, Resul
         char relkind;
 
         relkind = result_rel_info->ri_RelationDesc->rd_rel->relkind;
-        if(LakeHasNativePartitionMarker(result_rel_info->ri_RelationDesc)) {
+        if (LakeViewTarget(result_rel_info->ri_RelationDesc)) {
+            j->jf_junkAttNo = ExecFindJunkAttribute(j, LAKE_VIEW_ID);
+            if (!AttributeNumberIsValid(j->jf_junkAttNo))
+                ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                    errmsg("missing GV view row identity in write plan")));
+        } else if(LakeHasNativePartitionMarker(result_rel_info->ri_RelationDesc)) {
             /* The native lake mutation adapter consumes its typed locator,
              * never a synthetic ctid/tableoid from a local leaf heap. */
             if (operation == CMD_MERGE)

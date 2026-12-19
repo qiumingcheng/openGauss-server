@@ -14,6 +14,7 @@
  */
 #include "postgres.h"
 #include "access/og_lake.h"
+#include "access/lake_view.h"
 #include "knl/knl_variable.h"
 
 #include "access/sysattr.h"
@@ -1726,6 +1727,10 @@ static void rewriteTargetListUD(Query* parsetree, RangeTblEntry* target_rte, Rel
     }
 #endif
 
+    if (LakeViewTarget(target_relation) && list_length(parsetree->resultRelations) == 1) {
+        LakeViewJunk(parsetree, target_relation, rtindex);
+        return;
+    }
     if(LakeNativePartitionAddUpdateTargets(parsetree,target_rte,target_relation))return;
 
     if (target_relation->rd_rel->relkind == RELKIND_RELATION || target_relation->rd_rel->relkind == RELKIND_MATVIEW) {
@@ -1984,6 +1989,7 @@ static Query* ApplyRetrieveRule(Query* parsetree, RewriteRule* rule, int rt_inde
     bool is_flt_frame = parsetree->is_flt_frame;
     /* b_format view sql security option use */
     Oid checkAsUser = InvalidOid;
+    bool viewWrite = false;
 
     if (list_length(rule->actions) != 1) {
         ereport(ERROR, (errcode(ERRCODE_OPTIMIZER_INCONSISTENT_STATE), errmsg("expected just one rule action")));
@@ -2030,6 +2036,7 @@ static Query* ApplyRetrieveRule(Query* parsetree, RewriteRule* rule, int rt_inde
             return parsetree;
         else if (parsetree->commandType == CMD_UPDATE || parsetree->commandType == CMD_DELETE) {
             RangeTblEntry* newrte = NULL;
+            viewWrite = list_length(parsetree->resultRelations) == 1 && LakeViewTarget(relation);
 
             rte = rt_fetch(rt_index, parsetree->rtable);
             newrte = (RangeTblEntry*)copyObject(rte);
@@ -2060,6 +2067,16 @@ static Query* ApplyRetrieveRule(Query* parsetree, RewriteRule* rule, int rt_inde
             parsetree->returningList = (List*)copyObject(parsetree->returningList);
             ChangeVarNodes((Node*)parsetree->returningList, rt_index, linitial2_int(parsetree->resultRelations), 0);
 
+            /* Expand whole-row references using the public descriptor,
+             * before adding the private identity to the target input.
+             * Column references keep their original RTE and nesting level. */
+            if (viewWrite && attribute_used((Node*)parsetree, rt_index, InvalidAttrNumber, 0)) {
+                parsetree->targetList = (List*)ReplaceVarsFromTargetList((Node*)parsetree->targetList,
+                    rt_index, 0, rte, NIL, REPLACEVARS_CHANGE_VARNO, rt_index, &parsetree->hasSubLinks);
+                parsetree->jointree = (FromExpr*)ReplaceVarsFromTargetList((Node*)parsetree->jointree,
+                    rt_index, 0, rte, NIL, REPLACEVARS_CHANGE_VARNO, rt_index, &parsetree->hasSubLinks);
+            }
+
             /* rtindex and vars in withCheckOptions also need to change */
             parsetree->withCheckOptions = (List*)copyObject(parsetree->withCheckOptions);
             ChangeVarNodes((Node*)parsetree->withCheckOptions, rt_index, linitial2_int(parsetree->resultRelations), 0);
@@ -2086,6 +2103,8 @@ static Query* ApplyRetrieveRule(Query* parsetree, RewriteRule* rule, int rt_inde
     rule_action = (Query*)copyObject(linitial(rule->actions));
 
     AcquireRewriteLocks(rule_action, forUpdatePushedDown);
+    if (viewWrite)
+        LakeViewExpand(rule_action, relation, rt_fetch(rt_index, parsetree->rtable));
 
     /*
      * If FOR [KEY] UPDATE/SHARE of view, mark all the contained tables as implicit
