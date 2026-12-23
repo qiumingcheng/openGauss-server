@@ -194,6 +194,11 @@ BEGIN
     IF p_layout<>'projection' THEN
         EXECUTE format('CREATE INDEX ON %s USING btree (row_id)',del);
     END IF;
+    -- A function-local DStore row selection applies only to Delta/Delete.
+    -- Snap and its private FDW catalog objects use the database tablespace.
+    IF current_setting('default_tablespace')='og_dstore_row' THEN
+        PERFORM set_config('default_tablespace','',true);
+    END IF;
     EXECUTE format('CREATE FOREIGN TABLE %s (%s, row_id bigint NOT NULL)
         SERVER lake_srv OPTIONS (binding_mode ''create'', lake_schema ''main'')',snap,defs);
     PERFORM lake_catalog.private_oid(dt);

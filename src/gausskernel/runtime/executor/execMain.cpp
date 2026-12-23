@@ -41,6 +41,7 @@
 #include "codegen/gscodegen.h"
 
 #include "postgres.h"
+#include "../../../../integration/dstore/row_protocol.h"
 #include "access/og_lake.h"
 #include "access/lake_view.h"
 #include "knl/knl_variable.h"
@@ -3299,8 +3300,14 @@ TupleTableSlot *EvalPlanQual(EState *estate, EPQState *epqstate, Relation relati
  * Note: properly, lockmode should be declared as enum LockTupleMode,
  * but we use "int" to avoid having to include heapam.h in executor.h.
  */
+namespace OgDstore {
+extern HeapTuple rowNewest(Relation rel, ItemPointer tid);
+}
+
 HeapTuple heap_lock_updated(CommandId cid, Relation relation, int lockmode, ItemPointer tid, TransactionId priorXmax)
 {
+    if (relation->rd_node.spcNode == OgDstore::ROW_SPACE)
+        return OgDstore::rowNewest(relation, tid);
     HeapTuple copyTuple = NULL;
     HeapTupleData tuple;
     SnapshotData SnapshotDirty;

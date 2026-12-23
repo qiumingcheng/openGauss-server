@@ -22,6 +22,7 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "../../../../integration/dstore/row_protocol.h"
 #include "access/og_lake.h"
 #include "knl/knl_variable.h"
 #include <math.h>
@@ -2468,6 +2469,14 @@ static bool vacuum_rel(Oid relid, VacuumStmt* vacstmt, bool do_toast)
      * marker may have been installed since discovery committed its snapshot.
      * Always inspect the root, not a synthetic partition Relation. */
     Relation nativeRoot = onepartrel ? onepartrel : onerel;
+    if (nativeRoot->rd_node.spcNode == OgDstore::ROW_SPACE) {
+        if (vacstmt->relation && !IsAutoVacuumWorkerProcess())
+            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                errmsg("openGauss VACUUM cannot process DStore row files")));
+        CloseAllRelationsBeforeReturnFalse();
+        proc_snapshot_and_transaction();
+        return false;
+    }
     if (LakeHasNativePartitionMarker(nativeRoot)) {
         if (vacstmt->relation && !IsAutoVacuumWorkerProcess())
             LakeRejectNativePartitionDDL(nativeRoot, "VACUUM");

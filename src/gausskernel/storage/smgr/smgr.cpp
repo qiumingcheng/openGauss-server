@@ -70,6 +70,8 @@ typedef struct f_smgr {
     void (*smgr_move_buckets)(const RelFileNodeBackend &dest, const RelFileNodeBackend &src, List *bList);
 } f_smgr;
 #endif
+#include "dstore.inc"
+
 static const f_smgr smgrsw[] = {
     /* magnetic disk */
     { mdinit,
@@ -153,8 +155,17 @@ static const f_smgr smgrsw[] = {
         NULL,
         NULL,
         NULL
+    },
+    /* DStore */
+    {
+        NULL, NULL, mdclose, OgDstore::createFork, OgDstore::existsFork,
+        OgDstore::removeFork, OgDstore::extendFork, OgDstore::prefetch,
+        OgDstore::readPage, OgDstore::readBatch, OgDstore::writePage,
+        OgDstore::writeback, OgDstore::sizeFork, OgDstore::truncateFork,
+        OgDstore::syncFork, OgDstore::rejectAio, OgDstore::rejectAio, NULL
     }
 };
+static_assert(lengthof(smgrsw) == OgDstore::MANAGER + 1, "DStore manager number");
 static const int NSmgr = lengthof(smgrsw);
 static void push_unlink_rel_one_fork_to_hashtbl(RelFileNode node, ForkNumber forkNum);
 
@@ -164,6 +175,8 @@ static inline int ChooseSmgrManager(const RelFileNode& rnode)
         return EXRTO_MANAGER;
     } else if (rnode.dbNode == UNDO_DB_OID || rnode.dbNode == UNDO_SLOT_DB_OID) {
         return UNDO_MANAGER;
+    } else if (rnode.spcNode == OgDstore::SPACE) {
+        return OgDstore::MANAGER;
     } else if (IsSegmentFileNode(rnode)) {
         return SEGMENT_MANAGER;
     } else {
@@ -378,7 +391,7 @@ SMgrRelation smgropen(const RelFileNode& rnode, BackendId backend, int col /* = 
                 reln->seg_desc = (struct SegmentDesc **)MemoryContextAllocZero(
                     LocalSmgrStorageMemoryCxt(false), fdNeeded * sizeof(struct SegmentDesc *));
                 reln->md_fd = NULL;
-            } else if (reln->smgr_which == MD_MANAGER) {
+            } else if (reln->smgr_which == MD_MANAGER || reln->smgr_which == OgDstore::MANAGER) {
                 reln->md_fdarray_size = fdNeeded;
                 reln->md_fd = (struct _MdfdVec**)MemoryContextAllocZero(
                                     LocalSmgrStorageMemoryCxt(false), fdNeeded * sizeof(struct _MdfdVec*));

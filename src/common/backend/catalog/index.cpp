@@ -21,6 +21,7 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "../../../../integration/dstore/row_protocol.h"
 #include "access/og_lake.h"
 #include "knl/knl_variable.h"
 #include "access/cstore_delta.h"
@@ -761,6 +762,21 @@ Oid index_create(Relation heapRelation, const char *indexRelationName, Oid index
     bool initdeferred, bool allow_system_table_mods, bool skip_build, bool concurrent, IndexCreateExtraArgs *extra,
     bool useLowLockLevel, int8 relindexsplit, bool visible, bool isvalidated, bool isdisable)
 {
+    if (heapRelation->rd_node.spcNode == OgDstore::ROW_SPACE && heapRelation->rd_rel->relkind == RELKIND_RELATION) {
+        int key = indexInfo->ii_KeyAttrNumbers[0];
+        if (accessMethodObjectId != BTREE_AM_OID || concurrent || deferrable || (coloptions && coloptions[0] != 0) ||
+            indexInfo->ii_NumIndexAttrs != 1 || key <= 0 || indexInfo->ii_Expressions || indexInfo->ii_Predicate)
+            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                errmsg("DStore requires a simple ascending integer B-tree index")));
+        Oid type = TupleDescAttr(RelationGetDescr(heapRelation), key - 1)->atttypid;
+        if (type != INT8OID && type != INT4OID && type != INT2OID)
+            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("DStore index key must be integer")));
+        tableSpaceId = OgDstore::ROW_SPACE;
+    } else if (tableSpaceId == OgDstore::ROW_SPACE) {
+        if (heapRelation->rd_rel->relkind != RELKIND_TOASTVALUE)
+            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("reserved DStore index tablespace")));
+        tableSpaceId = InvalidOid;
+    }
     Oid heapRelationId = RelationGetRelid(heapRelation);
     Relation pg_class;
     Relation indexRelation;

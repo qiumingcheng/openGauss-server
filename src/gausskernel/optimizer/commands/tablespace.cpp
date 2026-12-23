@@ -46,6 +46,7 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "../../../../integration/dstore/row_protocol.h"
 #include "knl/knl_variable.h"
 
 #include "access/heapam.h"
@@ -747,6 +748,11 @@ Oid CreateTableSpace(CreateTableSpaceStmt* stmt)
 
     tuple = heap_form_tuple(rel->rd_att, values, nulls);
 
+    /* A stable identifier lets redo dispatch without looking up pg_tablespace. */
+    if (strcmp(stmt->tablespacename, OgDstore::NAME) == 0)
+        HeapTupleSetOid(tuple, OgDstore::SPACE);
+    else if (strcmp(stmt->tablespacename, OgDstore::ROW_NAME) == 0)
+        HeapTupleSetOid(tuple, OgDstore::ROW_SPACE);
     tablespaceoid = simple_heap_insert(rel, tuple);
 
     CatalogUpdateIndexes(rel, tuple);
@@ -1764,6 +1770,9 @@ void remove_tablespace_symlink(const char* linkloc)
  */
 ObjectAddress RenameTableSpace(const char* oldname, const char* newname)
 {
+    if (strcmp(oldname, OgDstore::ROW_NAME) == 0 || strcmp(newname, OgDstore::ROW_NAME) == 0 ||
+        strcmp(oldname, OgDstore::NAME) == 0 || strcmp(newname, OgDstore::NAME) == 0)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("reserved DStore tablespace name")));
     Oid      tspId;    
     Relation rel;
     ScanKeyData entry[1];

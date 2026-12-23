@@ -24,6 +24,7 @@
  *		ExecTidRestrPos		restores scan position.
  */
 #include "postgres.h"
+#include "../../../../integration/dstore/row_protocol.h"
 #include "knl/knl_variable.h"
 
 #include "access/sysattr.h"
@@ -792,6 +793,9 @@ TidScanState* ExecInitTidScan(TidScan* node, EState* estate, int eflags)
     tidstate->ss.ps.ExecProcNode = ExecTidScan;
 
     current_relation = ExecOpenScanRelation(estate, node->scan.scanrelid);
+    if (current_relation && current_relation->rd_node.spcNode == OgDstore::ROW_SPACE)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("direct TID scans are not supported for DStore rows")));
     if (GetTableAmType(current_relation->rd_tam_ops) == TAM_USTORE) {
         tidstate->tss_uhtup.tupTableType = UHEAP_TUPLE;
     } else {

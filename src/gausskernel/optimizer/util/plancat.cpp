@@ -15,6 +15,7 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "../../../../integration/dstore/row_protocol.h"
 #include "access/og_lake.h"
 #include "knl/knl_variable.h"
 
@@ -780,6 +781,12 @@ void get_relation_info(PlannerInfo* root, RangeTblEntry* rte, RelOptInfo* rel)
                 (OidIsValid(indexRelation->rd_am->amhandler) && indexRelation->rd_amroutine->amgettuple);
             info->amhasgetbitmap = OidIsValid(indexRelation->rd_am->amgetbitmap) ||
                 (OidIsValid(indexRelation->rd_am->amhandler) && indexRelation->rd_amroutine->amgetbitmap);
+            if (relation->rd_node.spcNode == OgDstore::ROW_SPACE) {
+                info->canreturn = false;
+                info->amhasgetbitmap = false;
+                info->amsearcharray = false;
+                info->amsearchnulls = false;
+            }
             info->isAnnIndex = (info->relam == HNSW_AM_OID || info->relam == IVFFLAT_AM_OID || info->relam == DISKANN_AM_OID);
 
             /*

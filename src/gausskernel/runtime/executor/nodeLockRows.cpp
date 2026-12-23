@@ -240,7 +240,8 @@ lnext:
 #endif
                                   false, InvalidTransactionId,
                                   erm->waitSec);
-        ReleaseBuffer(buffer);
+        if (BufferIsValid(buffer))
+            ReleaseBuffer(buffer);
 
         switch (test) {
             case TM_WouldBlock:
@@ -418,7 +419,8 @@ lnext:
 
             /* successful, copy and store tuple */
             EvalPlanQualSetTuple(&node->lr_epqstate, erm->rti, tableam_tops_copy_tuple(&tuple));
-            ReleaseBuffer(buffer);
+            if (BufferIsValid(buffer))
+                ReleaseBuffer(buffer);
         }
 
         /*

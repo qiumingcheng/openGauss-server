@@ -13,6 +13,7 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "../../../../integration/dstore/row_protocol.h"
 #include "executor/node/nodeAnnIndexscan.h"
 #include "access/datavec/diskann.h"
 #include "access/og_lake.h"
@@ -2815,6 +2816,13 @@ static void ExplainNode(
             break;
     }
 
+    if (es->verbose && (IsA(plan, SeqScan) || IsA(plan, IndexScan))) {
+        Relation scanned = ((ScanState *)planstate)->ss_currentRelation;
+        if (scanned && scanned->rd_node.spcNode == OgDstore::ROW_SPACE)
+            ExplainPropertyText("Storage", "DStore rows", es);
+        if (scanned && scanned->rd_node.spcNode == OgDstore::SPACE)
+            ExplainPropertyText("Storage", "DStore pages", es);
+    }
     /* quals, sort keys, etc */
     switch (nodeTag(plan)) {
         case T_HybridRecall:

@@ -4,6 +4,10 @@
  * from the extension-owned binding can be used for physical access.
  */
 #include "postgres.h"
+#include "../../integration/dstore/row_protocol.h"
+namespace OgDstore {
+extern void rowFresh(bool);
+}
 #include "knl/knl_variable.h"
 #include "lake_txn_private.h"
 #include "lake_gv.h"
@@ -727,8 +731,13 @@ bool LakeGvLatest(LakeGvState* gv, const LakeRowLocator* scanned,
         (!gv->frozen.rel || scanned->inline_oid != RelationGetRelid(gv->frozen.rel))))
         GvInvalid("row does not belong to this generation");
     gv->locked = false;
-    if (scanned->inline_oid != active)
+    // DStore may update a version in place. Acquire the logical lock first,
+    // then re-probe both immutable and active sources under a fresh snapshot.
+    bool nativeRows = gv->active.rel->rd_node.spcNode == OgDstore::ROW_SPACE;
+    if (scanned->inline_oid != active || nativeRows)
         LakeLockLogicalRow(gv->table, id);
+    if (nativeRows)
+        OgDstore::rowFresh(true);
     *latest = *scanned;
     *changed = false;
     HeapTuple tuple = GvLockActive(gv, id);
@@ -749,6 +758,8 @@ bool LakeGvLatest(LakeGvState* gv, const LakeRowLocator* scanned,
     } else {
         found = scanned->inline_oid != active && !GvHasDelete(gv->deleted, id, GetLatestSnapshot());
     }
+    if (nativeRows)
+        OgDstore::rowFresh(false);
     gv->locked = found;
     gv->lockedRow = id;
     return found;
