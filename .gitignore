@@ -10,6 +10,9 @@
 *.sgml
 *.log
 *.inc
+!integration/dstore/*.inc
+!src/gausskernel/storage/access/heap/dstore_*.inc
+!src/gausskernel/storage/smgr/dstore.inc
 *.rej
 
 objfiles.txt

@@ -1,0 +1,161 @@
+// Single-node commit protocol. One prepared transcript can exist. Its XID
+// is decided by openGauss CLOG. The marker and all DStore heap and B-tree
+// modifications commit atomically. No DStore snapshot passes an unresolved
+// decision. Never replay SQL, triggers or volatile expressions.
+#include <zlib.h>
+struct Change {
+    ds::RowCommand op;
+    uint64_t result;
+    std::string bytes;
+};
+struct RowJournal {
+    std::vector<Change> changes;
+    std::map<uint32_t, size_t> savepoints;
+    const Change *redo = nullptr;
+    std::map<uint64_t,uint64_t> tids;
+    uint64_t xid = 0;
+    void capture(const ds::RowCommand &q, uint64_t tid, const char *data)
+    {
+        if (!redo) changes.push_back({q, tid, std::string(data, q.bytes)});
+        else if (q.op == ds::INSERT_ROW || q.op == ds::UPDATE_ROW)
+            tids[redo->result] = tid;
+    }
+};
+static thread_local RowJournal *journal;
+static std::mutex decision;
+
+static void syncDirectory()
+{
+    int fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    require(fd >= 0 && fsync(fd) == 0 && close(fd) == 0, "sync decision directory");
+}
+
+static bool pending()
+{
+    if (access("decision", F_OK) == 0) return true;
+    require(errno == ENOENT, "inspect pending transaction");
+    return false;
+}
+
+static void endDecision()
+{
+    require(unlink("decision") == 0, "remove decision");
+    syncDirectory();
+}
+
+static void appendNumber(std::string &s, uint64_t value)
+{
+    s.append(reinterpret_cast<const char *>(&value), sizeof(value));
+}
+
+static std::string marker(uint64_t xid)
+{
+    std::string m("DStore commit ");
+    appendNumber(m, systemId);
+    appendNumber(m, xid);
+    return m;
+}
+
+static void addMarker(uint64_t xid)
+{
+    AutoMemCxtSwitch scope(thrd->GetTransactionMemoryContext());
+    ItemPointerData tid;
+    CHECK_DS(heap::Insert(&rows, form(marker(xid)), tid, tx::GetCurCid()));
+}
+
+static bool hasMarker(uint64_t xid)
+{
+    AutoMemCxtSwitch scope(thrd->GetTransactionMemoryContext());
+    auto scan = heap::CreateHeapScanHandler(&rows);
+    require(scan != nullptr, "scan decision markers");
+    CHECK_DS(heap::BeginScan(scan, thrd->GetActiveTransaction()->GetSnapshot()));
+    FailureInfo failure;
+    bool applied = false;
+    auto value = marker(xid);
+    while (auto t = heap::SeqScan(scan, &failure)) {
+        if (decode(t) == value) {
+            applied = true;
+            break;
+        }
+    }
+    heap::EndScan(scan);
+    heap::DestroyHeapScanHandler(scan);
+    require(failure.reason == HeapHandlerFailureReason::UNKNOWN, "marker scan failed");
+    return applied;
+}
+
+static uint64_t checksum(const std::string &s)
+{
+    require(s.size() < (1ULL<<30), "decision exceeds local limit");
+    return crc32(0, reinterpret_cast<const Bytef *>(s.data()), s.size());
+}
+
+static void stage(uint64_t xid)
+{
+    require(!pending() && xid >= 3, "unresolved DStore transaction");
+    std::string s;
+    appendNumber(s, ds::ROW_MAGIC);
+    appendNumber(s, systemId);
+    appendNumber(s, xid);
+    for (const auto &c : journal->changes) {
+        s.append(reinterpret_cast<const char *>(&c.op), sizeof(c.op));
+        appendNumber(s, c.result);
+        s.append(c.bytes);
+    }
+    appendNumber(s, checksum(s));
+    int fd = open("decision.next", O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC|O_NOFOLLOW, 0600);
+    require(fd >= 0, "create decision");
+    ssize_t n = write(fd,s.data(),s.size());
+    bool ok = n == static_cast<ssize_t>(s.size()) && fsync(fd)==0;
+    int ret = close(fd);
+    require(ok && ret == 0 && rename("decision.next","decision")==0, "persist decision");
+    syncDirectory();
+    journal->xid = xid;
+    addMarker(xid);
+    fprintf(stderr, "RowStage xid=%lu operations=%zu bytes=%zu\n", xid, journal->changes.size(),s.size());
+}
+
+static uint64_t readDecision()
+{
+    int fd = open("decision",O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    require(fd>=0,"read decision");
+    std::string s;
+    char buf[8192];
+    ssize_t count;
+    while ((count=read(fd,buf,sizeof(buf))) > 0 && s.size() < (1ULL<<30))
+        s.append(buf,count);
+    require(close(fd)==0 && count==0 && s.size()>=32, "truncated decision");
+    uint64_t crc;
+    memcpy(&crc,s.data()+s.size()-8,8);
+    s.resize(s.size()-8);
+    require(checksum(s)==crc,"decision checksum mismatch");
+    size_t i = 0;
+    auto get = [&](void *target, size_t size) {
+        require(i+size<=s.size(),"decision field length");
+        memcpy(target,s.data()+i,size);
+        i+=size;
+    };
+    uint64_t magic, system, xid;
+    get(&magic,8);
+    get(&system,8);
+    get(&xid,8);
+    require(magic==ds::ROW_MAGIC && system==systemId && xid>=3, "wrong decision identity");
+    while (i<s.size()) {
+        Change c;
+        get(&c.op,sizeof(c.op));
+        get(&c.result,8);
+        require(c.op.bytes<=ds::MAX_ROW,"decision row size");
+        c.bytes.resize(c.op.bytes);
+        if (c.op.bytes) get(&c.bytes[0],c.op.bytes);
+        journal->changes.push_back(std::move(c));
+    }
+    return xid;
+}
+
+static void inputBytes(int fd, void *data, size_t len)
+{
+    if (journal->redo) {
+        require(journal->redo->bytes.size()==len,"redo payload");
+        memcpy(data,journal->redo->bytes.data(),len);
+    } else require(transfer(fd,data,len,false), "short row data");
+}

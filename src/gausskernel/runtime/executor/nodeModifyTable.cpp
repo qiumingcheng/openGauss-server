@@ -37,6 +37,7 @@
  */
 
 #include "postgres.h"
+#include "../../../../integration/dstore/row_protocol.h"
 #include "knl/knl_variable.h"
 #include "access/xact.h"
 #include "access/tableam.h"
@@ -2536,7 +2537,7 @@ lreplace:
                                 ereport(ERROR,
                                     (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
                                         errmsg("could not serialize access due to concurrent update")));
-                            if (!RelationIsUstoreFormat(fake_relation)) {
+                            if (!RelationIsUstoreFormat(fake_relation) && fake_relation->rd_node.spcNode != OgDstore::ROW_SPACE) {
                                 Assert(!ItemPointerEquals(tupleid, &tmfd.ctid));
                             }
                             // EvalPlanQual need to reinitialize child plan to do some recheck due to concurrent update,
@@ -2855,7 +2856,7 @@ lreplace:
                                 if (IsolationUsesXactSnapshot())
                                     ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
                                         errmsg("could not serialize access due to concurrent update")));
-                                if (!RelationIsUstoreFormat(fake_relation)) {
+                                if (!RelationIsUstoreFormat(fake_relation) && fake_relation->rd_node.spcNode != OgDstore::ROW_SPACE) {
                                     Assert(!ItemPointerEquals(tupleid, &tmfd.ctid));
                                 }
                                 // EvalPlanQual need to reinitialize child plan to do some recheck due to concurrent
@@ -3087,7 +3088,7 @@ ldelete:
                                         ereport(ERROR,
                                             (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
                                                 errmsg("could not serialize access due to concurrent update")));
-                                    if (!RelationIsUstoreFormat(old_fake_relation)) {
+                                    if (!RelationIsUstoreFormat(old_fake_relation) && old_fake_relation->rd_node.spcNode != OgDstore::ROW_SPACE) {
                                         Assert(!ItemPointerEquals(tupleid, &tmfd.ctid));
                                     }
                                     if (result_relation_desc->rd_rel->relrowmovement) {

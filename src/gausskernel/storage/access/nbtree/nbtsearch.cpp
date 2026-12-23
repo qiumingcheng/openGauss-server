@@ -2198,8 +2198,14 @@ static bool _bt_endpoint(IndexScanDesc scan, ScanDirection dir)
     return true;
 }
 
+#include "../../../../../integration/dstore/row_protocol.h"
+namespace OgDstore {
+extern bool rowIndexNext(IndexScanDesc, ScanDirection);
+}
 bool _bt_gettuple_internal(IndexScanDesc scan, ScanDirection dir)
 {
+    if (scan->indexRelation->rd_node.spcNode == OgDstore::ROW_SPACE)
+        return OgDstore::rowIndexNext(scan, dir);
     BTScanOpaque so = (BTScanOpaque)scan->opaque;
     bool res = false;
 

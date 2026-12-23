@@ -5,6 +5,10 @@
  * offset, application key and the position of row_id in a tuple can all change.
  */
 #include "postgres.h"
+#include "../../integration/dstore/row_protocol.h"
+namespace OgDstore {
+extern void rowFresh(bool);
+}
 #include "knl/knl_variable.h"
 #include "lake_view_store.h"
 #include "lake_txn_private.h"
@@ -959,9 +963,15 @@ static ViewLocator* FindLocator(ViewBase* base, int64 id, Snapshot snap)
     return (ViewLocator*)bsearch(&target, dir->rows, dir->count, sizeof(ViewLocator), CompareLocator);
 }
 
-static HeapTuple CopyVersion(HeapTuple tuple, Buffer buffer, Snapshot original, bool* changed)
+static HeapTuple CopyVersion(Relation rel, HeapTuple tuple, Buffer buffer, Snapshot original, bool* changed)
 {
     if (changed) {
+        if (rel->rd_node.spcNode == OgDstore::ROW_SPACE) {
+            TransactionId xid = HeapTupleGetRawXmin(tuple);
+            *changed = !TransactionIdIsCurrentTransactionId(xid) &&
+                       !CommittedXidVisibleInSnapshot(xid, original, InvalidBuffer);
+            return heap_copytuple(tuple);
+        }
         /* This catches a concurrent rewrite even when values compare equal. */
         Assert(original && BufferIsValid(buffer));
         LockBuffer(buffer, BUFFER_LOCK_SHARE);
@@ -988,8 +998,9 @@ static HeapTuple Probe(ViewBase* base, int64 id, Snapshot snap, bool* changed = 
         Buffer buffer = InvalidBuffer;
         if (!heap_fetch(base->rel, snap, &row, &buffer, false, NULL))
             RetryUnindexedWrite();
-        HeapTuple result = CopyVersion(&row, buffer, am->store->original, changed);
-        ReleaseBuffer(buffer);
+        HeapTuple result = CopyVersion(base->rel, &row, buffer, am->store->original, changed);
+        if (BufferIsValid(buffer))
+            ReleaseBuffer(buffer);
         bool absent = false;
         if (DatumGetInt64(heap_getattr(result, base->key, RelationGetDescr(base->rel), &absent)) != id || absent)
             RetryUnindexedWrite();
@@ -1001,7 +1012,7 @@ static HeapTuple Probe(ViewBase* base, int64 id, Snapshot snap, bool* changed = 
     if (!scan->irel)
         InvalidViewStorage("row_id index unavailable during lookup");
     HeapTuple tuple = systable_getnext(scan);
-    HeapTuple result = tuple ? CopyVersion(tuple, scan->iscan->xs_cbuf, am->store->original, changed) : NULL;
+    HeapTuple result = tuple ? CopyVersion(base->rel, tuple, scan->iscan->xs_cbuf, am->store->original, changed) : NULL;
     if (tuple && !base->uniqueKey && systable_getnext(scan))
         InvalidViewStorage("duplicate visible row_id");
     systable_endscan(scan);
@@ -1087,15 +1098,23 @@ bool LakeViewStoreLockLatest(LakeViewStore* store, int64 rowId, TupleTableSlot* 
         DirectFunctionCall1(pg_advisory_xact_lock_int8, Int64GetDatum(key));
     }
     Snapshot fresh = RegisterSnapshot(GetLatestSnapshot());
+    bool nativeRows = store->delta.rel->rd_node.spcNode == OgDstore::ROW_SPACE;
+    if (nativeRows)
+        OgDstore::rowFresh(true);
     store->inDelta = store->delta.LockLatest(rowId, fresh, latest, changed);
     bool found = true;
     if (!store->inDelta) {
         /* A deleted active row leaves no tombstone. Distinguish that case
          * from a surviving immutable row using the original MVCC snapshot. */
-        found = !store->deleted.Contains(rowId, fresh) && !store->delta.Contains(rowId, store->original);
+        found = !store->deleted.Contains(rowId, fresh);
+        if (nativeRows)
+            OgDstore::rowFresh(false);
+        found = found && !store->delta.Contains(rowId, store->original);
         if (found)
             ExecCopySlot(latest, scanned);
     }
+    if (nativeRows)
+        OgDstore::rowFresh(false);
     UnregisterSnapshot(fresh);
     store->locked = found;
     store->lockedId = rowId;

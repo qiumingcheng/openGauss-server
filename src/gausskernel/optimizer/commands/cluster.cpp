@@ -18,6 +18,7 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "../../../../integration/dstore/row_protocol.h"
 #include "access/og_lake.h"
 #include "knl/knl_variable.h"
 
@@ -418,6 +419,15 @@ void cluster_rel(Oid tableOid, Oid partitionOid, Oid indexOid, bool recheck, boo
 
     /* If the table has gone away, we can skip processing it */
     if (!OldHeap) {
+        gstrace_exit(GS_TRC_ID_cluster_rel);
+        return;
+    }
+
+    if (OldHeap->rd_node.spcNode == OgDstore::ROW_SPACE) {
+        if (!recheck)
+            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                errmsg("CLUSTER and VACUUM FULL cannot rewrite DStore rows")));
+        relation_close(OldHeap, lockMode);
         gstrace_exit(GS_TRC_ID_cluster_rel);
         return;
     }

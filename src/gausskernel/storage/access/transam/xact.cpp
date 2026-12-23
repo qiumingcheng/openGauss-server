@@ -18,6 +18,10 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+namespace OgDstore {
+extern void stageRows();
+extern void finishRows();
+}
 #include "knl/knl_variable.h"
 
 #ifdef PGXC
@@ -2815,6 +2819,7 @@ static void CommitTransaction(bool STP_commit)
     }
     PG_END_TRY();
     u_sess->og_lake_precommit_callbacks = previousLakeCallbackPhase;
+    OgDstore::stageRows();
     /*
      * The remaining actions cannot call any user-defined code, so it's safe
      * to start shutting down within-transaction services.	But note that most
@@ -2958,6 +2963,7 @@ static void CommitTransaction(bool STP_commit)
      * Here is where we really truly local commit.
      */
     latestXid = RecordTransactionCommit();
+    OgDstore::finishRows();
 
     if (TwoPhaseCommit)
         StmtRetrySetTransactionCommitFlag(true);

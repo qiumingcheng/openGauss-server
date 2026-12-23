@@ -161,6 +161,14 @@ IndexAmRoutine *get_index_amroutine_for_nbtree()
 /*
  *	btbuild() -- build a new btree index.
  */
+#include "../../../../../integration/dstore/row_protocol.h"
+namespace OgDstore {
+extern IndexBuildResult *rowBuild(Relation, Relation);
+extern void rowIndexBegin(IndexScanDesc);
+extern void rowIndexReset(IndexScanDesc, ScanKey, int, bool);
+extern void rowIndexMark(IndexScanDesc, bool);
+}
+
 Datum btbuild(PG_FUNCTION_ARGS)
 {
     Relation heap = (Relation)PG_GETARG_POINTER(0);
@@ -172,6 +180,8 @@ Datum btbuild(PG_FUNCTION_ARGS)
 
 IndexBuildResult *btbuild_internal(Relation heap, Relation index, IndexInfo *indexInfo)
 {
+    if (heap->rd_node.spcNode == OgDstore::ROW_SPACE && heap->rd_rel->relkind == RELKIND_RELATION)
+        return OgDstore::rowBuild(heap, index);
 #ifdef USE_SPQ
     if (enable_spq_btbuild(index)) {
         return spqbtbuild(heap, index, indexInfo);
@@ -347,6 +357,9 @@ Datum btinsert(PG_FUNCTION_ARGS)
 
 bool btinsert_internal(Relation rel, Datum *values, const bool *isnull, ItemPointer ht_ctid, Relation heapRel, IndexUniqueCheck checkUnique)
 {
+    /* Row writes already maintain DStore indexes before returning. */
+    if (rel->rd_node.spcNode == OgDstore::ROW_SPACE)
+        return true;
     bool result = false;
     IndexTuple itup;
 
@@ -402,6 +415,8 @@ Datum btgetbitmap(PG_FUNCTION_ARGS)
 
 int64 btgetbitmap_internal(IndexScanDesc scan, TIDBitmap *tbm)
 {
+    if (scan->indexRelation->rd_node.spcNode == OgDstore::ROW_SPACE)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("no DStore bitmap scan")));
     BTScanOpaque so = (BTScanOpaque)scan->opaque;
     int64 ntids = 0;
     ItemPointer heapTid;
@@ -541,6 +556,10 @@ IndexScanDesc btbeginscan_internal(Relation rel, int nkeys, int norderbys)
 
     /* get the scan */
     scan = RelationGetIndexScan(rel, nkeys, norderbys);
+    if (rel->rd_node.spcNode == OgDstore::ROW_SPACE) {
+        OgDstore::rowIndexBegin(scan);
+        return scan;
+    }
 
     /* allocate private workspace */
     so = (BTScanOpaque)palloc(sizeof(BTScanOpaqueData));
@@ -596,6 +615,8 @@ Datum btrescan(PG_FUNCTION_ARGS)
 
 void btrescan_internal(IndexScanDesc scan, ScanKey scankey, int nkeys, ScanKey orderbys, int norderbys)
 {
+    if (scan->indexRelation->rd_node.spcNode == OgDstore::ROW_SPACE)
+        return OgDstore::rowIndexReset(scan, scankey, nkeys, false);
     /* remaining arguments are ignored */
     BTScanOpaque so = (BTScanOpaque)scan->opaque;
 
@@ -664,6 +685,8 @@ Datum btendscan(PG_FUNCTION_ARGS)
 
 void btendscan_internal(IndexScanDesc scan)
 {
+    if (scan->indexRelation->rd_node.spcNode == OgDstore::ROW_SPACE)
+        return OgDstore::rowIndexReset(scan, NULL, 0, true);
     BTScanOpaque so = (BTScanOpaque)scan->opaque;
 
     /* we aren't holding any read locks, but gotta drop the pins */
@@ -707,6 +730,8 @@ Datum btmarkpos(PG_FUNCTION_ARGS)
 
 void btmarkpos_internal(IndexScanDesc scan)
 {
+    if (scan->indexRelation->rd_node.spcNode == OgDstore::ROW_SPACE)
+        return OgDstore::rowIndexMark(scan, false);
     BTScanOpaque so = (BTScanOpaque)scan->opaque;
 
     /* we aren't holding any read locks, but gotta drop the pin */
@@ -744,6 +769,8 @@ Datum btrestrpos(PG_FUNCTION_ARGS)
 
 void btrestrpos_internal(IndexScanDesc scan)
 {
+    if (scan->indexRelation->rd_node.spcNode == OgDstore::ROW_SPACE)
+        return OgDstore::rowIndexMark(scan, true);
     BTScanOpaque so = (BTScanOpaque)scan->opaque;
 
     /* Restore the marked positions of any array keys */

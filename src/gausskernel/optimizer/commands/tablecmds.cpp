@@ -15,6 +15,7 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "../../../../integration/dstore/row_protocol.h"
 #include "knl/knl_variable.h"
 
 #include "access/cstore_delete.h"
@@ -3161,6 +3162,18 @@ ObjectAddress DefineRelation(CreateStmt* stmt, char relkind, Oid ownerId, Object
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("Only support segment storage type while parameter enable_segment is ON.")));
     }
+
+    if (tablespaceId == OgDstore::ROW_SPACE &&
+        (relkind != RELKIND_RELATION || stmt->partTableState != NULL ||
+         pg_strcasecmp(StdRdOptionsGetStringData(std_opt, storage_type, TABLE_ACCESS_METHOD_ASTORE),
+                       TABLE_ACCESS_METHOD_ASTORE) != 0))
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("DStore rows require a nonpartitioned table with storage_type=astore tuple ABI")));
+    if ((tablespaceId == OgDstore::SPACE || tablespaceId == OgDstore::ROW_SPACE) &&
+        (stmt->relation->relpersistence != RELPERSISTENCE_PERMANENT || storage_type == SEGMENT_PAGE ||
+         pg_strcasecmp(storeChar, ORIENTATION_ROW) != 0))
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("DStore requires a permanent non-segment row table")));
 
     /*
      * Create the relation.  Inherited defaults and constraints are passed in
@@ -10134,6 +10147,9 @@ static void ATRewriteTables(AlterTableStmt *parsetree, List** wqueue, LOCKMODE l
             Oid NewTableSpace;
 
             OldHeap = heap_open(tab->relid, NoLock);
+            if (OldHeap->rd_node.spcNode == OgDstore::ROW_SPACE)
+                ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                    errmsg("physical table rewrite is not supported for DStore rows")));
             /*
              * Fire off an Event Trigger now, before actually rewriting the
              * table.
@@ -20011,6 +20027,9 @@ static void ATPrepSetTableSpace(AlteredTableInfo* tab, Relation rel, const char*
 
     /* Check that the tablespace exists */
     tablespaceId = get_tablespace_oid(tablespacename, false);
+    if (tablespaceId == OgDstore::ROW_SPACE || rel->rd_node.spcNode == OgDstore::ROW_SPACE)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("DStore rows require SQL data movement instead of SET TABLESPACE")));
 
     /* Check its permissions */
     aclresult = pg_tablespace_aclcheck(tablespaceId, GetUserId(), ACL_CREATE);

@@ -20,6 +20,7 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "../../../../integration/dstore/row_protocol.h"
 #include "knl/knl_variable.h"
 
 #include <fcntl.h>
@@ -439,6 +440,8 @@ Oid createdb(const CreatedbStmt* stmt)
 
         tablespacename = strVal(dtablespacename->arg);
         dst_deftablespace = get_tablespace_oid(tablespacename, false);
+        if (dst_deftablespace == OgDstore::SPACE || dst_deftablespace == OgDstore::ROW_SPACE)
+            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("DStore cannot be the database default")));
         /* check permissions */
         aclresult = pg_tablespace_aclcheck(dst_deftablespace, GetUserId(), ACL_CREATE);
         if (aclresult != ACLCHECK_OK)
@@ -661,6 +664,8 @@ Oid createdb(const CreatedbStmt* stmt)
                 continue;
             }
 
+            if (srctablespace == OgDstore::SPACE || srctablespace == OgDstore::ROW_SPACE)
+                ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("cannot clone a database with DStore files")));
             if (srctablespace == src_deftablespace)
                 dsttablespace = dst_deftablespace;
             else
@@ -1142,6 +1147,15 @@ void dropdb(const char* dbname, bool missing_ok)
                     "view: \"pg_stat_activity\".", dbname),
                 errdetail_busy_db(notherbackends, npreparedxacts)));
 
+    if (OidIsValid(get_tablespace_oid(OgDstore::NAME, true))) {
+        char *path = GetDatabasePath(db_id, OgDstore::SPACE);
+        struct stat sb;
+        if (stat(path, &sb) == 0 && !directory_is_empty(path))
+            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                errmsg("drop DStore relations and run CHECKPOINT before dropping the database")));
+        pfree(path);
+    }
+
     /*
      * Check if there are subscriptions defined in the target database.
      *
@@ -1479,6 +1493,8 @@ static void movedb(const char* dbname, const char* tblspcname)
      * Get tablespace's oid
      */
     dst_tblspcoid = get_tablespace_oid(tblspcname, false);
+    if (dst_tblspcoid == OgDstore::SPACE || dst_tblspcoid == OgDstore::ROW_SPACE)
+            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("DStore cannot be the database default")));
 
     /*
      * Permission checks
