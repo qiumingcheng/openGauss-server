@@ -1,0 +1,4 @@
+comment = 'Query and restore published GV lake snapshots'
+default_version = '1.0'
+relocatable = false
+requires = 'og_lake_gv'

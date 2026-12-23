@@ -331,6 +331,49 @@ python3 -B "$tests/native_dml_epq.py" --work "$case_dir" --output "$case_dir/epq
 python3 -B "$tests/native_dml_txn.py" --work "$case_dir" --spill --output "$case_dir/txn.json"
 ```
 
+## DStore 湖表闪回
+
+`og_lake_gv_flashback` 是可选的 SQL 扩展。它支持单节点 GV 原生湖表和本地 GV 兼容视图，可在 `og_dstore_row` 行级或 `og_dstore` 存页路径上使用。需要已安装的 `og_lake 0.75` 和 `og_lake_gv 1.1`。使用兼容视图时还需 `og_lake_gv_view`。函数使用调用者权限，仅供持有扩展、业务表和模式的管理员在 READ COMMITTED 下执行。
+
+**恢复点是已经发布的整表快照。** 时间参数按 `lake_catalog.snapshot.timestamp_ms` 选取不晚于指定时间的最近一次发布，同一毫秒内选快照号最大的版本。快照只包含冻结时纳入下刷的记录。冻结后的写入即使在发布前已提交，也要到下次下刷才进入快照。需要保留尚未下刷的数据时，先完成一次正常下刷并核对新快照。跨列结构版本、历史数据已过期或快照身份无法核对时会报错。
+
+沿用上面的 `public.orders(id int, txt text, flag int)` 示例。先确认要恢复的快照号，下面以第 2 号为例。
+
+```sql
+CREATE EXTENSION IF NOT EXISTS og_lake_gv_flashback;
+
+SELECT s.snapshot_id, to_timestamp(s.timestamp_ms / 1000.0) AS published_at,
+       s.summary->>'rows' AS published_rows
+FROM lake_catalog.snapshot s JOIN lake_catalog.table_info t ON t.id=s.table_id
+WHERE t.namespace='public' AND t.table_name='orders'
+ORDER BY s.snapshot_id DESC;
+
+SELECT * FROM lake_catalog.flashback_query('public.orders', 2::bigint)
+    AS h(id int, txt text, flag int) ORDER BY id;
+SELECT * FROM lake_catalog.flashback_query('public.orders', clock_timestamp()::timestamptz)
+    AS h(id int, txt text, flag int) ORDER BY id;
+
+BEGIN;
+SELECT lake_catalog.flashback_table('public.orders', 2::bigint);
+SELECT * FROM public.orders ORDER BY id;
+ROLLBACK;
+```
+
+示例用 `ROLLBACK` 演练恢复。正式恢复时，核对结果后用 `COMMIT` 提交。也可以将 `2::bigint` 换成带时区的时间。返回值为选中的历史快照号。恢复会替换当前未下刷的变更，提交后这些变更没有自动备份。恢复期间持有业务表的排他锁，直到事务结束，建议先查询核对，再在维护窗口内执行恢复。冻结或导入未完成时，先结束相应操作。
+
+- 查询按表和快照号找到历史 Snap。原生表从发布文件清单定位行版本，兼容视图从对应 Snap 首次写入定位版本。随后调用 `og_lake.time_travel` 读取原始业务列。
+- 恢复先清空活动 Delta 和 Delete，再按 `row_id` 比较历史数据与当前 Snap。历史独有行写入 Delta，当前独有行写入 Delete，内容不同的行两边各写一条。相同行继续从当前 Snap 读取。需要扫描两侧数据，差异很大时写入和锁等待成本也会增大。
+- 整个恢复操作可以回滚。原有 Parquet、行号、序列和已发布快照号保持不变。若要为恢复结果生成新的快照，继续使用正常冻结和发布流程。
+
+复测使用专用 DStore 实例，先按原有脚本准备两个表空间及本机连接环境。脚本为每次运行新建独立测试库，保留 SQL 日志和数据库。以下从源码根目录执行，`case_dir` 指向已有的私有测试目录，输出文件名须未被使用。
+
+```bash
+for space in og_dstore_row og_dstore; do
+    DSTORE_TABLESPACE="$space" python3 -B integration/dstore/flashback.py \
+        --work "$case_dir" --output "$case_dir/flashback-$space.json"
+done
+```
+
 ## SQL 0.75 通过 GV 双层视图写入
 
 本地可选扩展 `og_lake_gv_view` 用于迁移前验证。原外表入口和默认的 `og_lake_gv 1.1` 布局保持不变。新扩展在独立测试库创建一组兼容 GV 的视图、表和序列。业务读写只访问公开视图，普通 SELECT 仍按视图定义展开。内层视图合并活动 Delta、冻结数据和 Snap，并用 Delete 过滤旧行。
