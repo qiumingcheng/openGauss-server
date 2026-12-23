@@ -176,6 +176,8 @@ DECLARE
     del text := format('%I.%I',p_schema,p_name||'_del'||p_gen);
     snap text := format('%I.%I',p_schema,p_name||'_snap'||p_gen);
     defs text;
+    storage text := 'astore';
+    key_am text := 'btree';
     row_constraint text := CASE WHEN p_layout='projection' THEN 'PRIMARY KEY' ELSE 'NOT NULL' END;
 BEGIN
     PERFORM lake_catalog.gv_view_admin(p_schema);
@@ -186,13 +188,20 @@ BEGIN
                            CASE WHEN attnotnull THEN ' NOT NULL' ELSE ' ' END),', ' ORDER BY attnum)
       INTO defs FROM pg_attribute WHERE attrelid=p_template::oid AND attnum>0
         AND NOT attisdropped AND attname<>'row_id';
-    EXECUTE format('CREATE TABLE %s (%s, row_id bigint %s) WITH (storage_type=astore)',dt,defs,row_constraint);
-    EXECUTE format('CREATE TABLE %s (row_id bigint %s) WITH (storage_type=astore)',del,row_constraint);
+    -- The first generation inherits the template. On rotation the previous
+    -- Delta is the template, so changing a session default cannot change AMs.
+    IF EXISTS (SELECT 1 FROM pg_class c WHERE c.oid=p_template::oid
+               AND EXISTS (SELECT 1 FROM unnest(c.reloptions) AS o(opt) WHERE lower(o.opt)='storage_type=ustore')) THEN
+        storage := 'ustore';
+        key_am := 'ubtree';
+    END IF;
+    EXECUTE format('CREATE TABLE %s (%s, row_id bigint %s) WITH (storage_type=%s)',dt,defs,row_constraint,storage);
+    EXECUTE format('CREATE TABLE %s (row_id bigint %s) WITH (storage_type=%s)',del,row_constraint,storage);
     IF p_layout='gv' THEN
-        EXECUTE format('CREATE INDEX ON %s USING btree (row_id)',dt);
+        EXECUTE format('CREATE INDEX ON %s USING %s (row_id)',dt,key_am);
     END IF;
     IF p_layout<>'projection' THEN
-        EXECUTE format('CREATE INDEX ON %s USING btree (row_id)',del);
+        EXECUTE format('CREATE INDEX ON %s USING %s (row_id)',del,key_am);
     END IF;
     -- A function-local DStore row selection applies only to Delta/Delete.
     -- Snap and its private FDW catalog objects use the database tablespace.
@@ -567,7 +576,7 @@ BEGIN
     ELSIF EXISTS (SELECT 1 FROM pg_index i
                     JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
                     JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_am am ON am.oid=c.relam
-                   WHERE i.indrelid=older_dt::oid AND a.attname='row_id' AND am.amname='btree'
+                   WHERE i.indrelid=older_dt::oid AND a.attname='row_id' AND am.amname IN ('btree','ubtree')
                      AND i.indnatts=1 AND i.indisready AND i.indisvalid AND i.indpred IS NULL) THEN
         next_layout := 'gv';
     ELSE

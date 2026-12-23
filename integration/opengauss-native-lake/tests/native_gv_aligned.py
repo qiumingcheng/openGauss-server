@@ -38,9 +38,60 @@ class AlignedSuite(ViewSuite):
     def lake(self, name, shape=COLUMNS, layout=None):
         layout = layout or self.args.layout
         self.q(TURN_ON)
-        self.q(f'CREATE TABLE public.{name}_template {shape}')
+        storage = getattr(self.args, 'storage', None)
+        options = f' WITH (storage_type={storage})' if storage else ''
+        self.q(f'CREATE TABLE public.{name}_template {shape}{options}')
         self.q(f"SELECT lake_catalog.create_view_table('public','{name}',"
                f"'public.{name}_template'::regclass,'{layout}')")
+
+    def snapshot_delete(self):
+        """Time a single native DELETE on a published three-integer lake."""
+        q, n = self.q, self.args.rows
+        self.lake('a_pure', '(id integer, amount integer, flag integer)')
+        storage = self.args.storage or 'astore'
+        key_am = 'ubtree' if storage == 'ustore' else 'btree'
+        for gen in range(1, 4):
+            if gen > 1:
+                self.freeze_table('a_pure')
+                self.publish('a_pure', gen)
+            dt, de = f'a_pure_dt{gen}', f'a_pure_del{gen}'
+            pair = f"('public.{dt}'::regclass, 'public.{de}'::regclass)"
+            self.check(f'generation {gen} storage', q(
+                f"SELECT relname, 'storage_type={storage}'=ANY(reloptions) "
+                f"FROM pg_class WHERE oid IN {pair} ORDER BY 1"), [(de, True), (dt, True)])
+            indexed = [de, dt] if self.args.layout == 'gv' else [de]
+            self.check(f'generation {gen} index layout', q(f"""
+                SELECT h.relname, am.amname, a.attname, i.indnatts, i.indisunique,
+                       i.indisvalid AND i.indisready
+                  FROM pg_index i JOIN pg_class h ON h.oid=i.indrelid
+                  JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_am am ON am.oid=c.relam
+                  JOIN pg_attribute a ON a.attrelid=h.oid AND a.attnum=i.indkey[0]
+                 WHERE h.oid IN {pair} ORDER BY 1"""),
+                [(t, key_am, 'row_id', 1, False, True) for t in indexed])
+            if gen == 2:
+                self.check('load', q(f'INSERT INTO a_pure SELECT g,g,1 FROM generate_series(1,{n}) g'),
+                           f'INSERT 0 {n}')
+        self.check('empty Delta and Delete', q(
+            'SELECT (SELECT count(*) FROM a_pure_dt3), (SELECT count(*) FROM a_pure_del3)'), [(0, 0)])
+        files = "SELECT data_file, data_file_size_bytes FROM og_lake.list_files('a_pure_snap3'::regclass) ORDER BY 1"
+        original = q(files)
+        self.check('published Parquet', bool(original), True)
+        sql = 'DELETE FROM a_pure'
+        self.check('native write', 'Lake View Write: Native' in self.plan(sql), True)
+        totals = 'SELECT count(*),count(DISTINCT id),sum(amount),sum(flag) FROM a_pure'
+        expected = [(n, n, n*(n+1)//2, n)]
+        self.check('visible before deletion', q(totals), expected)
+        start = time.perf_counter()
+        status = run(self.conn, sql)
+        self.result['snapshot_delete'] = dict(rows=n, seconds=time.perf_counter()-start, storage=storage)
+        self.check('delete count', status, f'DELETE {n}')
+        with closing(connect(self.db)) as peer:
+            self.check('committed view and markers', q(
+                'SELECT (SELECT count(*) FROM a_pure), (SELECT count(*) FROM a_pure_dt3), '
+                'count(*),count(DISTINCT row_id),min(row_id),max(row_id) FROM a_pure_del3', peer),
+                [(0, 0, n, n, 0, n-1)])
+            self.check('unchanged snapshot', q(totals + '_snap3', peer), expected)
+            self.check('unchanged files', q(files, peer), original)
 
     def calls(self, table):
         # All three triggers share one extension function. Count the function once.
@@ -530,14 +581,16 @@ def main():
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--layout', choices=['gv', 'gv_no_dt_index'], default='gv')
+    parser.add_argument('--storage', choices=['astore', 'ustore'], help='Storage type of the lake template')
     parser.add_argument('--rows', type=int, default=1000)
-    parser.add_argument('--cases', nargs='+', choices=CASES+['batch', 'snapshot_batch', 'probes'], default=CASES)
+    parser.add_argument('--cases', nargs='+', choices=CASES+['batch', 'snapshot_batch', 'snapshot_delete', 'probes'],
+                        default=CASES)
     args = parser.parse_args()
     if not os.environ.get('PGHOST', '').startswith('/') or not args.work.is_dir() or args.output.exists():
         parser.error('use a local socket, a private work directory and a fresh output file')
     if args.rows < 1 or (args.layout == 'gv_no_dt_index' and
-                         set(args.cases) - {'batch', 'snapshot_batch'}):
-        parser.error('positive --rows required, gv_no_dt_index is for bulk benchmarks only')
+                         set(args.cases) - {'batch', 'snapshot_batch', 'snapshot_delete', 'mixed'}):
+        parser.error('positive --rows required, gv_no_dt_index supports batch, snapshot_batch, snapshot_delete and mixed')
     if len(set(args.cases)) != len(args.cases):
         parser.error('distinct cases required')
     suite = AlignedSuite(args)

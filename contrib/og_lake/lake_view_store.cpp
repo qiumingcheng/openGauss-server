@@ -19,6 +19,7 @@ extern void rowFresh(bool);
 #include "access/og_lake.h"
 #include "access/relscan.h"
 #include "access/tableam.h"
+#include "access/ustore/knl_uheap.h"
 #include "access/xact.h"
 #include "catalog/dependency.h"
 #include "catalog/indexing.h"
@@ -807,7 +808,7 @@ Datum og_lake_gv_stage_view(PG_FUNCTION_ARGS)
     PG_RETURN_INT64(rows);
 }
 
-/* Local Heap implementation. An unindexed generation needs a stable
+/* Local row storage. An unindexed generation needs a stable
  * per-statement directory. Keep only the physical locator, never the payload. */
 struct ViewLocator {
     int64 id;
@@ -824,12 +825,23 @@ struct ViewDirectory {
 struct ViewHeap {
     LakeViewStore* store;
     CatalogIndexState indexes;
+    EState* indexState;
+    TupleTableSlot* indexSlot;
     Oid rowIndex;
     ItemPointerData lockedTid;
     MemoryContext context;
     ViewDirectory current;
     ViewDirectory original;
-    HeapTupleHeader scratch;
+    void* scratch;
+
+    /* Both heap_fetch and UHeapLockTuple require caller-owned row storage.
+     * The copy returned by Probe outlives reuse of this page-sized buffer. */
+    void* Scratch()
+    {
+        if (!scratch)
+            scratch = MemoryContextAlloc(context, BLCKSZ);
+        return scratch;
+    }
 };
 
 static void RetryUnindexedWrite()
@@ -841,7 +853,8 @@ static void RetryUnindexedWrite()
 
 void ViewBase::Open(LakeViewStore* store)
 {
-    if (!RelationIsAstoreFormat(rel))
+    bool undo = RelationIsUstoreFormat(rel);
+    if (!RelationIsAstoreFormat(rel) && !undo)
         InvalidViewStorage("unsupported internal table access method");
     access = (ViewHeap*)palloc0(sizeof(ViewHeap));
     access->store = store;
@@ -850,7 +863,8 @@ void ViewBase::Open(LakeViewStore* store)
     for (int j = 0; j < access->indexes->ri_NumIndices; ++j) {
         Relation idx = access->indexes->ri_IndexRelationDescs[j];
         Form_pg_index spec = idx->rd_index;
-        if (idx->rd_rel->relam != BTREE_AM_OID || !spec->indimmediate || spec->indisexclusion ||
+        if (idx->rd_rel->relam != (undo ? UBTREE_AM_OID : BTREE_AM_OID) ||
+            !spec->indimmediate || spec->indisexclusion ||
             RelationGetIndexExpressions(idx) != NIL || RelationGetIndexPredicate(idx) != NIL)
             InvalidViewStorage("unsupported internal index definition");
         if (spec->indisready && spec->indisvalid && spec->indnatts == 1 &&
@@ -861,6 +875,15 @@ void ViewBase::Open(LakeViewStore* store)
     }
     if (!store->parallelViews && !uniqueKey)
         InvalidViewStorage("missing unique row_id index");
+    /* UBTree needs the executor's old/new index maintenance, including
+     * in-place updates. Reuse its state for the entire statement. */
+    if (undo && access->indexes->ri_NumIndices > 0) {
+        access->indexState = CreateExecutorState();
+        access->indexState->es_result_relations = access->indexes;
+        access->indexState->es_result_relation_info = access->indexes;
+        access->indexState->es_num_result_relations = 1;
+        access->indexSlot = MakeSingleTupleTableSlot(RelationGetDescr(rel), false, rel->rd_tam_ops);
+    }
     if (!OidIsValid(access->rowIndex) && !store->insertsOnly) {
         /* A mapped TID (or a missing key) must not go stale on lock waits.
          * Take this before any row lock and keep it through transaction end.
@@ -874,6 +897,10 @@ void ViewBase::Open(LakeViewStore* store)
 
 void ViewBase::Close()
 {
+    if (access->indexState) {
+        ExecDropSingleTupleTableSlot(access->indexSlot);
+        FreeExecutorState(access->indexState);
+    }
     CatalogCloseIndexes(access->indexes);
 }
 
@@ -884,12 +911,34 @@ void ViewBase::CheckFirstAllocation(int64 id)
 {
     if (uniqueKey)
         return;
-    ScanKeyData lower;
-    ScanKeyInit(&lower, key, BTGreaterEqualStrategyNumber, F_INT8GE, Int64GetDatum(id));
-    SysScanDesc scan = systable_beginscan(rel, access->rowIndex, OidIsValid(access->rowIndex),
-        access->store->original, 1, &lower);
-    bool overlaps = systable_getnext(scan) != NULL;
-    systable_endscan(scan);
+    bool overlaps = false;
+    if (RelationIsUstoreFormat(rel) && !OidIsValid(access->rowIndex)) {
+        /* UHeap sequential scans do not evaluate scan keys. */
+        TableScanDesc scan = tableam_scan_begin(rel, access->store->original, 0, NULL);
+        Tuple row;
+        while ((row = tableam_scan_getnexttuple(scan, ForwardScanDirection)) != NULL) {
+            CHECK_FOR_INTERRUPTS();
+            bool absent = false;
+            int64 value = DatumGetInt64(tableam_tops_tuple_getattr(row, key, RelationGetDescr(rel), &absent));
+            if (absent || value >= id) {
+                overlaps = true;
+                break;
+            }
+        }
+        tableam_scan_end(scan);
+    } else {
+        ScanKeyData lower;
+        ScanKeyInit(&lower, key, BTGreaterEqualStrategyNumber, F_INT8GE, Int64GetDatum(id));
+        SysScanDesc scan = systable_beginscan(rel, access->rowIndex, OidIsValid(access->rowIndex),
+            access->store->original, 1, &lower);
+        if (RelationIsUstoreFormat(rel) && !scan->irel)
+            InvalidViewStorage("row_id index unavailable during allocation");
+        Tuple row = systable_getnext(scan);
+        overlaps = row != NULL;
+        if (overlaps && RelationIsUstoreFormat(rel))
+            UHeapFreeTuple(row);
+        systable_endscan(scan);
+    }
     if (overlaps)
         ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION),
             errmsg("GV row_id sequence overlaps an existing Delta row")));
@@ -911,9 +960,9 @@ static void BuildDirectory(ViewBase* base, ViewDirectory* dir, Snapshot snap)
     AutoContextSwitch context(am->context);
     Size limit = (Size)u_sess->attr.attr_memory.work_mem * 1024;
     Size capacity = 0;
-    TableScanDesc scan = heap_beginscan_strat(base->rel, snap, 0, NULL, true, false);
-    HeapTuple row;
-    while ((row = heap_getnext(scan, ForwardScanDirection)) != NULL) {
+    TableScanDesc scan = tableam_scan_begin(base->rel, snap, 0, NULL);
+    Tuple row;
+    while ((row = tableam_scan_getnexttuple(scan, ForwardScanDirection)) != NULL) {
         if (dir->count == capacity) {
             CHECK_FOR_INTERRUPTS();
             Size used = am->store->mapBytes;
@@ -929,12 +978,12 @@ static void BuildDirectory(ViewBase* base, ViewDirectory* dir, Snapshot snap)
             am->store->mapBytes += extra * sizeof(ViewLocator);
         }
         bool absent = false;
-        int64 id = DatumGetInt64(heap_getattr(row, base->key, RelationGetDescr(base->rel), &absent));
+        int64 id = DatumGetInt64(tableam_tops_tuple_getattr(row, base->key, RelationGetDescr(base->rel), &absent));
         if (absent || id < 0)
             InvalidViewStorage("invalid row_id in unindexed generation");
-        dir->rows[dir->count++] = {id, row->t_self};
+        dir->rows[dir->count++] = {id, *tableam_tops_get_t_self(base->rel, row)};
     }
-    heap_endscan(scan);
+    tableam_scan_end(scan);
     if (dir->count > 1) {
         qsort(dir->rows, dir->count, sizeof(ViewLocator), CompareLocator);
         for (Size i = 1; i < dir->count; ++i) {
@@ -963,46 +1012,63 @@ static ViewLocator* FindLocator(ViewBase* base, int64 id, Snapshot snap)
     return (ViewLocator*)bsearch(&target, dir->rows, dir->count, sizeof(ViewLocator), CompareLocator);
 }
 
-static HeapTuple CopyVersion(Relation rel, HeapTuple tuple, Buffer buffer, Snapshot original, bool* changed)
+static Tuple CopyVersion(Relation rel, Tuple tuple, Buffer buffer, Snapshot original, bool* changed)
 {
     if (changed) {
         if (rel->rd_node.spcNode == OgDstore::ROW_SPACE) {
-            TransactionId xid = HeapTupleGetRawXmin(tuple);
+            TransactionId xid = HeapTupleGetRawXmin((HeapTuple)tuple);
             *changed = !TransactionIdIsCurrentTransactionId(xid) &&
                        !CommittedXidVisibleInSnapshot(xid, original, InvalidBuffer);
-            return heap_copytuple(tuple);
+            return heap_copytuple((HeapTuple)tuple);
         }
         /* This catches a concurrent rewrite even when values compare equal. */
         Assert(original && BufferIsValid(buffer));
         LockBuffer(buffer, BUFFER_LOCK_SHARE);
-        *changed = !HeapTupleSatisfiesVisibility(tuple, original, buffer);
+        *changed = !tableam_tuple_satisfies_snapshot(rel, (HeapTuple)tuple, original, buffer);
         LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
     }
-    return heap_copytuple(tuple);
+    /* Keep the native tuple layout. Attribute offsets cached by UHeap
+     * cannot be used to read a converted HeapTuple. */
+    return tableam_tops_copy_tuple(tuple);
+}
+
+static Tuple FetchMappedRow(ViewBase* base, ItemPointer tid, Snapshot snap, bool* changed)
+{
+    ViewHeap* am = base->access;
+    Buffer buffer = InvalidBuffer;
+    Tuple result;
+    if (RelationIsUstoreFormat(base->rel)) {
+        UHeapTupleData row = {};
+        row.ctid = *tid;
+        row.disk_tuple = (UHeapDiskTuple)am->Scratch();
+        if (!UHeapFetch(base->rel, snap, &row.ctid, &row, &buffer, false, false))
+            RetryUnindexedWrite();
+        result = CopyVersion(base->rel, &row, buffer, am->store->original, changed);
+    } else {
+        HeapTupleData row = {};
+        row.tupTableType = HEAP_TUPLE;
+        row.t_data = (HeapTupleHeader)am->Scratch();
+        row.t_self = *tid;
+        if (!heap_fetch(base->rel, snap, &row, &buffer, false, NULL))
+            RetryUnindexedWrite();
+        result = CopyVersion(base->rel, &row, buffer, am->store->original, changed);
+    }
+    if (BufferIsValid(buffer))
+        ReleaseBuffer(buffer);
+    return result;
 }
 
 /* Point probes never fall back to repeated scans or reopen Snap files. */
-static HeapTuple Probe(ViewBase* base, int64 id, Snapshot snap, bool* changed = NULL)
+static Tuple Probe(ViewBase* base, int64 id, Snapshot snap, bool* changed = NULL)
 {
     ViewHeap* am = base->access;
     if (!OidIsValid(am->rowIndex)) {
         ViewLocator* locator = FindLocator(base, id, snap);
         if (!locator)
             return NULL;
-        if (!am->scratch)
-            am->scratch = (HeapTupleHeader)MemoryContextAlloc(am->context, BLCKSZ);
-        HeapTupleData row = {};
-        row.tupTableType = HEAP_TUPLE;
-        row.t_data = am->scratch;
-        row.t_self = locator->tid;
-        Buffer buffer = InvalidBuffer;
-        if (!heap_fetch(base->rel, snap, &row, &buffer, false, NULL))
-            RetryUnindexedWrite();
-        HeapTuple result = CopyVersion(base->rel, &row, buffer, am->store->original, changed);
-        if (BufferIsValid(buffer))
-            ReleaseBuffer(buffer);
+        Tuple result = FetchMappedRow(base, &locator->tid, snap, changed);
         bool absent = false;
-        if (DatumGetInt64(heap_getattr(result, base->key, RelationGetDescr(base->rel), &absent)) != id || absent)
+        if (DatumGetInt64(tableam_tops_tuple_getattr(result, base->key, RelationGetDescr(base->rel), &absent)) != id || absent)
             RetryUnindexedWrite();
         return result;
     }
@@ -1011,9 +1077,11 @@ static HeapTuple Probe(ViewBase* base, int64 id, Snapshot snap, bool* changed = 
     SysScanDesc scan = systable_beginscan(base->rel, am->rowIndex, true, snap, 1, &key);
     if (!scan->irel)
         InvalidViewStorage("row_id index unavailable during lookup");
-    HeapTuple tuple = systable_getnext(scan);
-    HeapTuple result = tuple ? CopyVersion(base->rel, tuple, scan->iscan->xs_cbuf, am->store->original, changed) : NULL;
-    if (tuple && !base->uniqueKey && systable_getnext(scan))
+    Tuple tuple = systable_getnext(scan);
+    Tuple result = tuple ? CopyVersion(base->rel, tuple, scan->iscan->xs_cbuf, am->store->original, changed) : NULL;
+    if (tuple && RelationIsUstoreFormat(base->rel))
+        UHeapFreeTuple(tuple);
+    if (result && !base->uniqueKey && systable_getnext(scan))
         InvalidViewStorage("duplicate visible row_id");
     systable_endscan(scan);
     return result;
@@ -1023,10 +1091,10 @@ bool ViewBase::Contains(int64 id, Snapshot snap)
 {
     if (!OidIsValid(access->rowIndex))
         return FindLocator(this, id, snap) != NULL;
-    HeapTuple tuple = Probe(this, id, snap);
+    Tuple tuple = Probe(this, id, snap);
     if (!tuple)
         return false;
-    heap_freetuple(tuple);
+    tableam_tops_free_tuple(tuple);
     return true;
 }
 
@@ -1034,16 +1102,29 @@ bool ViewBase::Contains(int64 id, Snapshot snap)
  * inspecting the latest version. Lock the physical version until writeback. */
 bool ViewBase::LockLatest(int64 id, Snapshot fresh, TupleTableSlot* latest, bool* changed)
 {
-    HeapTuple tuple = Probe(this, id, fresh, changed);
+    Tuple tuple = Probe(this, id, fresh, changed);
     if (!tuple)
         return false;
-    HeapTupleData target = {};
-    target.t_self = tuple->t_self;
+    ItemPointer tid = tableam_tops_get_t_self(rel, tuple);
     TM_FailureData failure = {};
     Buffer buffer = InvalidBuffer;
     LockWaitPolicy policy = access->store->guardedMap ? LockWaitSkip : LockWaitBlock;
-    TM_Result result = heap_lock_tuple(rel, &target, &buffer, GetCurrentCommandId(false),
-        LockTupleExclusive, policy, false, &failure);
+    TM_Result result;
+    if (RelationIsUstoreFormat(rel)) {
+        /* UHeap only supports blocking and NOWAIT. Never wait with an
+         * unindexed statement directory that can become stale. */
+        UHeapTupleData target = {};
+        target.ctid = *tid;
+        target.disk_tuple = (UHeapDiskTuple)access->Scratch();
+        result = tableam_tuple_lock(rel, &target, &buffer, GetCurrentCommandId(false), LockTupleExclusive,
+            policy == LockWaitSkip ? LockWaitError : policy, &failure, false, false, false, fresh,
+            tid, false);
+    } else {
+        HeapTupleData target = {};
+        target.t_self = *tid;
+        result = heap_lock_tuple(rel, &target, &buffer, GetCurrentCommandId(false),
+            LockTupleExclusive, policy, false, &failure);
+    }
     if (BufferIsValid(buffer))
         ReleaseBuffer(buffer);
     if (result == TM_WouldBlock)
@@ -1051,23 +1132,66 @@ bool ViewBase::LockLatest(int64 id, Snapshot fresh, TupleTableSlot* latest, bool
     if (result != TM_Ok)
         ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
             errmsg("GV active row changed outside its logical row lock")));
-    access->lockedTid = tuple->t_self;
+    access->lockedTid = *tid;
     LakeViewStore* store = access->store;
     TupleDesc desc = RelationGetDescr(rel);
     ExecClearTuple(latest);
-    heap_deform_tuple(tuple, desc, store->values, store->nulls);
+    tableam_tops_deform_tuple(tuple, desc, store->values, store->nulls);
     for (int i = 0; i < desc->natts - 1; ++i) {
         latest->tts_values[i] = store->values[store->columnMap[i]];
         latest->tts_isnull[i] = store->nulls[store->columnMap[i]];
     }
     ExecStoreVirtualTuple(latest);
     ExecMaterializeSlot(latest);
-    heap_freetuple(tuple);
+    tableam_tops_free_tuple(tuple);
     return true;
+}
+
+/* UHeap records old versions in undo. Use the same row and UBTree routines
+ * as ModifyTable so a relocated row and an in-place update behave differently. */
+static void WriteUstore(ViewBase* base, Datum* values, bool* nulls, bool update)
+{
+    Relation rel = base->rel;
+    ViewHeap* am = base->access;
+    Tuple row = tableam_tops_form_tuple(RelationGetDescr(rel), values, nulls, rel->rd_tam_ops);
+    TupleTableSlot* old = NULL;
+    Bitmapset* modified = NULL;
+    bool maintain = true;
+    if (update) {
+        TM_FailureData failure = {};
+        TM_Result rc = tableam_tuple_update(rel, NULL, &am->lockedTid, row, GetCurrentCommandId(true),
+            InvalidSnapshot, GetActiveSnapshot(), true, am->indexState ? &old : NULL, &failure, &maintain, &modified);
+        if (rc != TM_Ok)
+            ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                errmsg("GV Delta row changed during UStore update")));
+    } else {
+        tableam_tuple_insert(rel, row, GetCurrentCommandId(true), 0, NULL);
+    }
+    if (am->indexState && maintain) {
+        ExecStoreTuple(row, am->indexSlot, InvalidBuffer, false);
+        if (update) {
+            ExecIndexTuplesState state = {};
+            state.estate = am->indexState;
+            tableam_tops_exec_update_index_tuples(am->indexSlot, old, rel, NULL, row, &am->lockedTid,
+                state, InvalidBktId, modified);
+        } else {
+            ExecInsertIndexTuples(am->indexSlot, tableam_tops_get_t_self(rel, row), am->indexState,
+                NULL, NULL, InvalidBktId, NULL, NULL);
+        }
+        ExecClearTuple(am->indexSlot);
+    }
+    if (old)
+        ExecDropSingleTupleTableSlot(old);
+    bms_free(modified);
+    tableam_tops_free_tuple(row);
 }
 
 void ViewBase::Write(Datum* values, bool* nulls, bool update)
 {
+    if (RelationIsUstoreFormat(rel)) {
+        WriteUstore(this, values, nulls, update);
+        return;
+    }
     HeapTuple row = heap_form_tuple(RelationGetDescr(rel), values, nulls);
     if (update)
         simple_heap_update(rel, &access->lockedTid, row);
@@ -1079,7 +1203,24 @@ void ViewBase::Write(Datum* values, bool* nulls, bool update)
 
 void ViewBase::Remove()
 {
-    simple_heap_delete(rel, &access->lockedTid);
+    if (!RelationIsUstoreFormat(rel)) {
+        simple_heap_delete(rel, &access->lockedTid);
+        return;
+    }
+    TupleTableSlot* old = NULL;
+    TM_FailureData failure = {};
+    TM_Result rc = tableam_tuple_delete(rel, &access->lockedTid, GetCurrentCommandId(true),
+        InvalidSnapshot, GetActiveSnapshot(), true, access->indexState ? &old : NULL, &failure);
+    if (rc != TM_Ok)
+        ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+            errmsg("GV Delta row changed during UStore delete")));
+    if (access->indexState) {
+        ExecIndexTuplesState state = {};
+        state.estate = access->indexState;
+        tableam_tops_exec_delete_index_tuples(old, rel, NULL, &access->lockedTid, state, NULL);
+    }
+    if (old)
+        ExecDropSingleTupleTableSlot(old);
 }
 
 bool LakeViewStoreLockLatest(LakeViewStore* store, int64 rowId, TupleTableSlot* scanned,

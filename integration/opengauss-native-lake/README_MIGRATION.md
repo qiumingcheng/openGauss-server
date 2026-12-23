@@ -381,7 +381,19 @@ SELECT id,amount FROM public.gv_orders ORDER BY id;
 - 用 `lake_catalog.freeze_view_table`、`publish_view_table` 和 `add_view_column` 复测换代和加列。物理后缀来自当前代次与冻结状态。逻辑快照号独立管理。新布局可以省略本地 `summary.relation_oid`，如果存在则须与视图依赖一致。大批更新或删除会持有每行一把事务级逻辑锁，应在目标环境按同时在途的行数验证共享锁容量。
 - 管理员可查询 `lake_catalog.gv_view_settings` 核对参数是否存在、当前值、默认值及生效范围。未接入的 GV 参数显示为不可用。`gv_view_indexes` 用于核对模拟的索引目录，`gv_view_snapshot_indexes` 显示本地真实文件索引状态。两者都不改变优化器选路。
 - 大批量发布应在自动提交下单独执行 `SELECT lake_catalog.publish_view_table('gv_orders'::regclass)`。先用 `freeze_view_table` 冻结数据。满足直写条件时使用现有流式文件写入器。显式事务或不满足直写条件的类型会走原有事务写入路径，受 64 MiB 写集限制。内部函数 `gv_view_stage` 不供单独调用。
-- 业务账号只授予公开视图的必要权限。请勿直接修改私有对象或目录。该扩展用于本地验证，使用本地 Heap、行锁和文件 SDK。GV 的 Dstore、Formation、Xstore、导入发布流程与旧路径重试逻辑需在 GV 实机验收。
+- 业务账号只授予公开视图的必要权限。请勿直接修改私有对象或目录。该扩展用于本地验证。GV 的 Dstore、Formation、Xstore、导入发布流程与旧路径重试逻辑需在 GV 实机验收。
+
+### 选择 Delta 和 Delete 的行存引擎
+
+新装 `og_lake_gv_view` 后，管理员可以在模板表上显式选择 UStore。Delta 和 Delete 继承模板表的存储类型，换代时再继承上一代 Delta 的类型。UStore 使用 UBTree，AStore 使用 B 树。选择 `gv_no_dt_index` 时只有 Delete 建立非唯一的 `row_id` 索引。Snap 仍然读取 Parquet。
+
+```sql
+CREATE TABLE public.orders_template (id int, amount int, flag int) WITH (storage_type=ustore);
+SELECT lake_catalog.create_view_table('public','orders','public.orders_template'::regclass,'gv_no_dt_index');
+SET enable_native_lake_dml = on;
+```
+
+该选择只适用于 GV 兼容视图下的两张本地表。原生外表和系统目录保持原布局。已有数据库中的旧版函数不会随安装目录中的 SQL 文件自动更新，已有表也不会自动转换。
 
 ### 回归
 
@@ -394,6 +406,10 @@ python3 -B "$tests/native_gv_view.py" --work "$case_dir" --output "$case_dir/vie
 python3 -B "$tests/native_gv_view.py" --work "$case_dir" --output "$case_dir/batch.json" --cases batch snapshot_batch --rows 300000
 python3 -B "$tests/native_gv_aligned.py" --work "$case_dir" --output "$case_dir/aligned.json"
 python3 -B "$tests/native_gv_aligned.py" --work "$case_dir" --output "$case_dir/probes.json" --cases probes --rows 300000
+for storage in astore ustore; do
+    python3 -B "$tests/native_gv_aligned.py" --work "$case_dir" --output "$case_dir/delete-$storage.json" \
+        --storage "$storage" --layout gv_no_dt_index --cases mixed snapshot_delete --rows 300000
+done
 for layout in gv gv_no_dt_index; do
     python3 -B "$tests/native_gv_aligned.py" --work "$case_dir" --output "$case_dir/$layout.json" --layout "$layout" --cases batch snapshot_batch --rows 300000
 done
