@@ -592,12 +592,64 @@ static FORCE_INLINE int CompareQueryTokenFunc(const void *left, const void *righ
     return rightToken->qTokenIDFVal * rightToken->qTokenMaxScore - leftToken->qTokenIDFVal * leftToken->qTokenMaxScore;
 }
 
+/* For short posting chains on a bounded corpus, accumulate a full
+ * varblock at a time. Token order equals the DAAT score order. A posting
+ * beyond this scan's original document window must never index scores. */
+static void BM25AccumulateBlocks(Relation index, BM25QueryToken* tokens, uint32 n, MaxMinHeap& heap,
+                                  uint32 limit, BM25Scorer& scorer, unsigned char* mask)
+{
+    float* scores = (float*)palloc0(sizeof(float) * limit);
+    for (uint32 i = 0; i < n; ++i) {
+        ItemPointerData tid = tokens[i].postingChainHead;
+        while (ItemPointerIsValid(&tid)) {
+            CHECK_FOR_INTERRUPTS();
+            Buffer buf = ReadBuffer(index, ItemPointerGetBlockNumber(&tid));
+            LockBuffer(buf, BUFFER_LOCK_SHARE);
+            Page page = BufferGetPage(buf);
+            ItemId item = PageGetItemId(page, ItemPointerGetOffsetNumber(&tid));
+            VarBlockChunkHeader* hdr = (VarBlockChunkHeader*)PageGetItem(page, item);
+            const char* payload = (const char*)hdr + sizeof(VarBlockChunkHeader);
+            const uint32 len = hdr->payload_len;
+            for (uint32 pos = 0; pos + BM25_POSTING_ITEM_ALIGNED_SIZE <= len; pos += BM25_POSTING_ITEM_ALIGNED_SIZE) {
+                const BM25TokenPostingItem* p = (const BM25TokenPostingItem*)(payload + pos);
+                if (p->docId < limit && !BM25IsDocFiltered(mask, p->docId))
+                    scores[p->docId] += tokens[i].qTokenIDFVal * scorer.GetDocBM25Score(p->freq, p->docLength);
+            }
+            tid = hdr->next_ctid;
+            UnlockReleaseBuffer(buf);
+        }
+    }
+    float threshold = 0;
+    for (uint32 id = 0; id < limit; ++id) {
+        if (scores[id] > threshold) {
+            heap.push(id, scores[id]);
+            if (heap.full())
+                threshold = heap.top().val;
+        }
+    }
+    pfree(scores);
+}
+
 static void SearchDaatMaxscore(Relation index, BM25QueryTokensInfo &queryTokenInfo, MaxMinHeap& heap,
-    uint32 maxDocId, BM25Scorer& scorer, unsigned char* docIdMask, bool prefiltered)
+    uint32 maxDocId, BM25Scorer& scorer, unsigned char* docIdMask, bool prefiltered, bool rankOnly)
 {
     BM25QueryToken *queryTokens = queryTokenInfo.queryTokens;
     uint32 querySize = queryTokenInfo.size;
     qsort(queryTokens, (size_t)querySize, sizeof(BM25QueryToken), CompareQueryTokenFunc);
+
+    if (rankOnly && maxDocId > 0 && maxDocId <= 16384) {
+        bool blocks = true;
+        for (uint32 i = 0; i < querySize; ++i)
+            blocks = blocks && queryTokens[i].useVarBlock && ItemPointerIsValid(&queryTokens[i].postingChainHead);
+        if (blocks) {
+            BM25AccumulateBlocks(index, queryTokens, querySize, heap, maxDocId, scorer, docIdMask);
+            return;
+        }
+        if (prefiltered) {
+            SearchTaat(index, queryTokenInfo, heap, maxDocId, scorer, docIdMask);
+            return;
+        }
+    }
 
     Vector<BM25ScanCursor> cursors = MakeBM25ScanCursors(index, queryTokens, querySize, docIdMask);
 
@@ -743,7 +795,7 @@ static uint16 *BM25BatchDocOrder(BM25ScanOpaque so, bool *strictRank)
 }
 
 static void DocIdsGetHeapCtids(Relation index, BM25EntryPages &entryPages, BM25ScanOpaque so, uint32 indexVersion,
-    bool batchByPage)
+    bool batchByPage, const ItemPointerData* tids, uint32 limit)
 {
     Buffer buf;
     uint32 curBlkno;
@@ -770,6 +822,21 @@ static void DocIdsGetHeapCtids(Relation index, BM25EntryPages &entryPages, BM25S
         }
         pfree(order);
         order = NULL;
+    }
+
+    if (tids != NULL) {
+        for (uint32 j = 0; j < so->candNums; ++j) {
+            BM25ScanData &candidate = so->candDocs[j];
+            if (candidate.docId < limit && ItemPointerIsValid(&tids[candidate.docId]))
+                candidate.heapCtid = tids[candidate.docId];
+            else
+                candidate.docId = BM25_INVALID_DOC_ID;
+        }
+        if (order != NULL)
+            pfree(order);
+        else
+            qsort(so->candDocs, (size_t)so->candNums, sizeof(BM25ScanData), CompareBM25ScanDataByScore);
+        return;
     }
 
     /* doc meta page */
@@ -825,6 +892,9 @@ static void DocIdsGetHeapCtids(Relation index, BM25EntryPages &entryPages, BM25S
  * pins survive a page, and no heap/index callbacks run under its lock. */
 static void BM25ExcludeNonmatchingDocs(IndexScanDesc scan, const BM25MetaPageData &meta, BM25ScanOpaque so)
 {
+    extern bool HybridMarkExcluded(IndexScanDesc, uint32, unsigned char*);
+    if (HybridMarkExcluded(scan, meta.nextDocId, so->docIdMask))
+        return;
     Relation index = scan->indexRelation;
     Buffer buf = ReadBuffer(index, meta.entryPageList.documentMetaPage);
     LockBuffer(buf, BUFFER_LOCK_SHARE);
@@ -878,7 +948,7 @@ static void BM25IndexScan(Relation index, BM25QueryTokensInfo &queryTokenInfo, u
     if (so->expectedCandNums == 0) {
         SearchTaat(index, queryTokenInfo, heap, docNums, scorer, (unsigned char *)&window);
     } else {
-        SearchDaatMaxscore(index, queryTokenInfo, heap, docNums, scorer, (unsigned char *)&window, prefiltered);
+        SearchDaatMaxscore(index, queryTokenInfo, heap, docNums, scorer, (unsigned char *)&window, prefiltered, so->skipScoreKeys);
     }
 
     uint32 docId;
@@ -1120,7 +1190,9 @@ bool bm25gettuple_internal(IndexScanDesc scan, ScanDirection dir)
 
         float avgdl = (meta.tokenCount * 1.0) / meta.documentCount;
         BM25IndexScan(scan->indexRelation, queryTokenInfo, meta.nextDocId, avgdl, so, prefiltered);
-        DocIdsGetHeapCtids(scan->indexRelation, meta.entryPageList, so, meta.version, rankOnlyMvcc);
+        extern const ItemPointerData* HybridDocumentTids(IndexScanDesc, uint32);
+        const ItemPointerData* tids = rankOnlyMvcc ? HybridDocumentTids(scan, meta.nextDocId) : NULL;
+        DocIdsGetHeapCtids(scan->indexRelation, meta.entryPageList, so, meta.version, rankOnlyMvcc, tids, meta.nextDocId);
         /* RRF needs the ordered TIDs, not the text-keyed raw-score lookup.
          * The normal IndexScan still fetches each tuple under its snapshot;
          * candidate expansion and MVCC visibility are not bypassed here. */

@@ -90,6 +90,10 @@ static TupleTableSlot* AnnIndexNext(AnnIndexScanState* node)
      */
     // we should change abs_idx_getnext to call IdxScanAm(scan)->idx_getnext and channge .idx_getnext in g_HeapIdxAm to
     // IndexGetnextSlot
+    extern bool HybridReadKeySlot(IndexScanDesc, ScanDirection, TupleTableSlot*, bool*);
+    if (HybridReadKeySlot(scandesc, direction, slot, &node->ss.ps.state->have_current_xact_date)) {
+        return slot;
+    }
     while (true) {
         CHECK_FOR_INTERRUPTS();
 

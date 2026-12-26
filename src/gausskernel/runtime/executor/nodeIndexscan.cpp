@@ -97,6 +97,9 @@ static TupleTableSlot* IndexNext(IndexScanState* node)
             direction = ForwardScanDirection;
     }
 
+    extern bool HybridReadExactSlot(IndexScanDesc, TupleTableSlot*, bool*);
+    if (HybridReadExactSlot(scandesc, slot, &estate->have_current_xact_date))
+        return slot;
     bool isUstore = RelationIsUstoreFormat(node->ss.ss_currentRelation);
 
     /*
@@ -177,6 +180,15 @@ static TupleTableSlot* IndexNextWithReorder(IndexScanState* node)
     scandesc = node->iss_ScanDesc;
     econtext = node->ss.ps.ps_ExprContext;
     slot = node->ss.ss_ScanTupleSlot;
+
+    /* The proof in HybridReadKeySlot admits rank-only BM25, whose AM
+     * returns exact, already ordered TIDs and never requests a reorder. */
+    extern bool HybridReadKeySlot(IndexScanDesc, ScanDirection, TupleTableSlot*, bool*);
+    if (HybridReadKeySlot(scandesc, ForwardScanDirection, slot, &node->ss.ps.state->have_current_xact_date)) {
+        if (TupIsNull(slot))
+            node->iss_ReachedEnd = true;
+        return slot;
+    }
 
     for (;;) {
         CHECK_FOR_INTERRUPTS();

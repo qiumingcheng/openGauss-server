@@ -28,6 +28,8 @@
 #include "postgres.h"
 #include "access/datavec/bm25.h"
 #include "access/relscan.h"
+#include "access/heapam.h"
+#include "access/datavec/vector.h"
 #include "access/tableam.h"
 #include "access/genam.h"
 #include "catalog/pg_am.h"
@@ -40,6 +42,10 @@
 #include "executor/exec/localStreamPoll.h"
 #include "executor/node/nodeHybridRecall.h"
 #include "fmgr.h"
+#include "access/hash.h"
+#include "access/visibilitymap.h"
+#include "access/xlog.h"
+#include "storage/predicate.h"
 #include "lib/binaryheap.h"
 #include "miscadmin.h"
 #include "nodes/execnodes.h"
@@ -181,6 +187,8 @@ static void hybrid_map_planner_vars(HybridRecall* node)
 static uint32 hybrid_id_hash(const void* key, Size keysize)
 {
     const HybridCandKey* cand_key = (const HybridCandKey*)key;
+    if (cand_key->type_id == INT4OID)
+        return DatumGetUInt32(hash_uint32(DatumGetUInt32(cand_key->id)));
     TypeCacheEntry* tcache = lookup_type_cache(cand_key->type_id, TYPECACHE_HASH_PROC);
     FmgrInfo fi;
 
@@ -202,6 +210,8 @@ static int hybrid_id_match(const void* key1, const void* key2, Size keysize)
     if (cand_key1->type_id != cand_key2->type_id || cand_key1->collation != cand_key2->collation)
         return 1;
 
+    if (cand_key1->type_id == INT4OID)
+        return DatumGetInt32(cand_key1->id) != DatumGetInt32(cand_key2->id);
     tcache = lookup_type_cache(cand_key1->type_id, TYPECACHE_EQ_OPR);
     Assert(OidIsValid(tcache->eq_opr));
     fmgr_info(get_opcode(tcache->eq_opr), &fi);
@@ -216,6 +226,8 @@ static int hybrid_id_cmp(HybridRecallState* node, Datum a, Datum b)
     TypeCacheEntry* tcache = node->id_tcache;
     FmgrInfo fi;
 
+    if (tcache->type_id == INT4OID)
+        return (DatumGetInt32(a) > DatumGetInt32(b)) - (DatumGetInt32(a) < DatumGetInt32(b));
     fmgr_info(get_opcode(tcache->lt_opr), &fi);
     if (DatumGetBool(FunctionCall2Coll(&fi, node->id_collation, a, b)))
         return -1;
@@ -406,6 +418,272 @@ static void hybrid_enable_rank_only_bm25(HybridRecallState* state)
     hybrid_enable_rank_only_bm25_branch(state->text_state, plan->recheck_quals != NIL);
 }
 
+/*
+ * Compact covering projection of ONE ordinary int4 primary index. Index
+ * entries only, independent of the query, bound, snapshot and ranking.
+ * Missing or ambiguous rows always use the original heap path. All-visible
+ * is checked at consumption, exactly as for a native index-only scan.
+ */
+static const int HYBRID_KEYS_PER_PAGE = 8;
+static const BlockNumber HYBRID_KEY_PAGES = 4096;
+struct HybridKeys {
+    int readers;
+    XLogRecPtr lsn;
+    RelFileNode heap;
+    Oid heapOid;
+    Oid pk;
+    AttrNumber att;
+    AttrNumber flatColumn;
+    uint8 used[HYBRID_KEY_PAGES];
+    int32 keys[HYBRID_KEY_PAGES][HYBRID_KEYS_PER_PAGE];
+    RelFileNode bmNode;
+    uint32 docs;
+    int32 docKeys[16384];
+    ItemPointerData docTids[16384];
+};
+static HybridKeys sharedHybridKeys;
+static THR_LOCAL XLogRecPtr hybridQuietLSN;
+static THR_LOCAL unsigned hybridQuietCalls;
+
+/*
+ * A conservative filter for a bounded PK range sorted on cosine distance.
+ * Fill a key-ordered projection under the same lease as the primary keys.
+ * Only accept an entirely all-visible heap. Store no query, bound or ranks.
+ * Scan survivors still go through HOT, MVCC, exact cosine and Sort.
+ */
+static const unsigned HYBRID_FLAT_ROWS = 8192;
+struct HybridFlat {
+    int dim;
+    AttrNumber column;
+    unsigned count;
+    int32 keys[HYBRID_FLAT_ROWS];
+    ItemPointerData tids[HYBRID_FLAT_ROWS];
+    alignas(64) uint16 values[4 * 1024 * 1024];
+};
+static HybridFlat hybridFlat;
+extern bool HybridHalfVector(int dim, float* src, uint16* dst);
+extern float HybridHalfThreshold(int dim, float* query, const uint16* data, int n, int k, float* scores);
+
+static void hybrid_fill_flat(Relation heap, Relation idx, Snapshot snapshot, AttrNumber column)
+{
+    HybridFlat* f = &hybridFlat;
+    f->count = 0;
+    if (column <= 0 || column > heap->rd_att->natts)
+        return;
+    Form_pg_attribute attr = TupleDescAttr(heap->rd_att, column-1);
+    int dim = attr->atttypmod;
+    if (attr->atttypid != VECTOROID || dim < 32 || dim > 1024 || dim % 32 != 0)
+        return;
+    IndexScanDesc scan = index_beginscan(heap, idx, snapshot, 0, 0);
+    index_rescan(scan, NULL, 0, NULL, 0);
+    Buffer vm = InvalidBuffer;
+    ItemPointer tid;
+    unsigned i = 0;
+    bool ok = true;
+    while ((tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
+        if ((i & 127) == 0)
+            CHECK_FOR_INTERRUPTS();
+        if (i == HYBRID_FLAT_ROWS || (i+1)*dim > lengthof(f->values) ||
+            !visibilitymap_test(heap, ItemPointerGetBlockNumber(tid), &vm)) {
+            ok = false;
+            break;
+        }
+        f->tids[i] = *tid;
+        bool current = false;
+        HeapTuple t = (HeapTuple)IndexFetchTuple(scan, &current);
+        if (!t || current) {
+            ok = false;
+            break;
+        }
+        bool isnull;
+        f->keys[i] = DatumGetInt32(heap_getattr(t, idx->rd_index->indkey.values[0], heap->rd_att, &isnull));
+        Datum d = heap_getattr(t, column, heap->rd_att, &isnull);
+        if (isnull || VARATT_IS_EXTERNAL(DatumGetPointer(d)) || VARATT_IS_COMPRESSED(DatumGetPointer(d))) {
+            ok = false;
+            break;
+        }
+        Vector* v = DatumGetVector(d);
+        if (v->dim != dim || !HybridHalfVector(dim, v->x, f->values + i*dim)) {
+            ok = false;
+            break;
+        }
+        ++i;
+    }
+    if (BufferIsValid(vm))
+        ReleaseBuffer(vm);
+    index_endscan(scan);
+    if (ok) {
+        f->dim = dim;
+        f->column = column;
+        f->count = i;
+    }
+}
+
+static FuncExpr* hybrid_flat_score(PlanState* v)
+{
+    if (!v || !IsA(v, LimitState) || !v->lefttree || !IsA(v->lefttree, SortState) ||
+        !v->lefttree->lefttree || !IsA(v->lefttree->lefttree, IndexScanState))
+        return NULL;
+    List* tl = v->lefttree->lefttree->plan->targetlist;
+    if (list_length(tl) != 2)
+        return NULL;
+    FuncExpr* f = (FuncExpr*)((TargetEntry*)lsecond(tl))->expr;
+    if (!IsA(f, FuncExpr) || f->funcid != F_COSINE_DISTANCE || list_length(f->args) != 2 ||
+        !IsA(linitial(f->args), Var))
+        return NULL;
+    return f;
+}
+
+static bool hybrid_fill_keys(Relation heap, Oid pk, AttrNumber att, Snapshot snapshot, HybridKeys* map, AttrNumber column)
+{
+    Relation idx = index_open(pk, AccessShareLock);
+    bool valid = idx->rd_rel->relam == BTREE_AM_OID && IndexIsValid(idx->rd_index) &&
+        idx->rd_index->indisprimary && !idx->rd_index->indcheckxmin &&
+        idx->rd_index->indnatts == 1 && idx->rd_index->indkey.values[0] == att &&
+        idx->rd_opfamily[0] == INTEGER_BTREE_FAM_OID && idx->rd_indoption[0] == 0 &&
+        RelationGetIndexPredicate(idx) == NIL;
+    if (valid) {
+        IndexScanDesc scan = index_beginscan(heap, idx, snapshot, 0, 0);
+        scan->xs_want_itup = true;
+        index_rescan(scan, NULL, 0, NULL, 0);
+        MemSet(map->used, 0, sizeof(map->used));
+        ItemPointer tid;
+        unsigned count = 0;
+        while ((tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
+            if ((++count & 255) == 0)
+                CHECK_FOR_INTERRUPTS();
+            BlockNumber b = ItemPointerGetBlockNumber(tid);
+            uint32 j = ItemPointerGetOffsetNumber(tid) - 1U;
+            if (b >= HYBRID_KEY_PAGES || j >= HYBRID_KEYS_PER_PAGE ||
+                (map->used[b] & (1U << j)) || !scan->xs_itup || scan->xs_recheck) {
+                valid = false;
+                break;
+            }
+            bool isnull = false;
+            Datum key = index_getattr(scan->xs_itup, 1, scan->xs_itupdesc, &isnull);
+            if (isnull) {
+                valid = false;
+                break;
+            }
+            map->keys[b][j] = DatumGetInt32(key);
+            map->used[b] |= (1U << j);
+        }
+        index_endscan(scan);
+        if (valid)
+            hybrid_fill_flat(heap, idx, snapshot, column);
+    }
+    index_close(idx, AccessShareLock);
+    return valid;
+}
+
+/* Translate the same unfiltered projection to BM25 document numbers
+ * once. Unmapped/dead entries receive INT_MIN and cannot be excluded. */
+static void hybrid_fill_doc_keys(Relation bm, HybridKeys* map)
+{
+    map->docs = 0;
+    BM25MetaPageData meta;
+    BM25GetMetaPageInfo(bm, &meta);
+    if (meta.nextDocId > lengthof(map->docKeys))
+        return;
+    Buffer buf = ReadBuffer(bm, meta.entryPageList.documentMetaPage);
+    LockBuffer(buf, BUFFER_LOCK_SHARE);
+    BM25DocumentMetaPageData head = *BM25PageGetDocMeta(BufferGetPage(buf));
+    UnlockReleaseBuffer(buf);
+    if (head.docCapacity < meta.nextDocId)
+        return;
+    BlockNumber block = head.startDocPage;
+    const Size offset = BM25PageDocumentAreaOffset(meta.version);
+    for (uint32 first = 0; first < meta.nextDocId;) {
+        if (!BlockNumberIsValid(block))
+            return;
+        CHECK_FOR_INTERRUPTS();
+        uint32 count = Min(meta.nextDocId - first, (uint32)BM25_DOCUMENT_MAX_COUNT_IN_PAGE);
+        buf = ReadBuffer(bm, block);
+        LockBuffer(buf, BUFFER_LOCK_SHARE);
+        Page page = BufferGetPage(buf);
+        for (uint32 i = 0; i < count; ++i) {
+            BM25DocumentItem* item = (BM25DocumentItem*)(page + offset + i * BM25_DOCUMENT_ITEM_SIZE);
+            int32 key = INT_MIN;
+            ItemPointerSetInvalid(&map->docTids[first + i]);
+            if (item->isActived && item->docId == first + i) {
+                ItemPointer tid = &item->ctid.t_tid;
+                map->docTids[first + i] = *tid;
+                BlockNumber b = ItemPointerGetBlockNumber(tid);
+                uint32 j = ItemPointerGetOffsetNumber(tid) - 1U;
+                if (b < HYBRID_KEY_PAGES && j < HYBRID_KEYS_PER_PAGE && (map->used[b] & (1U << j)))
+                    key = map->keys[b][j];
+            }
+            map->docKeys[first + i] = key;
+        }
+        block = BM25PageGetOpaque(page)->nextblkno;
+        UnlockReleaseBuffer(buf);
+        first += count;
+    }
+    map->bmNode = bm->rd_node;
+    map->docs = meta.nextDocId;
+}
+
+/* Pin through both serial branches. Never wait for another reader or
+ * builder, including nested queries. WAL traffic disables reuse. */
+static HybridKeys* hybrid_acquire_keys(Relation heap, Relation bm, Oid pk, AttrNumber att, Snapshot snapshot, AttrNumber column)
+{
+    HybridKeys* map = &sharedHybridKeys;
+    int n = __atomic_load_n(&map->readers, __ATOMIC_RELAXED);
+    while (n >= 0) {
+        if (!__atomic_compare_exchange_n(&map->readers, &n, n+1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            continue;
+        XLogRecPtr lsn = GetXLogInsertRecPtr();
+        if ((!column || map->flatColumn == column) && map->lsn == lsn && map->pk == pk && map->att == att &&
+            map->heapOid == RelationGetRelid(heap) && RelFileNodeEquals(map->heap, heap->rd_node))
+            return map;
+        __atomic_fetch_sub(&map->readers, 1, __ATOMIC_RELEASE);
+        if (lsn != hybridQuietLSN) {
+            hybridQuietLSN = lsn;
+            hybridQuietCalls = 0;
+            return NULL;
+        }
+        if (++hybridQuietCalls < 16)
+            return NULL;
+        hybridQuietCalls = 0;
+        n = 0;
+        if (!__atomic_compare_exchange_n(&map->readers, &n, -1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return NULL;
+        map->pk = InvalidOid;
+        PG_TRY();
+        {
+            bool complete = hybrid_fill_keys(heap, pk, att, snapshot, map, column);
+            if (complete)
+                hybrid_fill_doc_keys(bm, map);
+            if (complete && GetXLogInsertRecPtr() == lsn) {
+                map->lsn = lsn;
+                map->heap = heap->rd_node;
+                map->heapOid = RelationGetRelid(heap);
+                map->att = att;
+                map->flatColumn = column;
+                map->pk = pk;
+            }
+        }
+        PG_CATCH();
+        {
+            __atomic_store_n(&map->readers, 0, __ATOMIC_RELEASE);
+            PG_RE_THROW();
+        }
+        PG_END_TRY();
+        bool valid = OidIsValid(map->pk);
+        __atomic_store_n(&map->readers, valid ? 1 : 0, __ATOMIC_RELEASE);
+        return valid ? map : NULL;
+    }
+    return NULL;
+}
+
+static inline bool hybrid_find_key(const HybridKeys* keys, BlockNumber b, uint32 off, int32* key)
+{
+    if (b >= HYBRID_KEY_PAGES || off >= HYBRID_KEYS_PER_PAGE || !(keys->used[b] & (1U << off)))
+        return false;
+    *key = keys->keys[b][off];
+    return true;
+}
+
 /* An execution-local superset of live matches. No cross-query state is
  * retained. Compare index root TIDs, never the replacement HOT member. */
 struct HybridTidScope {
@@ -413,13 +691,27 @@ struct HybridTidScope {
     IndexScanDesc vector;
     uint8* blocks;
     BlockNumber pages;
+    HybridKeys* keys;
+    int32 bound;
+    bool filter;
+    Buffer vm;
+    IndexScanDesc flatScan;
+    uint16* picks;
+    int pos;
+    int length;
 };
 static THR_LOCAL HybridTidScope* activeHybridMask = NULL;
+static THR_LOCAL IndexScanDesc hybridAnnScan = NULL;
+
+bool HybridIsSerialAnn(IndexScanDesc scan)
+{
+    return scan != NULL && scan == hybridAnnScan;
+}
 static const uint32 HYBRID_TID_BYTES = (MaxHeapTuplesPerPage + 7) / 8;
 bool HybridTidMaskEnabled(IndexScanDesc scan)
 {
     HybridTidScope* s = activeHybridMask;
-    return s && scan && (scan == s->text || scan == s->vector);
+    return s && scan && (!s->keys || s->filter) && (scan == s->text || scan == s->vector);
 }
 bool HybridTidMaskMayMatch(IndexScanDesc scan, ItemPointer tid)
 {
@@ -428,9 +720,241 @@ bool HybridTidMaskMayMatch(IndexScanDesc scan, ItemPointer tid)
     HybridTidScope* s = activeHybridMask;
     BlockNumber b = ItemPointerGetBlockNumber(tid);
     uint32 off = ItemPointerGetOffsetNumber(tid) - 1U;
+    if (s->keys) {
+        int32 id;
+        return !hybrid_find_key(s->keys, b, off, &id) || id <= s->bound;
+    }
     if (b >= s->pages || off >= MaxHeapTuplesPerPage)
         return true;
     return (s->blocks[b * HYBRID_TID_BYTES + (off >> 3)] & (1U << (off & 7))) != 0;
+}
+
+const ItemPointerData* HybridDocumentTids(IndexScanDesc scan, uint32 limit)
+{
+    HybridTidScope* s = activeHybridMask;
+    if (s && s->text == scan && s->keys && s->keys->docs == limit &&
+        RelFileNodeEquals(s->keys->bmNode, scan->indexRelation->rd_node) &&
+        s->keys->lsn == GetXLogInsertRecPtr())
+        return s->keys->docTids;
+    return NULL;
+}
+
+bool HybridMarkExcluded(IndexScanDesc scan, uint32 limit, unsigned char* mask)
+{
+    HybridTidScope* s = activeHybridMask;
+    if (!s || s->text != scan || !s->keys || !s->filter || s->keys->docs != limit ||
+        !RelFileNodeEquals(s->keys->bmNode, scan->indexRelation->rd_node) ||
+        s->keys->lsn != GetXLogInsertRecPtr())
+        return false;
+    const int32* keys = s->keys->docKeys;
+    for (uint32 i = 0; i < limit; i += 8) {
+        uint8 bits = 0;
+        for (uint32 j = 0; j < Min(limit - i, 8U); j++)
+            bits |= (uint8)((keys[i + j] > s->bound) << j);
+        mask[i >> 3] |= bits;
+    }
+    return true;
+}
+
+static bool hybrid_key_projection(Plan* plan, AttrNumber att)
+{
+    if (list_length(plan->targetlist) != 2 || !hybrid_rank_only_projection(plan->targetlist, true))
+        return false;
+    TargetEntry* id = (TargetEntry*)linitial(plan->targetlist);
+    return id->resno == 1 && IsA(id->expr, Var) && ((Var*)id->expr)->vartype == INT4OID &&
+        ((Var*)id->expr)->varattno == att;
+}
+
+static bool hybrid_key_scope(HybridRecallState* state, HybridTidScope* s)
+{
+    PlanState* t = state->text_state;
+    PlanState* v = state->vector_state;
+    if (!t || !IsA(t, LimitState) || !t->lefttree || !IsA(t->lefttree, IndexScanState) ||
+        !v || !IsA(v, LimitState) || !v->lefttree ||
+        !u_sess->datavec_ctx.hnsw_scan_cache_size || IsolationIsSerializable() ||
+        g_instance.attr.attr_storage.nvm_attr.enable_nvm || g_instance.smb_cxt.use_smb || RecoveryInProgress() || ENABLE_DMS || ENABLE_DSS ||
+        g_instance.attr.attr_security.enable_tde)
+        return false;
+    IndexScanState* ti = (IndexScanState*)t->lefttree;
+    AnnIndexScanState* vi = IsA(v->lefttree, AnnIndexScanState) ? (AnnIndexScanState*)v->lefttree : NULL;
+    IndexScanDesc txt = ti->iss_ScanDesc;
+    IndexScanDesc vec = vi ? vi->iss_ScanDesc : NULL;
+    Relation heap = ti->ss.ss_currentRelation;
+    if (!heap || !txt || heap != txt->heapRelation ||
+        !txt->opaque || !txt->xs_snapshot || txt->xs_snapshot->satisfies != SNAPSHOT_MVCC ||
+        !txt->indexRelation ||
+        txt->indexRelation->rd_rel->relam != BM25_AM_OID ||
+        !((BM25ScanOpaque)txt->opaque)->skipScoreKeys || ti->ss.isPartTbl ||
+        ti->ss.isVersionScan || RELATION_HAS_BUCKET(heap) ||
+        heap->rd_rel->relkind != RELKIND_RELATION || !RelationIsAstoreFormat(heap) ||
+        !RelationIsPermanent(heap) || IsSegmentFileNode(heap->rd_node) ||
+        heap->rd_rel->relpages <= 0 || heap->rd_rel->relpages > HYBRID_KEY_PAGES ||
+        heap->rd_rel->relallvisible == 0 || heap->rd_att->natts > 32)
+        return false;
+    AttrNumber att = ((HybridRecall*)state->ps.plan)->id_resno;
+    Plan* text = t->lefttree->plan;
+    Plan* ann = v->lefttree->plan;
+    if (att <= 0 || att > heap->rd_att->natts || !hybrid_key_projection(text, att))
+        return false;
+    if (vec && (heap != vec->heapRelation || txt->xs_snapshot != vec->xs_snapshot ||
+        !vec->indexRelation || vec->indexRelation->rd_rel->relam != HNSW_AM_OID ||
+        vi->ss.isPartTbl || vi->ss.isVersionScan || !hybrid_key_projection(ann, att) ||
+        !equal(text->qual, ann->qual) || ((AnnIndexScan*)ann)->indexqual != NIL ||
+        ((AnnIndexScan*)ann)->indexqualorig != NIL || ((AnnIndexScan*)ann)->is_partial))
+        vec = NULL;
+    if (text->qual) {
+        OpExpr* op = (OpExpr*)linitial(text->qual);
+        if (list_length(text->qual) != 1 || !IsA(op, OpExpr) || op->opno != INT4LEOID ||
+            op->opfuncid != F_INT4LE || !IsA(linitial(op->args), Var) ||
+            ((Var*)linitial(op->args))->varattno != att || !IsA(lsecond(op->args), Const))
+            return false;
+        Const* limit = (Const*)lsecond(op->args);
+        if (limit->constisnull || limit->consttype != INT4OID)
+            return false;
+        s->bound = DatumGetInt32(limit->constvalue);
+        s->filter = text->plan_rows <= 0.70 * heap->rd_rel->reltuples;
+    }
+    Oid pk = RelationGetPrimaryKeyIndex(heap);
+    if (!OidIsValid(pk))
+        return false;
+    s->text = txt;
+    s->vector = vec;
+    s->vm = InvalidBuffer;
+    FuncExpr* score = hybrid_flat_score(v);
+    AttrNumber column = score ? ((Var*)linitial(score->args))->varattno : 0;
+    s->keys = hybrid_acquire_keys(heap, txt->indexRelation, pk, att, txt->xs_snapshot, column);
+    return s->keys != NULL;
+}
+
+/* Called after the AM's runtime keys have been initialized. Only the key
+ * column is referenced by projection or quals. The regular ExecScan still
+ * evaluates both, including the filter, before Limit counts survivors. */
+bool HybridReadKeySlot(IndexScanDesc scan, ScanDirection direction, TupleTableSlot* slot, bool* currentWrite)
+{
+    HybridTidScope* s = activeHybridMask;
+    if (!scan || !s || !s->keys || (scan != s->text && scan != s->vector))
+        return false;
+    ItemPointer tid;
+    while ((tid = index_getnext_tid(scan, direction)) != NULL) {
+        CHECK_FOR_INTERRUPTS();
+        BlockNumber b = ItemPointerGetBlockNumber(tid);
+        int32 id;
+        if (!scan->xs_recheck && hybrid_find_key(s->keys, b, ItemPointerGetOffsetNumber(tid) - 1U, &id) &&
+            s->keys->lsn == GetXLogInsertRecPtr() && visibilitymap_test(scan->heapRelation, b, &s->vm)) {
+            PredicateLockPage(scan->heapRelation, b, scan->xs_snapshot);
+            ExecClearTuple(slot);
+            MemSet(slot->tts_isnull, true, slot->tts_tupleDescriptor->natts * sizeof(bool));
+            slot->tts_values[s->keys->att - 1] = Int32GetDatum(id);
+            slot->tts_isnull[s->keys->att - 1] = false;
+            ExecStoreVirtualTuple(slot);
+            return true;
+        }
+        HeapTuple tuple = (HeapTuple)IndexFetchTuple(scan, currentWrite);
+        if (tuple != NULL) {
+            ExecStoreTuple(tuple, slot, scan->xs_cbuf, false);
+            return true;
+        }
+    }
+    ExecClearTuple(slot);
+    return true;
+}
+
+static void hybrid_select_flat(HybridRecallState* state, HybridTidScope* scope)
+{
+    HybridFlat* f = &hybridFlat;
+    if (!scope->keys || !scope->filter || !f->count ||
+        scope->keys->lsn != GetXLogInsertRecPtr())
+        return;
+    FuncExpr* score = hybrid_flat_score(state->vector_state);
+    if (!score || ((Var*)linitial(score->args))->varattno != f->column)
+        return;
+    IndexScanState* node = (IndexScanState*)state->vector_state->lefttree->lefttree;
+    IndexScanDesc scan = node->iss_ScanDesc;
+    IndexScan* plan = (IndexScan*)node->ss.ps.plan;
+    if (!scan || !scan->indexRelation || scan->heapRelation != scope->text->heapRelation ||
+        scan->xs_snapshot != scope->text->xs_snapshot || plan->indexid != scope->keys->pk ||
+        RelationGetRelid(scan->indexRelation) != plan->indexid || list_length(plan->indexqualorig) != 1 ||
+        node->ss.isPartTbl || node->ss.isVersionScan)
+        return;
+    /* Only the exact branch generated by hybrid_plan_branch has
+     * vector_ne(column, zero) as its sole residual filter. */
+    if (list_length(plan->scan.plan.qual) != 1)
+        return;
+    FuncExpr* nonzero = (FuncExpr*)linitial(plan->scan.plan.qual);
+    if (!IsA(nonzero, FuncExpr) || nonzero->funcid != F_VECTOR_NE || list_length(nonzero->args) != 2 ||
+        !IsA(linitial(nonzero->args), Var) || ((Var*)linitial(nonzero->args))->varattno != f->column ||
+        !IsA(lsecond(nonzero->args), Const))
+        return;
+    Const* zero = (Const*)lsecond(nonzero->args);
+    if (zero->constisnull || zero->consttype != VECTOROID)
+        return;
+    Vector* z = DatumGetVector(zero->constvalue);
+    if (z->dim != f->dim)
+        return;
+    for (int i = 0; i < z->dim; i++)
+        if (z->x[i] != 0)
+            return;
+    OpExpr* cond = (OpExpr*)linitial(plan->indexqualorig);
+    if (!IsA(cond, OpExpr) || cond->opno != INT4LEOID || list_length(cond->args) != 2 ||
+        !IsA(linitial(cond->args), Var) ||
+        ((Var*)linitial(cond->args))->varattno != scope->keys->att || !IsA(lsecond(cond->args), Const))
+        return;
+    Const* bound = (Const*)lsecond(cond->args);
+    if (bound->constisnull || DatumGetInt32(bound->constvalue) != scope->bound)
+        return;
+    Node* arg = (Node*)lsecond(score->args);
+    Datum d;
+    if (IsA(arg, Const)) {
+        Const* c = (Const*)arg;
+        if (c->consttype != VECTOROID || c->constisnull)
+            return;
+        d = c->constvalue;
+    } else if (IsA(arg, Param)) {
+        Param* p = (Param*)arg;
+        ParamListInfo info = node->ss.ps.state->es_param_list_info;
+        if (p->paramkind != PARAM_EXTERN || !info || p->paramid < 1 || p->paramid > info->numParams)
+            return;
+        ParamExternData* value = &info->params[p->paramid-1];
+        if (value->ptype != VECTOROID || value->isnull)
+            return;
+        d = value->value;
+    } else
+        return;
+    Vector* q = DatumGetVector(d);
+    int n = 0;
+    while ((unsigned)n < f->count && f->keys[n] <= scope->bound)
+        ++n;
+    int k = state->vector_limit;
+    if (q->dim != f->dim || k < 1 || k >= n || n > 4096)
+        return;
+    float* scores = (float*)palloc(sizeof(float)*n*2);
+    float minScore = HybridHalfThreshold(f->dim, q->x, f->values, n, k, scores);
+    if (minScore >= -2 && scope->keys->lsn == GetXLogInsertRecPtr()) {
+        scope->picks = (uint16*)MemoryContextAlloc(state->candidate_cxt, sizeof(uint16)*n);
+        for (int i = 0; i < n; ++i) {
+            if (scores[i] >= minScore)
+                scope->picks[scope->length++] = i;
+        }
+        scope->flatScan = scan;
+    }
+    pfree(scores);
+}
+
+bool HybridReadExactSlot(IndexScanDesc scan, TupleTableSlot* slot, bool* currentWrite)
+{
+    HybridTidScope* s = activeHybridMask;
+    if (!scan || !s || s->flatScan != scan)
+        return false;
+    while (s->pos < s->length) {
+        scan->xs_ctup.t_self = hybridFlat.tids[s->picks[s->pos++]];
+        HeapTuple tuple = (HeapTuple)IndexFetchTuple(scan, currentWrite);
+        if (tuple != NULL) {
+            ExecStoreTuple(tuple, slot, scan->xs_cbuf, false);
+            return true;
+        }
+    }
+    ExecClearTuple(slot);
+    return true;
 }
 
 static bool hybrid_build_mask(HybridRecallState* state, HybridTidScope* s)
@@ -834,7 +1358,14 @@ static void hybrid_upsert_candidate(HybridRecallState* node, TupleTableSlot* slo
         entry->cand.text_score = 0.0;
         entry->cand.vector_distance = 0.0;
         entry->cand.hybrid_score = 0.0;
-        entry->cand.tuple = ExecCopySlotMinimalTuple(slot);
+        /* Two columns mean only id and the private branch score. The
+         * latter is never a payload Var. Keep the owned id and rebuild
+         * the common slot only when needed for recheck or projection. */
+        bool idOnly = plan->fusion == HYBRID_FUSION_RRF && plan->plan.targetlist != NIL &&
+            node->text_state->ps_ResultTupleSlot->tts_tupleDescriptor->natts == 2 &&
+            node->vector_state->ps_ResultTupleSlot->tts_tupleDescriptor->natts == 2 &&
+            node->id_tcache->type_id == INT4OID;
+        entry->cand.tuple = idOnly ? NULL : ExecCopySlotMinimalTuple(slot);
         /* Dynahash copied the transient slot Datum into its key.  Point a
          * pass-by-reference key at the durable candidate-context copy before
          * the branch slot can be reused.  The value and therefore hash bucket
@@ -882,7 +1413,8 @@ static bool hybrid_drain_next(HybridRecallState* node, PlanState* branch, bool i
                         errmsg("HybridRecall %s branch exceeded its candidate cap %ld",
                                is_text ? "text" : "vector", cap)));
 
-    ExecMaterializeSlot(slot);
+    /* hybrid_upsert_candidate takes an owned copy of each needed Datum
+     * or minimal tuple before ExecProcNode can reuse its result slot. */
     hybrid_upsert_candidate(node, slot, is_text, *rank);
     ResetExprContext(node->ps.ps_ExprContext);
     return true;
@@ -899,7 +1431,8 @@ static void hybrid_consume_polled_slot(HybridRecallState* node, PlanState* branc
                         errmsg("HybridRecall %s branch exceeded its candidate cap %ld",
                                is_text ? "text" : "vector", cap)));
 
-    ExecMaterializeSlot(slot);
+    /* hybrid_upsert_candidate takes an owned copy of each needed Datum
+     * or minimal tuple before ExecProcNode can reuse its result slot. */
     hybrid_upsert_candidate(node, slot, is_text, *rank);
     ResetExprContext(node->ps.ps_ExprContext);
 }
@@ -913,106 +1446,6 @@ static void hybrid_drain_branch(HybridRecallState* node, PlanState* branch, bool
         CHECK_FOR_INTERRUPTS();
 
     *row_counter = rank;
-}
-
-/* ----------------------------------------------------------------
- * OPT-2: vector-branch fetcher.
- *
- * The serial drain executes the two independent branches strictly one
- * after another (text first, then vector), so the shorter branch's
- * wall time is pure additive overhead.  The fetcher decouples branch
- * execution from candidate-hash upserts: rows are pulled from the
- * vector branch and copied as minimal tuples into a fetcher-private
- * memory context; after the fetch completes, the owning thread
- * replays them through the existing upsert path.
- *
- * Invariants (design doc: OPT-2_支路并行执行详细设计.md §3/§6/§8):
- * - the fetcher never writes any shared structure (single-writer
- *   hash table / EXPLAIN counters stay on the driving thread);
- * - rank is assigned in replay order == pull order, therefore the
- *   fused output is byte-identical to the serial drain;
- * - cap contract: cap_rows = vector_limit + 1 so a branch producing
- *   more rows than its limit is rejected with the same error as the
- *   serial path instead of being silently truncated.
- * ---------------------------------------------------------------- */
-typedef struct HybridVectorFetcher {
-    PlanState* vector_state;      /* only the fetching thread touches this subtree */
-    MemoryContext fetch_cxt;      /* private AllocSet: tuple copies and array */
-    MinimalTuple* tuples;         /* fixed-size array in fetch_cxt */
-    int n_rows;
-    int cap_rows;                 /* vector_limit + 1 (overflow detection) */
-    volatile bool done;
-    volatile bool failed;
-    volatile bool cancel_requested;
-    instr_time started_at;
-} HybridVectorFetcher;
-
-static HybridVectorFetcher* hybrid_fetcher_create(HybridRecallState* node)
-{
-    EState* estate = node->ps.state;
-    HybridVectorFetcher* f = (HybridVectorFetcher*)MemoryContextAllocZero(estate->es_query_cxt, sizeof(HybridVectorFetcher));
-
-    f->vector_state = node->vector_state;
-    f->cap_rows = (int)node->vector_limit + 1;
-    f->fetch_cxt = AllocSetContextCreate(estate->es_query_cxt, "HybridVectorFetcher", ALLOCSET_DEFAULT_SIZES);
-    f->tuples = (MinimalTuple*)MemoryContextAllocZero(f->fetch_cxt, sizeof(MinimalTuple) * f->cap_rows);
-    return f;
-}
-
-/* Pull one row from the vector branch into the private array.
- * Returns false on EOF or when the cap buffer is full. */
-static bool hybrid_fetcher_pull(HybridVectorFetcher* f)
-{
-    TupleTableSlot* slot = ExecProcNode(f->vector_state);
-
-    if (TupIsNull(slot))
-        return false;
-
-    MemoryContext old = MemoryContextSwitchTo(f->fetch_cxt);
-    ExecMaterializeSlot(slot);
-    f->tuples[f->n_rows++] = ExecCopySlotMinimalTuple(slot);
-    (void)MemoryContextSwitchTo(old);
-    return f->n_rows < f->cap_rows;
-}
-
-/* T1 data-plane vehicle: run the fetch loop on the calling thread. */
-static void hybrid_fetcher_run_serial(HybridVectorFetcher* f)
-{
-    INSTR_TIME_SET_CURRENT(f->started_at);
-    while (hybrid_fetcher_pull(f))
-        CHECK_FOR_INTERRUPTS();
-    f->done = true;
-}
-
-/* Replay fetched tuples through the regular upsert path.  Rank is
- * 1..n_rows in pull order; the cap contract is enforced here so the
- * error text matches the serial drain exactly. */
-static void hybrid_fetcher_replay(HybridRecallState* node, HybridVectorFetcher* f)
-{
-    TupleTableSlot* replay_slot = node->vector_state->ps_ResultTupleSlot;
-    int rank;
-
-    if (f->n_rows > (int)node->vector_limit)
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("HybridRecall vector branch exceeded its candidate cap %ld",
-                        node->vector_limit)));
-
-    for (rank = 1; rank <= f->n_rows; rank++) {
-        ExecStoreMinimalTuple(f->tuples[rank - 1], replay_slot, false);
-        hybrid_upsert_candidate(node, replay_slot, false, (uint32)rank);
-        ResetExprContext(node->ps.ps_ExprContext);
-    }
-    node->vector_rows = (uint64)f->n_rows;
-}
-
-static void hybrid_fetcher_destroy(HybridVectorFetcher* f)
-{
-    if (f == NULL)
-        return;
-    if (f->fetch_cxt != NULL)
-        MemoryContextDelete(f->fetch_cxt);
-    pfree(f);
 }
 
 /*
@@ -1093,13 +1526,27 @@ static void hybrid_drain_parallel_branches(HybridRecallState* node)
     node->vector_rows = vector_rank;
 }
 
+static void hybrid_restore_payload(TupleTableSlot* slot, HybridCandidate* cand)
+{
+    if (cand->tuple != NULL) {
+        ExecStoreMinimalTuple(cand->tuple, slot, false);
+        return;
+    }
+    ExecClearTuple(slot);
+    slot->tts_values[0] = cand->id;
+    slot->tts_isnull[0] = false;
+    slot->tts_values[1] = (Datum)0;
+    slot->tts_isnull[1] = true;
+    ExecStoreVirtualTuple(slot);
+}
+
 static bool hybrid_recheck_candidate(HybridRecallState* node, HybridCandidate* cand)
 {
     if (node->ps.qual == NIL)
         return true;
 
     TupleTableSlot* payload_slot = node->text_state->ps_ResultTupleSlot;
-    ExecStoreMinimalTuple(cand->tuple, payload_slot, false);
+    hybrid_restore_payload(payload_slot, cand);
 
     ExprContext* econtext = node->ps.ps_ExprContext;
     TupleTableSlot* saved_outer = econtext->ecxt_outertuple;
@@ -1193,7 +1640,7 @@ static TupleTableSlot* hybrid_store_result(HybridRecallState* node, HybridCandid
      * by the fused score (never an unrelated user-selected 0::float8). */
     {
         TupleTableSlot* payload_slot = node->text_state->ps_ResultTupleSlot;
-        ExecStoreMinimalTuple(cand->tuple, payload_slot, false);
+        hybrid_restore_payload(payload_slot, cand);
 
         ListCell* lc = NULL;
         int i = 0;
@@ -1261,34 +1708,42 @@ static TupleTableSlot* ExecHybridRecall(PlanState* state)
             INSTR_TIME_SET_CURRENT(node->text_first_tuple);
             HybridTidScope scope = {};
             HybridTidScope* previous = activeHybridMask;
-            bool enabled = hybrid_build_mask(node, &scope);
+            IndexScanDesc previousAnn = hybridAnnScan;
+            bool enabled = hybrid_key_scope(node, &scope) || hybrid_build_mask(node, &scope);
             PG_TRY();
             {
                 if (enabled)
                     activeHybridMask = &scope;
                 hybrid_drain_branch(node, node->text_state, true, &node->text_rows);
                 INSTR_TIME_SET_CURRENT(node->text_end);
-                /* OPT-2 [T1]: vector branch through the fetcher (serial for
-                 * data-plane verification; T3 replaces run_serial with the
-                 * background thread).  Output must stay byte-identical. */
+                /* The serial consumer owns the hash. Drain in rank order
+                 * without copying a second full vector batch for replay. */
                 INSTR_TIME_SET_CURRENT(node->vector_first_tuple);
-                {
-                    HybridVectorFetcher* fetcher = hybrid_fetcher_create(node);
-                    hybrid_fetcher_run_serial(fetcher);
-                    INSTR_TIME_SET_CURRENT(node->vector_end);
-                    hybrid_fetcher_replay(node, fetcher);
-                    hybrid_fetcher_destroy(fetcher);
-                }
+                PlanState* v = node->vector_state;
+                if (v && IsA(v, LimitState) && v->lefttree && IsA(v->lefttree, AnnIndexScanState))
+                    hybridAnnScan = ((AnnIndexScanState*)v->lefttree)->iss_ScanDesc;
+                hybrid_select_flat(node, &scope);
+                hybrid_drain_branch(node, node->vector_state, false, &node->vector_rows);
+                hybridAnnScan = previousAnn;
+                INSTR_TIME_SET_CURRENT(node->vector_end);
                 activeHybridMask = previous;
             }
             PG_CATCH();
             {
+                if (scope.keys)
+                    __atomic_fetch_sub(&scope.keys->readers, 1, __ATOMIC_RELEASE);
+                hybridAnnScan = previousAnn;
                 activeHybridMask = previous;
                 PG_RE_THROW();
             }
             PG_END_TRY();
-            if (enabled)
+            if (scope.keys) {
+                __atomic_fetch_sub(&scope.keys->readers, 1, __ATOMIC_RELEASE);
+                if (BufferIsValid(scope.vm))
+                    ReleaseBuffer(scope.vm);
+            } else if (enabled) {
                 pfree(scope.blocks);
+            }
         }
         hybrid_fuse(node);
         INSTR_TIME_SET_CURRENT(node->fusion_time);

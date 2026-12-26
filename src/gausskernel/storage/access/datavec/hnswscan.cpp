@@ -107,12 +107,12 @@ static List *GetScanItems(IndexScanDesc scan, Datum q)
         ep = list_make1(MMapEntryCandidate(base, entryPoint, q, index, procinfo, collation, false, so->enableRabitQ, so->rbqParams, NULL));
         for (int lc = entryPoint->level; lc >= 1; lc--) {
             w = HnswSearchLayer(base, q, ep, 8, lc, index, procinfo, collation, m, false, NULL,
-                                NULL, NULL, true, NULL, so->enableRabitQ, so->rbqParams, NULL, true);
+                                NULL, NULL, true, NULL, so->enableRabitQ, so->rbqParams, NULL, true, scan);
             ep = w;
         }
         w = HnswSearchLayer(base, q, ep, hnswEfSearch, 0, index, procinfo, collation, m, false, NULL, &so->v,
                             u_sess->datavec_ctx.hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF ? &so->discarded : NULL,
-                            true, &so->tuples, so->enableRabitQ, so->rbqParams, NULL, true);
+                            true, &so->tuples, so->enableRabitQ, so->rbqParams, NULL, true, scan);
     }
     return w;
 }
@@ -161,13 +161,14 @@ static bool MaterializeDiscardedElement(IndexScanDesc scan, HnswCandidate *candi
     return true;
 }
 
+extern HnswCandidate *HnswPopDiscarded(pairingheap *heap);
+
 static HnswCandidate *PopMaterializedDiscarded(IndexScanDesc scan, HnswBufferHintCache *hints = NULL)
 {
     HnswScanOpaque so = (HnswScanOpaque)scan->opaque;
 
-    while (!pairingheap_is_empty(so->discarded)) {
-        HnswCandidate *candidate = HnswGetPairingHeapCandidate(
-            w_node, pairingheap_remove_first(so->discarded));
+    HnswCandidate *candidate;
+    while ((candidate = HnswPopDiscarded(so->discarded)) != NULL) {
         if (MaterializeDiscardedElement(scan, candidate, hints)) {
             return candidate;
         }
@@ -184,10 +185,6 @@ static List *ResumeScanItems(IndexScanDesc scan)
     char *base = NULL;
     int batchSize = u_sess->datavec_ctx.hnsw_ef_search;
 
-    if (pairingheap_is_empty(so->discarded)) {
-        return NIL;
-    }
-
     /* Get next batch of candidates. Do not make extra copies when the
      * max-scan-tuples path only drains the queue without graph expansion. */
     HnswBufferHintCache *hints = NULL;
@@ -201,9 +198,11 @@ static List *ResumeScanItems(IndexScanDesc scan)
         ep = lappend(ep, hc);
     }
 
+    if (ep == NIL)
+        return NIL;
     return HnswSearchLayer(base, so->q, ep, batchSize, 0, index, so->procinfo, so->collation,
                            so->m, false, NULL, &so->v, &so->discarded, false, &so->tuples,
-                           so->enableRabitQ, so->rbqParams, NULL, true);
+                           so->enableRabitQ, so->rbqParams, NULL, true, scan);
 }
 
 /*

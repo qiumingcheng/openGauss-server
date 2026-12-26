@@ -1688,8 +1688,461 @@ HnswLoadUnvisitedFromMemory(char *base, HnswElement element, HnswElement *unvisi
 }
 
 /*
- * Load unvisited neighbors from disk
+ * Read-mostly, WAL-logged Astore indexes. Keep one bounded physical image
+ * across backends, never a query, score, snapshot, or pointer into a buffer.
+ * HNSW insert/vacuum use GenericXLog. Any WAL reservation in this instance
+ * invalidates the image for subsequent searches. Take an image only after a
+ * quiet interval and publish only if the whole copy saw the same WAL head.
+ * Readers already hold HNSW_SCAN_LOCK, so vacuum cannot recycle their TIDs.
+ * Reacquire on every resume. No pointer to the image escapes a layer search.
  */
+/* Leave room for entry points in the beam's 16-bit link namespace. */
+static const BlockNumber HNSW_IMAGE_BLOCKS = Min(2048, (16 * 1024 * 1024) / BLCKSZ);
+struct HnswReadImage {
+    int users;  /* -1 during fill */
+    RelFileNode node;
+    Oid indexOid;
+    XLogRecPtr lsn;
+    BlockNumber blocks;
+    int dim;
+    int degree;
+    uint32 adj[HNSW_IMAGE_BLOCKS * 16];
+    uint16 links[1024 * 1024];
+    uint32 offsets[HNSW_IMAGE_BLOCKS][16];
+    alignas(64) char data[HNSW_IMAGE_BLOCKS * BLCKSZ];
+};
+static HnswReadImage hnswImage;
+static THR_LOCAL XLogRecPtr lastImageLSN;
+static THR_LOCAL unsigned int quietSearches;
+
+static inline void ReleaseReadImage(HnswReadImage *image)
+{
+    __atomic_fetch_sub(&image->users, 1, __ATOMIC_RELEASE);
+}
+
+/* Retain original TIDs but pack the data vectors on cache lines. Indexes
+ * with too many tuples per page or too much padding use the buffer path. */
+static bool PackImagePage(HnswReadImage *image, BlockNumber b, Page page, Size *cursor)
+{
+    const Size header = offsetof(HnswElementTupleData, data) + offsetof(Vector, x);
+    OffsetNumber last = PageGetMaxOffsetNumber(page);
+    if (last > lengthof(image->offsets[b]))
+        return false;
+    MemSet(image->offsets[b], 0, sizeof(image->offsets[b]));
+    for (OffsetNumber off = FirstOffsetNumber; off <= last; ++off) {
+        ItemId item = PageGetItemId(page, off);
+        if (!ItemIdIsNormal(item))
+            continue;
+        Size size = ItemIdGetLength(item);
+        HnswElementTuple tup = (HnswElementTuple)PageGetItem(page, item);
+        if (size == 0)
+            return false;
+        Size pos = MAXALIGN(*cursor);
+        if (HnswIsElementTuple(tup)) {
+            if (size < header || tup->data.dim <= 0 || header + (Size)tup->data.dim * sizeof(float) > size)
+                return false;
+            pos = TYPEALIGN(64, pos + header) - header;
+        } else {
+            HnswNeighborTuple nt = (HnswNeighborTuple)tup;
+            if (!HnswIsNeighborTuple(nt) || size < offsetof(HnswNeighborTupleData, indextids) ||
+                size < offsetof(HnswNeighborTupleData, indextids) + nt->count * sizeof(ItemPointerData))
+                return false;
+        }
+        if (pos + size > sizeof(image->data))
+            return false;
+        errno_t rc = memcpy_s(image->data + pos, size, tup, size);
+        securec_check(rc, "\0", "\0");
+        image->offsets[b][off - 1] = (uint32)pos;
+        *cursor = pos + size;
+    }
+    return true;
+}
+
+static bool LinkImage(HnswReadImage* image, BlockNumber blocks, int dim, int m);
+static HnswReadImage *AcquireReadImage(Relation index, int dim, int m)
+{
+    HnswReadImage *image = &hnswImage;
+    int n = __atomic_load_n(&image->users, __ATOMIC_RELAXED);
+    while (n >= 0) {
+        if (__atomic_compare_exchange_n(&image->users, &n, n + 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            const XLogRecPtr lsn = GetXLogInsertRecPtr();
+            if (image->blocks && image->lsn == lsn && image->indexOid == RelationGetRelid(index) &&
+                RelFileNodeEquals(image->node, index->rd_node))
+                return image;
+            ReleaseReadImage(image);
+            if (lsn != lastImageLSN) {
+                lastImageLSN = lsn;
+                quietSearches = 0;
+                return NULL;
+            }
+            if (++quietSearches < 16)
+                return NULL;
+            quietSearches = 0;
+            BlockNumber blocks = RelationGetNumberOfBlocks(index);
+            if (blocks <= HNSW_HEAD_BLKNO || blocks > HNSW_IMAGE_BLOCKS)
+                return NULL;
+            n = 0;
+            if (!__atomic_compare_exchange_n(&image->users, &n, -1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return NULL;
+
+            image->blocks = 0;
+            PG_TRY();
+            {
+                Size cursor = MAXIMUM_ALIGNOF;
+                bool complete = true;
+                for (BlockNumber b = HNSW_HEAD_BLKNO; b < blocks; b++) {
+                    if ((b & 31) == 0) {
+                        CHECK_FOR_INTERRUPTS();
+                        if (GetXLogInsertRecPtr() != lsn) {
+                            complete = false;
+                            break;
+                        }
+                    }
+                    Buffer buf = ReadBuffer(index, b);
+                    LockBuffer(buf, BUFFER_LOCK_SHARE);
+                    complete = PackImagePage(image, b, BufferGetPage(buf), &cursor);
+                    UnlockReleaseBuffer(buf);
+                    if (!complete)
+                        break;
+                }
+                if (complete && LinkImage(image, blocks, dim, m) && lsn == GetXLogInsertRecPtr()) {
+                    image->node = index->rd_node;
+                    image->lsn = lsn;
+                    image->indexOid = RelationGetRelid(index);
+                    image->blocks = blocks;
+                }
+            }
+            PG_CATCH();
+            {
+                __atomic_store_n(&image->users, 0, __ATOMIC_RELEASE);
+                PG_RE_THROW();
+            }
+            PG_END_TRY();
+            bool ok = image->blocks != 0;
+            __atomic_store_n(&image->users, ok ? 1 : 0, __ATOMIC_RELEASE);
+            return ok ? image : NULL;
+        }
+    }
+    return NULL;
+}
+
+extern void VectorInnerProductBatch4(int dim, float *q, float *a, float *b, float *c, float *d, float *distances);
+
+/* Index into the packed image. Entries and links are local to this
+ * layer; a deferred or emitted candidate always owns a physical TID. */
+struct ImageBeamEntry {
+    float distance;
+    uint16 slot;
+    uint16 child[2];
+    uint16 next[2];
+};
+
+template<int lane, class Entry = ImageBeamEntry>
+struct ImageBeam {
+    Entry* nodes;
+    uint16 root;
+
+    inline uint16 merge(uint16 a, uint16 b)
+    {
+        if (!a)
+            return b;
+        if (lane == 0 ? nodes[a].distance > nodes[b].distance : nodes[a].distance < nodes[b].distance) {
+            uint16 tmp = a;
+            a = b;
+            b = tmp;
+        }
+        nodes[b].next[lane] = nodes[a].child[lane];
+        nodes[a].child[lane] = b;
+        return a;
+    }
+
+    inline void push(uint16 id)
+    {
+        nodes[id].child[lane] = 0;
+        root = merge(root, id);
+    }
+
+    inline uint16 pop()
+    {
+        uint16 top = root;
+        uint16 pairs = 0;
+        uint16 child = nodes[top].child[lane];
+        while (child) {
+            uint16 second = nodes[child].next[lane];
+            uint16 next = second ? nodes[second].next[lane] : 0;
+            if (second)
+                child = merge(child, second);
+            nodes[child].next[lane] = pairs;
+            pairs = child;
+            child = next;
+        }
+        root = 0;
+        while (pairs) {
+            uint16 next = nodes[pairs].next[lane];
+            root = merge(root, pairs);
+            pairs = next;
+        }
+        return top;
+    }
+};
+
+/* The scan owns this compact queue. Never keep pointers to the global
+ * image across calls. Ordinary page traversal can add more candidates
+ * to ph_root after invalidation, so drain both queues in distance order. */
+struct DeferredEntry : ImageBeamEntry {
+    uint8 level;
+    uint8 version;
+    ItemPointerData heapTid;
+    ItemPointerData neighbor;
+};
+
+struct DeferredQueue : ImageBeam<0, DeferredEntry> {
+    XLogRecPtr lsn;
+    uint16 used;
+    uint16 freeHead;
+};
+
+HnswCandidate* HnswPopDiscarded(pairingheap* heap)
+{
+    DeferredQueue* queue = (DeferredQueue*)heap->ph_arg;
+    bool native = !pairingheap_is_empty(heap);
+    if (!queue || !queue->root || (native &&
+        HnswGetPairingHeapCandidate(w_node, pairingheap_first(heap))->distance <
+        queue->nodes[queue->root].distance)) {
+        if (!native)
+            return NULL;
+        return HnswGetPairingHeapCandidate(w_node, pairingheap_remove_first(heap));
+    }
+    DeferredEntry* stub = &queue->nodes[queue->pop()];
+    stub->next[0] = queue->freeHead;
+    queue->freeHead = (uint16)(stub - queue->nodes);
+    HnswElement e = HnswInitElementFromBlock(stub->slot >> 4, (stub->slot & 15) + 1);
+    e->version = stub->version;
+    if (ItemPointerIsValid(&stub->heapTid) && queue->lsn == GetXLogInsertRecPtr()) {
+        e->level = stub->level;
+        e->deleted = 0;
+        e->neighborPage = ItemPointerGetBlockNumber(&stub->neighbor);
+        e->neighborOffno = ItemPointerGetOffsetNumber(&stub->neighbor);
+        HnswAddHeapTid(e, &stub->heapTid);
+    }
+    HnswCandidate* result = (HnswCandidate*)palloc(sizeof(HnswCandidate));
+    HnswPtrStore(NULL, result->element, e);
+    result->distance = stub->distance;
+    return result;
+}
+
+static inline HnswElementTuple BeamTuple(HnswReadImage* image, uint16 id)
+{
+    return (HnswElementTuple)(image->data + image->offsets[id >> 4][id & 15]);
+}
+
+static inline HnswCandidate* BeamCandidate(HnswReadImage* image, uint16 slot, float distance)
+{
+    HnswElement e = HnswInitElementFromBlock(slot >> 4, (slot & 15) + 1);
+    HnswLoadElementFromTuple(e, BeamTuple(image, slot), true, false, (Datum)0);
+    HnswCandidate* result = (HnswCandidate*)palloc(sizeof(HnswCandidate));
+    HnswPtrStore(NULL, result->element, e);
+    result->distance = distance;
+    return result;
+}
+
+/* Build dense adjacency once. Reject the whole image on a missing slot,
+ * deleted vertex, inconsistent version or unsupported layout. */
+static bool LinkImage(HnswReadImage* image, BlockNumber blocks, int dim, int m)
+{
+    uint32 links = 0;
+    for (BlockNumber b = 1; b < blocks; ++b) {
+        for (int i = 0; i < 16; i++) {
+            uint16 id = (uint16)(b * 16 + i);
+            image->adj[id] = 0;
+            if (!image->offsets[b][i])
+                continue;
+            HnswElementTuple e = BeamTuple(image, id);
+            if (!HnswIsElementTuple(e))
+                continue;
+            BlockNumber nb = ItemPointerGetBlockNumber(&e->neighbortid);
+            uint32 no = ItemPointerGetOffsetNumber(&e->neighbortid) - 1U;
+            if (nb == 0 || nb >= blocks || no >= 16 || !image->offsets[nb][no] ||
+                e->deleted || !ItemPointerIsValid(&e->heaptids[0]) || e->data.dim != dim)
+                return false;
+            HnswNeighborTuple nt = (HnswNeighborTuple)(image->data + image->offsets[nb][no]);
+            if (!HnswIsNeighborTuple(nt) || nt->version != e->version || nt->count != (e->level + 2) * m ||
+                links + nt->count > lengthof(image->links))
+                return false;
+            image->adj[id] = links + 1;
+            for (uint32 j = 0; j < nt->count; j++) {
+                ItemPointer tid = &nt->indextids[j];
+                uint16 vertex = 0;
+                if (ItemPointerIsValid(tid)) {
+                    BlockNumber block = ItemPointerGetBlockNumber(tid);
+                    uint32 off = ItemPointerGetOffsetNumber(tid) - 1U;
+                    if (!block || block >= blocks || off >= 16 || !image->offsets[block][off])
+                        return false;
+                    vertex = (uint16)(block * 16 + off);
+                    if (!HnswIsElementTuple(BeamTuple(image, vertex)))
+                        return false;
+                }
+                image->links[links++] = vertex;
+            }
+        }
+    }
+    image->dim = dim;
+    image->degree = m;
+    return true;
+}
+
+static bool SearchImageBeam(HnswReadImage* image, Datum q, List* ep, int ef, int lc, Relation index, int m,
+                            VisitedHash* v, pairingheap** discarded, bool initVisited, int64* tuples, List** result)
+{
+    Vector* query = (Vector*)DatumGetPointer(q);
+    if (query->dim != image->dim || m != image->degree || list_length(ep) > 4096)
+        return false;
+    ListCell* cell;
+    foreach (cell, ep) {
+        HnswCandidate* c = (HnswCandidate*)lfirst(cell);
+        HnswElement e = (HnswElement)HnswPtrAccess(NULL, c->element);
+        if (e->blkno >= image->blocks || e->offno < 1 || e->offno > 16)
+            return false;
+        uint16 id = (uint16)(e->blkno * 16 + e->offno - 1);
+        if (!image->adj[id] || e->version != BeamTuple(image, id)->version)
+            return false;
+    }
+    VisitedHash local;
+    if (!v) {
+        v = &local;
+        initVisited = true;
+    }
+    DeferredQueue* queue = NULL;
+    if (initVisited) {
+        InitVisited(NULL, v, index, ef, m, false, true);
+        if (discarded) {
+            queue = (DeferredQueue*)palloc0(sizeof(DeferredQueue));
+            queue->lsn = image->lsn;
+            queue->nodes = (DeferredEntry*)palloc(sizeof(DeferredEntry) * (image->blocks * 16 + 1));
+            *discarded = pairingheap_allocate(CompareNearestDiscardedCandidates, queue);
+        }
+    } else if (discarded) {
+        queue = (DeferredQueue*)(*discarded)->ph_arg;
+        if (!queue || queue->lsn != image->lsn)
+            return false;
+    }
+    uint8* seen = (uint8*)v->tids->private_data;
+    ImageBeamEntry* nodes = (ImageBeamEntry*)palloc(sizeof(ImageBeamEntry) *
+        (1 + list_length(ep) + image->blocks * 16));
+    ImageBeam<0> near = {nodes, 0};
+    ImageBeam<1> far = {nodes, 0};
+    uint16 used = 0;
+    int size = 0;
+    foreach (cell, ep) {
+        HnswCandidate* c = (HnswCandidate*)lfirst(cell);
+        HnswElement e = (HnswElement)HnswPtrAccess(NULL, c->element);
+        if (initVisited) {
+            bool found;
+            AddToVisited(NULL, v, c, index, &found);
+            if (tuples)
+                ++*tuples;
+        }
+        nodes[++used].slot = (uint16)(e->blkno * 16 + e->offno - 1);
+        nodes[used].distance = c->distance;
+        near.push(used);
+        far.push(used);
+        ++size;
+    }
+
+    while (near.root) {
+        ImageBeamEntry current = nodes[near.pop()];
+        if (current.distance > nodes[far.root].distance)
+            break;
+        const int level = BeamTuple(image, current.slot)->level;
+        if (level < lc)
+            continue;
+        uint16* adj = image->links + (image->adj[current.slot] - 1) + (level - lc) * m;
+        uint16 ids[HNSW_MAX_M * 2];
+        float* vectors[HNSW_MAX_M * 2];
+        float d[HNSW_MAX_M * 2];
+        int count = 0;
+        for (int i = 0; i < HnswGetLayerM(m, lc) && adj[i]; ++i) {
+            uint16 id = adj[i];
+            unsigned b = id >> 4;
+            unsigned bit = id & 15;
+            if (seen && bit < 8) {
+                uint8 mask = (uint8)(1U << bit);
+                if (seen[b] & mask)
+                    continue;
+                seen[b] |= mask;
+            } else {
+                bool found;
+                ItemPointerData tid;
+                ItemPointerSet(&tid, b, bit + 1);
+                HnswVisitDiskTid(v->tids, &tid, &found);
+                if (found)
+                    continue;
+            }
+            ids[count] = id;
+            float* vec = BeamTuple(image, id)->data.x;
+            vectors[count++] = vec;
+            for (int j = 0; j < Min(256, image->dim); j += 16)
+                __builtin_prefetch(vec + j, 0, 3);
+        }
+        if (tuples)
+            *tuples += count;
+        int j = 0;
+        for (; j + 3 < count; j += 4)
+            VectorInnerProductBatch4(image->dim, query->x, vectors[j], vectors[j+1], vectors[j+2], vectors[j+3], d+j);
+        for (; j < count; ++j)
+            d[j] = -VectorInnerProduct(image->dim, query->x, vectors[j]);
+
+        for (int i = 0; i < count; ++i) {
+            uint16 slot = ids[i];
+            float dist = d[i];
+            if (size < ef || dist < nodes[far.root].distance) {
+                if (BeamTuple(image, slot)->level < lc)
+                    continue;
+                nodes[++used].distance = dist;
+                nodes[used].slot = slot;
+                near.push(used);
+                far.push(used);
+                if (size < ef) {
+                    ++size;
+                    continue;
+                }
+                ImageBeamEntry evicted = nodes[far.pop()];
+                slot = evicted.slot;
+                dist = evicted.distance;
+            }
+            if (queue) {
+                /* A resumed seed can be evicted again. Reuse popped slots. */
+                uint16 pos = queue->freeHead;
+                if (pos)
+                    queue->freeHead = queue->nodes[pos].next[0];
+                else {
+                    if (unlikely(queue->used >= image->blocks * 16))
+                        elog(ERROR, "HNSW deferred queue exceeded image size");
+                    pos = ++queue->used;
+                }
+                DeferredEntry* stub = &queue->nodes[pos];
+                HnswElementTuple e = BeamTuple(image, slot);
+                stub->slot = slot;
+                stub->distance = dist;
+                stub->version = e->version;
+                stub->level = e->level;
+                stub->heapTid = e->heaptids[0];
+                stub->neighbor = e->neighbortid;
+                if (ItemPointerIsValid(&e->heaptids[1]))
+                    ItemPointerSetInvalid(&stub->heapTid);
+                queue->push(pos);
+            }
+        }
+    }
+    while (far.root) {
+        ImageBeamEntry out = nodes[far.pop()];
+        *result = lcons(BeamCandidate(image, out.slot, out.distance), *result);
+    }
+    pfree(nodes);
+    return true;
+}
+
+
 static void HnswLoadDiskNeighbors(HnswElement element, HnswElement *unvisited, int *unvisitedLength,
                                   VisitedHash *v, Relation index, int m, int lm, int lc, bool attachNode)
 {
@@ -1785,7 +2238,7 @@ float HNSWRbqComputeDis(RabitqQueryParams *rbqParams, float *candidate)
 /*
  * Algorithm 2 from paper
  */
-List *HnswSearchLayer(char *base, Datum q, List *ep, int ef, int lc, Relation index, FmgrInfo *procinfo,
+static List *SearchLayerInternal(char *base, Datum q, List *ep, int ef, int lc, Relation index, FmgrInfo *procinfo,
                       Oid collation, int m, bool inserting, HnswElement skipElement, VisitedHash *v,
                       pairingheap **discarded, bool initVisited, int64 *tuples, bool enableRabitQ, RabitqQueryParams *rbqParams,
                       RabitqInsertOnDiskParams *rbqDiskParams, bool tryMmap, IndexScanDesc scan, bool enablePQ,
@@ -2121,6 +2574,46 @@ List *HnswSearchLayer(char *base, Datum q, List *ep, int ef, int lc, Relation in
     }
 
     return w;
+}
+
+extern bool HybridIsSerialAnn(IndexScanDesc scan);
+
+List *HnswSearchLayer(char *base, Datum q, List *ep, int ef, int lc, Relation index, FmgrInfo *procinfo,
+                      Oid collation, int m, bool inserting, HnswElement skipElement, VisitedHash *v,
+                      pairingheap **discarded, bool initVisited, int64 *tuples, bool enableRabitQ, RabitqQueryParams *rbqParams,
+                      RabitqInsertOnDiskParams *rbqDiskParams, bool tryMmap, IndexScanDesc scan, bool enablePQ,
+                      PQSearchInfo *pqinfo, bool enableLsg)
+{
+    HnswReadImage *image = NULL;
+    if (HybridIsSerialAnn(scan) && !inserting && !enablePQ && !enableRabitQ && !enableLsg &&
+        index != NULL && scan->heapRelation && RelationIsAstoreFormat(scan->heapRelation) &&
+        u_sess->datavec_ctx.hnsw_scan_cache_size > 0 && !CanUseMmap(index) &&
+        !HnswGetEnableLsg(index) && procinfo->fn_oid == IP_FUNC_OID && DatumGetPointer(q) &&
+        DatumGetVector(q)->dim >= 256 && u_sess->datavec_ctx.hnsw_earlystop_threshold == INT32_MAX &&
+        HnswInitBufferHints(index) != NULL)
+        image = AcquireReadImage(index, ((Vector*)DatumGetPointer(q))->dim, m);
+
+    if (image == NULL)
+        return SearchLayerInternal(base, q, ep, ef, lc, index, procinfo, collation, m, inserting,
+            skipElement, v, discarded, initVisited, tuples, enableRabitQ, rbqParams, rbqDiskParams,
+            tryMmap, scan, enablePQ, pqinfo, enableLsg);
+
+    List *result = NIL;
+    PG_TRY();
+    {
+        if (!SearchImageBeam(image, q, ep, ef, lc, index, m, v, discarded, initVisited, tuples, &result))
+            result = SearchLayerInternal(base, q, ep, ef, lc, index, procinfo, collation, m, inserting,
+                skipElement, v, discarded, initVisited, tuples, enableRabitQ, rbqParams, rbqDiskParams,
+                tryMmap, scan, enablePQ, pqinfo, enableLsg);
+    }
+    PG_CATCH();
+    {
+        ReleaseReadImage(image);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+    ReleaseReadImage(image);
+    return result;
 }
 
 /*

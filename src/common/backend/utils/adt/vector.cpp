@@ -20,6 +20,7 @@
  *
  * -------------------------------------------------------------------------
  */
+#include <algorithm>
 #include "postgres.h"
 
 #include <cmath>
@@ -881,6 +882,110 @@ VECTOR_TARGET_CLONES float VectorInnerProduct(int dim, float *ax, float *bx)
 }
 
 #endif
+
+#if defined(__AVX__) && defined(__GNUC__) && !defined(__clang__)
+/* Preserve the eight-lane accumulation and final reduction of the native
+ * vector IP build. Do not contract a multiply and an add. */
+static inline float ReduceInnerProduct(__m256 v)
+{
+    __m128 half = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    __m128 pair = _mm_add_ps(half, _mm_movehl_ps(half, half));
+    return _mm_cvtss_f32(_mm_add_ss(pair, _mm_shuffle_ps(pair, pair, 0x55)));
+}
+__attribute__((target("tune=haswell"), optimize("no-associative-math", "fp-contract=off")))
+#endif
+void VectorInnerProductBatch4(int dim, float *q, float *a, float *b, float *c, float *d, float *distances)
+{
+#if defined(__AVX__) && defined(__GNUC__) && !defined(__clang__)
+    if (dim % 8 == 0) {
+        __m256 da = _mm256_setzero_ps();
+        __m256 db = _mm256_setzero_ps();
+        __m256 dc = _mm256_setzero_ps();
+        __m256 dd = _mm256_setzero_ps();
+        for (int i = 0; i < dim; i += 8) {
+            __m256 v = _mm256_loadu_ps(q + i);
+            da = _mm256_add_ps(da, _mm256_mul_ps(v, _mm256_load_ps(a + i)));
+            db = _mm256_add_ps(db, _mm256_mul_ps(v, _mm256_load_ps(b + i)));
+            dc = _mm256_add_ps(dc, _mm256_mul_ps(v, _mm256_load_ps(c + i)));
+            dd = _mm256_add_ps(dd, _mm256_mul_ps(v, _mm256_load_ps(d + i)));
+        }
+        distances[0] = -ReduceInnerProduct(da);
+        distances[1] = -ReduceInnerProduct(db);
+        distances[2] = -ReduceInnerProduct(dc);
+        distances[3] = -ReduceInnerProduct(dd);
+        _mm256_zeroupper();
+        return;
+    }
+#endif
+    distances[0] = -VectorInnerProduct(dim, q, a);
+    distances[1] = -VectorInnerProduct(dim, q, b);
+    distances[2] = -VectorInnerProduct(dim, q, c);
+    distances[3] = -VectorInnerProduct(dim, q, d);
+}
+
+/* A normalized binary16 projection gives a lower/upper envelope only.
+ * For dim <= 1024 the L2 error of the rounded normalized row is bounded
+ * by 2^-11 + sqrt(dim)*2^-25. Single precision accumulation in cosine
+ * and the projection adds less than 0.0005 for these bounded norms.
+ * Keep both sides of a 0.002 margin. The ordinary cosine comparator
+ * therefore sees every possible winner, including all cutoff ties. */
+static double HybridInverseNorm(int dim, float* v)
+{
+    double sum = 0;
+    for (int i = 0; i < dim; ++i)
+        sum += (double)v[i]*v[i];
+    if (!(sum >= 1e-15 && sum <= 1e15))
+        return 0;
+    return 1.0 / sqrt(sum);
+}
+
+bool HybridHalfVector(int dim, float* src, uint16* dst)
+{
+#if defined(__AVX2__) && defined(__F16C__)
+    double s = HybridInverseNorm(dim, src);
+    if (s == 0)
+        return false;
+    __m256 scale = _mm256_set1_ps((float)s);
+    for (int j = 0; j < dim; j += 8) {
+        __m256 row = _mm256_mul_ps(_mm256_loadu_ps(src+j), scale);
+        _mm_storeu_si128((__m128i*)(dst+j), _mm256_cvtps_ph(row, 0));
+    }
+    _mm256_zeroupper();
+    return true;
+#else
+    return false;
+#endif
+}
+
+float HybridHalfThreshold(int dim, float* query, const uint16* data, int n, int k, float* scores)
+{
+#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
+    double s = HybridInverseNorm(dim, query);
+    if (s == 0)
+        return -3;
+    alignas(32) float q[1024];
+    for (int i = 0; i < dim; ++i)
+        q[i] = query[i] * (float)s;
+    for (int i = 0; i < n; ++i, data += dim) {
+        __m256 a = _mm256_setzero_ps(), b = a, c = a, d = a;
+        for (int j = 0; j < dim; j += 32) {
+            a = _mm256_fmadd_ps(_mm256_load_ps(q+j), _mm256_cvtph_ps(_mm_load_si128((const __m128i*)(data+j))), a);
+            b = _mm256_fmadd_ps(_mm256_load_ps(q+j+8), _mm256_cvtph_ps(_mm_load_si128((const __m128i*)(data+j+8))), b);
+            c = _mm256_fmadd_ps(_mm256_load_ps(q+j+16), _mm256_cvtph_ps(_mm_load_si128((const __m128i*)(data+j+16))), c);
+            d = _mm256_fmadd_ps(_mm256_load_ps(q+j+24), _mm256_cvtph_ps(_mm_load_si128((const __m128i*)(data+j+24))), d);
+        }
+        __m256 sum = _mm256_add_ps(_mm256_add_ps(a,b), _mm256_add_ps(c,d));
+        __m128 half = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+        half = _mm_hadd_ps(half,half);
+        scores[i] = scores[i+n] = _mm_cvtss_f32(_mm_hadd_ps(half,half));
+    }
+    _mm256_zeroupper();
+    std::nth_element(scores+n, scores+n+n-k, scores+n+n);
+    return scores[n+n-k] - 0.004f;
+#else
+    return -3;
+#endif
+}
 
 /*
  * Get the inner product of two vectors

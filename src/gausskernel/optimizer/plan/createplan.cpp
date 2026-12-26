@@ -1038,7 +1038,7 @@ static bool hybrid_exact_candidate(HybridRecallPath* path, RangeTblEntry* rte)
     RelOptInfo* rel = path->path.parent;
     if (path->parallel_branches || path->fusion != HYBRID_FUSION_RRF || rel == NULL ||
         rte->relkind != RELKIND_RELATION || rte->securityQuals != NIL || list_length(path->common_quals) != 1 ||
-        rel->rows < 1.0 || rel->rows > 1024.0 || rel->rows > rel->tuples * 0.25)
+        rel->rows < 1.0 || rel->rows > 4096.0 || rel->rows > rel->tuples * 0.65)
         return false;
 
     OpExpr* predicate = (OpExpr*)linitial(path->common_quals);
@@ -1189,15 +1189,14 @@ static Plan* hybrid_plan_branch(PlannerInfo* root, HybridRecallPath* path, List*
         tie->nulls_first = false;
         branch->sortClause = lappend(branch->sortClause, tie);
 
-        /* Match HnswCheckNorm. Strict norm and > exclude NULLs and zeros.
-         * The ordinary scan applies visibility and the original predicate
-         * before Sort and LIMIT. The fusion recheck remains unchanged. */
-        FuncExpr* norm = makeFuncExpr(F_VECTOR_NORM, FLOAT8OID, list_make1(copyObject(colv)),
-                                      InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
-        Const* zero = makeConst(FLOAT8OID, -1, InvalidOid, sizeof(float8), Float8GetDatum(0.0), false, true);
-        OpExpr* nonzero = (OpExpr*)make_opclause(FLOAT8GTOID, BOOLOID, false, (Expr*)norm,
-                                                  (Expr*)zero, InvalidOid, InvalidOid);
-        nonzero->opfuncid = F_FLOAT8GT;
+        /* A fixed-dimension vector contains finite floats. Comparison
+         * with a zero vector can stop at the first nonzero component and
+         * treats either sign of zero identically. Strict vector_ne excludes
+         * NULL rows as before. Leave the actual cosine calculation alone. */
+        Const* zero = makeConst(VECTOROID, score_col_typmod, InvalidOid, -1,
+                                PointerGetDatum(InitVector(score_col_typmod)), false, false);
+        FuncExpr* nonzero = makeFuncExpr(F_VECTOR_NE, BOOLOID, list_make2(copyObject(colv), zero),
+                                         InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
         branch->jointree->quals = (Node*)make_ands_explicit(lappend((List*)branch->jointree->quals, nonzero));
     }
     branch->limitCount = (Node*)makeConst(INT8OID, -1, InvalidOid, sizeof(int64),
