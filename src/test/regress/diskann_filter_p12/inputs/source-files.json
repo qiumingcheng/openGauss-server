@@ -22,7 +22,7 @@
     },
     {
       "file": "src/gausskernel/optimizer/commands/explain.cpp",
-      "sha256": "6aa9242f1237f5ef0f0f895651e48456d43bccd99a9b963124b872b5568b0788"
+      "sha256": "7d3a88915c7740890868244705f3abdd6cafa7b7883e23e05d44248f16f63474"
     },
     {
       "file": "src/gausskernel/optimizer/path/Makefile",
@@ -34,7 +34,7 @@
     },
     {
       "file": "src/gausskernel/optimizer/path/diskannFilterPath.cpp",
-      "sha256": "2e923f4cc8b56fc2c80c8b54f26482c3d0635480f3d7c78e48a90a7da56f9bcb"
+      "sha256": "97e54615113ee3bbd5a1791c1fc851f4c54434204f496f2ce93df853952a20bf"
     },
     {
       "file": "src/gausskernel/optimizer/path/indxpath.cpp",
@@ -74,7 +74,7 @@
     },
     {
       "file": "src/gausskernel/runtime/executor/nodeAnnIndexscan.cpp",
-      "sha256": "09543c101870a597afa5fee8ba9903d5748b67326215ea7ea2cbab8fe24214c3"
+      "sha256": "4bf89490ec280aafedc1d0e43dbf9fddf5c7c3f4b0ef460367460280b130ca75"
     },
     {
       "file": "src/gausskernel/runtime/executor/nodeHashjoin.cpp",
@@ -90,7 +90,7 @@
     },
     {
       "file": "src/gausskernel/storage/access/datavec/diskannscan.cpp",
-      "sha256": "99c6d3ff0b64d4bc5d365ea1a71599eb60439b6d0da41a4b8fb251a4c35848fb"
+      "sha256": "0aaf563bb15367146597b9f1055870f390fa2ca2276e40642613d1faeca92119"
     },
     {
       "file": "src/gausskernel/storage/access/datavec/diskannutils.cpp",
@@ -102,7 +102,7 @@
     },
     {
       "file": "src/include/access/datavec/diskannqueryfilter.h",
-      "sha256": "0ffcbb70055d8f94e9dffc403c2fc526a7a0a4aadcb38e9981a492ad1f5f2a1e"
+      "sha256": "3573792008c40cdb43fa73c8de4d97e1d2bc2d427d5e4177d0776bd11382ec36"
     },
     {
       "file": "src/include/executor/node/nodeAnnIndexscan.h",

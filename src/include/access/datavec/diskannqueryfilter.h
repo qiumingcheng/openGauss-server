@@ -35,6 +35,8 @@ typedef struct DiskAnnFilterCounters {
     uint64 fetch_attempts;
     uint64 key_mismatches;
     uint64 search_rounds;
+    uint64 post_refinements;
+    uint64 navigation_width_peak;
     uint64 pre_build_runs;
     uint64 pre_source_rows;
     uint64 pre_seals;
@@ -59,6 +61,7 @@ typedef struct DiskAnnFilterSpec {
     AnnFilterMode mode;
     uint64 epoch;
     int search_nodes;
+    bool adaptive_post; /* fixed for the lifetime of the executor state */
     Size memory_limit;
     DiskAnnQualifyMember qualify;
     void* context;

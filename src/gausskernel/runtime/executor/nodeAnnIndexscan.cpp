@@ -174,6 +174,9 @@ static void AnnQueryFilterInit(AnnIndexScanState* node, AnnIndexScan* plan, int 
     state->candidate_tid = (ItemPointerData*)MemoryContextAllocZero(
         estate->es_const_query_cxt, sizeof(ItemPointerData));
     state->spec.mode = plan->filterMode;
+    /* A cursor may be fetched after SET or rescanned. Keep the policy
+     * selected when its executor state was initialized. */
+    state->spec.adaptive_post = plan->filterMode == ANN_FILTER_POST && mode == DISKANN_FILTER_AUTO;
     state->spec.search_nodes = plan->ann_initial_search_nodes;
     int memory_kb = plan->ann_filter_work_mem > 0 ? plan->ann_filter_work_mem :
         u_sess->attr.attr_memory.work_mem;
@@ -216,6 +219,8 @@ static void AnnQueryAccumulate(DiskAnnFilterCounters* dst, const DiskAnnFilterCo
     ADD_COUNTER(fetch_attempts);
     ADD_COUNTER(key_mismatches);
     ADD_COUNTER(search_rounds);
+    ADD_COUNTER(post_refinements);
+    dst->navigation_width_peak = Max(dst->navigation_width_peak, src->navigation_width_peak);
     ADD_COUNTER(pre_build_runs);
     ADD_COUNTER(pre_source_rows);
     ADD_COUNTER(pre_seals);

@@ -130,10 +130,214 @@ struct DiskAnnQueryNodeCopy : DiskAnnQueryGroup {
     BlockNumber nexts[DISKANN_MAX_DEGREE];
 };
 
+/* Navigation never consumes heap TIDs. Keep one fixed slot per retained
+ * block, indexed by two heaps. Expanded blocks still occupy the beam, but
+ * only unexpanded blocks compete to be the next one visited. */
+struct DiskAnnBeamNode {
+    BlockNumber id;
+    float distance;
+    int active_pos;
+    int pending_pos;
+    bool late;
+
+    bool closer(const DiskAnnBeamNode* other) const
+    {
+        return distance < other->distance || (distance == other->distance && id < other->id);
+    }
+};
+
+template <bool pending>
+struct DiskAnnBeamHeap {
+    DiskAnnBeamNode** items;
+    int count;
+
+    static int& position(DiskAnnBeamNode* node)
+    {
+        return pending ? node->pending_pos : node->active_pos;
+    }
+
+    static bool precedes(const DiskAnnBeamNode* a, const DiskAnnBeamNode* b)
+    {
+        return pending ? a->closer(b) : b->closer(a);
+    }
+
+    void put(int pos, DiskAnnBeamNode* node)
+    {
+        items[pos] = node;
+        position(node) = pos;
+    }
+
+    void siftUp(int pos, DiskAnnBeamNode* node)
+    {
+        while (pos > 0) {
+            int parent = (pos - 1) / 2;
+            if (!precedes(node, items[parent]))
+                break;
+            put(pos, items[parent]);
+            pos = parent;
+        }
+        put(pos, node);
+    }
+
+    void push(DiskAnnBeamNode* node)
+    {
+        siftUp(count++, node);
+    }
+
+    void erase(DiskAnnBeamNode* node)
+    {
+        int pos = position(node);
+        Assert(pos >= 0 && pos < count && items[pos] == node);
+        position(node) = -1;
+        DiskAnnBeamNode* last = items[--count];
+        items[count] = node; /* inactive tail is the free list, or sorted output */
+        if (pos == count)
+            return;
+        if (pos > 0 && precedes(last, items[(pos - 1) / 2])) {
+            siftUp(pos, last);
+            return;
+        }
+        while (2 * pos + 1 < count) {
+            int child = 2 * pos + 1;
+            if (child + 1 < count && precedes(items[child + 1], items[child]))
+                child++;
+            if (!precedes(items[child], last))
+                break;
+            put(pos, items[child]);
+            pos = child;
+        }
+        put(pos, last);
+    }
+};
+
+struct DiskAnnQueryBeam {
+    DiskAnnBeamHeap<false> active; /* farthest first for eviction */
+    DiskAnnBeamHeap<true> pending; /* nearest first for expansion */
+    int capacity;
+    /* AUTO POST may retain a bounded overflow of unexpanded neighbours.
+     * Entries live in the inactive tail of active.items and carry no TIDs. */
+    int spare;
+    int deferred;
+    int expanded;
+
+    void init(int limit, int extra)
+    {
+        capacity = limit;
+        spare = extra;
+        int slotsNeeded = limit + 2 * extra;
+        active.items = (DiskAnnBeamNode**)palloc(sizeof(DiskAnnBeamNode*) * slotsNeeded);
+        pending.items = (DiskAnnBeamNode**)palloc(sizeof(DiskAnnBeamNode*) * slotsNeeded);
+        DiskAnnBeamNode* slots = (DiskAnnBeamNode*)palloc(sizeof(DiskAnnBeamNode) * slotsNeeded);
+        for (int i = 0; i < slotsNeeded; i++)
+            active.items[i] = &slots[i];
+    }
+
+    void defer(const DiskAnnBeamNode& candidate)
+    {
+        if (spare == 0)
+            return;
+        DiskAnnBeamNode** tail = active.items + capacity;
+        *tail[deferred++] = candidate;
+        if (deferred == 2 * spare) {
+            std::nth_element(tail, tail + spare, tail + deferred,
+                [](const DiskAnnBeamNode* a, const DiskAnnBeamNode* b) { return a->closer(b); });
+            deferred = spare;
+        }
+    }
+
+    /* Only continue when the frontier is still changing substantially.
+     * Keep the visited set, never re-expand a block. No SQL callbacks or
+     * output rows have been published at this point. */
+    bool refine()
+    {
+        if (spare == 0 || active.count < capacity || deferred == 0)
+            return false;
+        Assert(pending.count == 0);
+        /* The visited set alone cannot detect a changing neighbourhood.
+         * Check both the whole beam (a moving boundary) and its closer
+         * half (late high-quality hits). Reuse the idle heap as scratch.
+         * These are search heuristics, not a lower bound on recall. */
+        int width = capacity;
+        int half = width / 2;
+        std::copy(active.items, active.items + width, pending.items);
+        std::nth_element(pending.items, pending.items + half, pending.items + width,
+            [](const DiskAnnBeamNode* a, const DiskAnnBeamNode* b) { return a->closer(b); });
+        int late = 0;
+        for (int i = 0; i < half; i++)
+            late += pending.items[i]->late;
+        int totalLate = late;
+        for (int i = half; i < width; i++)
+            totalLate += pending.items[i]->late;
+        if (late * 32 <= half && totalLate * 8 <= width)
+            return false;
+        /* Fourfold for moderate churn, full reserve only when over 10%
+         * of the closer half was discovered late. */
+        int growth = (late * 10 > half) ? spare : std::min(spare, 3 * width);
+        capacity += growth;
+        spare = 0; /* at most one extension per scan */
+        /* A dead node can open a slot and relax the eviction threshold.
+         * Replay only the best growth entries. Letting compaction leftovers
+         * compete against the old beam would make the outcome depend on
+         * when the overflow happened to be partitioned. */
+        DiskAnnBeamNode** tail = active.items + width;
+        if (deferred > growth) {
+            std::nth_element(tail, tail + growth, tail + deferred,
+                [](const DiskAnnBeamNode* a, const DiskAnnBeamNode* b) { return a->closer(b); });
+            deferred = growth;
+        }
+        for (int i = 0; i < deferred; i++) {
+            if ((i & 1023) == 0)
+                CHECK_FOR_INTERRUPTS();
+            DiskAnnBeamNode* next = tail[i];
+            insert(next->id, next->distance);
+        }
+        ereport(DEBUG2, (errmsg("DiskANN POST navigation expanded from %d to %d nodes (%d late improvements)",
+            width, capacity, late)));
+        return true;
+    }
+
+    void insert(BlockNumber id, float distance)
+    {
+        /* The scan's visited set has already suppressed duplicate blocks. */
+        DiskAnnBeamNode candidate = {id, distance, -1, -1, expanded > capacity / 2};
+        if (active.count == capacity) {
+            DiskAnnBeamNode* worst = active.items[0];
+            if (!candidate.closer(worst)) {
+                defer(candidate);
+                return;
+            }
+            if (worst->pending_pos >= 0) {
+                defer(*worst);
+                pending.erase(worst);
+            }
+            active.erase(worst);
+        }
+        DiskAnnBeamNode* slot = active.items[active.count];
+        *slot = candidate;
+        active.push(slot);
+        pending.push(slot);
+    }
+
+    /* Once expansion is complete, heap-sort in place to restore exactly
+     * the distance/block order expected by the POST admission callbacks. */
+    int finish()
+    {
+        Assert(pending.count == 0);
+        int retained = active.count;
+        while (active.count > 1)
+            active.erase(active.items[0]);
+        return retained;
+    }
+};
+
 struct DiskAnnQueryScanState {
     const DiskAnnFilterSpec* spec; /* borrowed until ClearFilter */
     MemoryContext context;
-    NeighborPriorityQueue navigation;
+    DiskAnnQueryBeam navigation;
+    MemoryContext navigation_context;
+    BlockNumber bitmap_blocks;
+    uint8* bitmap;
+    Datum post_scratch; /* discovery only, never retained by an admitted group */
     blockhash_hash* visited;
     DiskAnnQueryGroup* groups; /* stable payload slots, reused on eviction */
     DiskAnnQueryGroup** results;
@@ -165,7 +369,7 @@ static void DiskAnnQueryCheckMemory(DiskAnnScanOpaque so)
 
 /* Returned vectors, member identities and edges contain no page pointers. */
 static DiskAnnQueryNodeCopy DiskAnnQueryCopyNode(DiskAnnScanOpaque so, BlockNumber id, bool edges,
-    bool measure_distance = true)
+    bool measure_distance = true, Datum scratch = (Datum)0)
 {
     DiskAnnQueryNodeCopy node = {};
     node.id = id;
@@ -191,8 +395,17 @@ static DiskAnnQueryNodeCopy DiskAnnQueryCopyNode(DiskAnnScanOpaque so, BlockNumb
     Datum key = index_getattr(tuple, 1, RelationGetDescr(so->rel), &isnull);
     /* Expansion only consumes copied edges. Discovery and admission copy
      * the vector; avoid allocating and measuring it again for expansion. */
-    if (!isnull && !edges)
-        node.key = PointerGetDatum(PG_DETOAST_DATUM_COPY(key));
+    if (!isnull && !edges) {
+        if (scratch != (Datum)0 && !VARATT_IS_EXTENDED(DatumGetPointer(key)) &&
+            VARSIZE(DatumGetPointer(key)) == VARSIZE(DatumGetPointer(so->value))) {
+            Size bytes = VARSIZE(DatumGetPointer(so->value));
+            errno_t rc = memcpy_s(DatumGetPointer(scratch), bytes, DatumGetPointer(key), bytes);
+            securec_check(rc, "", "");
+            node.key = scratch;
+        } else {
+            node.key = PointerGetDatum(PG_DETOAST_DATUM_COPY(key));
+        }
+    }
     if (isnull && node.members != 0)
         ereport(ERROR, (errcode(ERRCODE_INDEX_CORRUPTED),
             errmsg("DiskANN member has a NULL vector key")));
@@ -307,18 +520,31 @@ static void DiskAnnQueryAdmit(DiskAnnScanOpaque so, DiskAnnQueryNodeCopy* node)
 static void DiskAnnQueryDiscover(DiskAnnScanOpaque so, BlockNumber id)
 {
     DiskAnnQueryScanState* state = so->queryScan;
-    bool found = false;
-    blockhash_insert(state->visited, id, &found);
-    if (found)
-        return;
-    DiskAnnQueryNodeCopy node = DiskAnnQueryCopyNode(so, id, false);
+    /* One bit per index block for dense searches. New blocks beyond the
+     * initial relation size still go through the regular visited set. */
+    if (id < state->bitmap_blocks) {
+        uint8 mask = (uint8)(1U << (id & 7));
+        uint8* bitmapByte = &state->bitmap[id >> 3];
+        if (*bitmapByte & mask)
+            return;
+        *bitmapByte |= mask;
+    } else {
+        bool found = false;
+        uint64 old_size = state->visited->size;
+        blockhash_insert(state->visited, id, &found);
+        if (old_size != state->visited->size)
+            DiskAnnQueryCheckMemory(so);
+        if (found)
+            return;
+    }
+    DiskAnnQueryNodeCopy node = DiskAnnQueryCopyNode(so, id, false, true, state->post_scratch);
     state->spec->counters->visited_nodes++;
-    Neighbor neighbour(id, node.distance);
-    neighbour.heaptidsLength = 0;
-    state->navigation.insert(neighbour);
+    if (isnan(node.distance))
+        ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("DiskANN navigation distance is NaN")));
+    state->navigation.insert(id, node.distance);
     if (state->spec->mode != ANN_FILTER_POST)
         DiskAnnQueryAdmit(so, &node); /* synchronously inside active search */
-    else if (node.key != (Datum)0)
+    else if (node.key != (Datum)0 && node.key != state->post_scratch)
         pfree(DatumGetPointer(node.key));
     DiskAnnQueryCheckMemory(so);
 }
@@ -331,26 +557,55 @@ static void DiskAnnQuerySearch(DiskAnnScanOpaque so)
     so->value = GetScanValue(so->scan); /* normalize once per scan epoch */
     if (so->normprocinfo == NULL)
         so->value = PointerGetDatum(PG_DETOAST_DATUM_COPY(so->value));
+    if (state->spec->mode == ANN_FILTER_POST) {
+        state->post_scratch = PointerGetDatum(palloc(VARSIZE(DatumGetPointer(so->value))));
+        DiskAnnQueryCheckMemory(so);
+    }
     for (size_t i = 0; i < so->frozenBlks.size(); i++)
         DiskAnnQueryDiscover(so, so->frozenBlks[i]);
-    while (state->navigation.has_unexpanded_node()) {
+    DiskAnnQueryBeam& beam = state->navigation;
+    while (beam.pending.count > 0) {
+        beam.expanded++;
         CHECK_FOR_INTERRUPTS();
-        size_t pos;
-        BlockNumber id = GetNextNeighbor(&state->navigation, &pos)->id;
-        DiskAnnQueryNodeCopy node = DiskAnnQueryCopyNode(so, id, true);
+        DiskAnnBeamNode* next = state->navigation.pending.items[0];
+        state->navigation.pending.erase(next);
+        DiskAnnQueryNodeCopy node = DiskAnnQueryCopyNode(so, next->id, true);
         if (node.dead)
-            state->navigation.remove(pos);
+            state->navigation.active.erase(next);
         if (node.key != (Datum)0)
             pfree(DatumGetPointer(node.key));
         for (int i = 0; i < node.edges; i++)
             DiskAnnQueryDiscover(so, node.nexts[i]);
+        if (beam.pending.count == 0 && beam.refine()) {
+            state->spec->counters->post_refinements++;
+            state->spec->counters->navigation_width_peak = beam.capacity;
+        }
     }
     state->searching = false;
     if (state->spec->mode == ANN_FILTER_POST) {
-        for (size_t i = 0; i < state->navigation.size(); i++) {
-            DiskAnnQueryNodeCopy node = DiskAnnQueryCopyNode(so, state->navigation[i].id, false, false);
+        pfree(DatumGetPointer(state->post_scratch));
+        state->post_scratch = (Datum)0;
+        int retained = beam.finish();
+        /* Only navigation is extended. Keep the configured result beam.
+         * Release all navigation memory before materializing heap keys. */
+        retained = Min(retained, state->spec->search_nodes);
+        BlockNumber* ids = (BlockNumber*)palloc(sizeof(BlockNumber) * Max(retained, 1));
+        for (int i = 0; i < retained; i++)
+            ids[i] = beam.active.items[i]->id;
+        DiskAnnQueryCheckMemory(so);
+        MemoryContextDelete(state->navigation_context);
+        state->navigation_context = NULL;
+        state->visited = NULL;
+        state->bitmap = NULL;
+        state->bitmap_blocks = 0;
+        beam = DiskAnnQueryBeam();
+        for (int i = 0; i < retained; i++) {
+            if ((i & 255) == 0)
+                CHECK_FOR_INTERRUPTS();
+            DiskAnnQueryNodeCopy node = DiskAnnQueryCopyNode(so, ids[i], false, false);
             DiskAnnQueryAdmit(so, &node); /* visibility/key only, no SQL qualification */
         }
+        pfree(ids);
     }
     state->done = true;
     DiskAnnQueryCheckMemory(so);
@@ -390,13 +645,41 @@ void diskann_set_query_filter(IndexScanDesc scan, const DiskAnnFilterSpec* filte
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
             errmsg("DiskANN search capacity exceeds the allocation limit")));
     Size requested = (Size)filter->search_nodes *
-        (sizeof(DiskAnnQueryGroup) + sizeof(DiskAnnQueryGroup*) + sizeof(Neighbor));
+        (sizeof(DiskAnnQueryGroup) + sizeof(DiskAnnQueryGroup*) +
+         sizeof(DiskAnnBeamNode) + 2 * sizeof(DiskAnnBeamNode*));
     if (requested > filter->memory_limit)
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
             errmsg("DiskANN filtering exceeded diskann_filter_work_mem")));
-    state->navigation._data = VectorList<Neighbor>();
-    state->navigation.reserve(filter->search_nodes);
-    state->visited = blockhash_create(context, 128, NULL);
+    /* Bound the auxiliary frontier independently of result storage. Only
+     * enable it with a bounded visited bitmap, so exploration of existing
+     * blocks cannot grow a hash table under memory pressure. */
+    int width = filter->search_nodes;
+    int extra = 0;
+    state->navigation_context = context;
+    if (filter->mode == ANN_FILTER_POST) {
+        state->navigation_context = AllocSetContextCreate(context,
+            "DiskANN POST navigation", ALLOCSET_DEFAULT_SIZES);
+        MemoryContextSwitchTo(state->navigation_context);
+        const int min_width = 512;
+        const int max_width = 32768; /* upper bound of diskann_probes */
+        const int factor = 8;
+        if (filter->adaptive_post && width >= min_width && width < max_width) {
+            BlockNumber blocks = RelationGetNumberOfBlocks(so->rel);
+            Size bitmap_bytes = ((Size)blocks + 7) / 8;
+            int reserve = Min((factor - 1) * width, max_width - width);
+            Size bytes = bitmap_bytes + (Size)2 * reserve *
+                (sizeof(DiskAnnBeamNode) + 2 * sizeof(DiskAnnBeamNode*));
+            if (blocks > (BlockNumber)(factor * width) && bytes <= filter->memory_limit / 16 &&
+                requested <= filter->memory_limit - bytes) {
+                extra = reserve;
+                state->bitmap = (uint8*)palloc0(bitmap_bytes);
+                state->bitmap_blocks = blocks;
+            }
+        }
+    }
+    state->navigation.init(width, extra);
+    state->visited = blockhash_create(state->navigation_context, 128, NULL);
+    MemoryContextSwitchTo(context);
     state->groups = (DiskAnnQueryGroup*)palloc((Size)filter->search_nodes * sizeof(*state->groups));
     state->results = (DiskAnnQueryGroup**)palloc((Size)filter->search_nodes * sizeof(*state->results));
     DiskAnnQueryCheckMemory(so);

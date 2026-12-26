@@ -2842,6 +2842,10 @@ static void ExplainNode(
                         ExplainPropertyText("Executed Mode", prepared ? mode : "NOT STARTED", es);
                         ExplainPropertyLong("Scan Epoch", (long)epoch, es);
                         ExplainPropertyLong("Search Rounds", (long)counters.search_rounds, es);
+                        if (counters.post_refinements > 0) {
+                            ExplainPropertyLong("POST Navigation Refinements", (long)counters.post_refinements, es);
+                            ExplainPropertyLong("Peak Navigation Width", (long)counters.navigation_width_peak, es);
+                        }
                         if (ann->filterMode == ANN_FILTER_PRE) {
                             ExplainPropertyLong("PRE Build Runs", (long)counters.pre_build_runs, es);
                             ExplainPropertyLong("PRE Source Rows", (long)counters.pre_source_rows, es);
@@ -2860,7 +2864,9 @@ static void ExplainNode(
                         ExplainPropertyLong("Probe Cache Hits", (long)counters.probe_cache_hits, es);
                         ExplainPropertyLong("Member Cache Hits", (long)counters.member_cache_hits, es);
                         ExplainPropertyLong("Qualified Target Rows", (long)counters.qualified_target_rows, es);
-                        ExplainPropertyText("Search End Reason", prepared ? "configured beam completed" : "not started", es);
+                        const char* reason = counters.post_refinements > 0 ?
+                            "adaptive navigation completed" : "configured beam completed";
+                        ExplainPropertyText("Search End Reason", prepared ? reason : "not started", es);
                     }
                 }
             }
