@@ -420,11 +420,17 @@ void HnswAddHeapTid(HnswElement element, ItemPointer heaptid)
 }
 
 /*
- * Allocate an element from block and offset numbers
+ * Private to disk searches. Keep the element first so pfree(element) still
+ * releases the allocation. The candidate is freed independently by the scan.
  */
-HnswElement HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno)
+struct HnswDiskSearchItem {
+    HnswElementData element;
+    HnswPairingHeapNode node;
+};
+
+static inline HnswElement HnswNewDiskElement(BlockNumber blkno, OffsetNumber offno, bool attachNode)
 {
-    HnswElement element = (HnswElement)palloc(sizeof(HnswElementData));
+    HnswElement element = (HnswElement)palloc(attachNode ? sizeof(HnswDiskSearchItem) : sizeof(HnswElementData));
     char *base = NULL;
 
     element->blkno = blkno;
@@ -438,6 +444,11 @@ HnswElement HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno)
     HnswPtrStore(base, element->value, (Pointer)NULL);
     element->fromMmap = false;
     return element;
+}
+
+HnswElement HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno)
+{
+    return HnswNewDiskElement(blkno, offno, false);
 }
 
 /*
@@ -1103,6 +1114,14 @@ static inline void HnswPrefetchNeighborTids(HnswElement element, Page page)
     element->hash = HNSW_PREFETCHED_NEIGHBORS_MAGIC;
 }
 
+void HnswPrefetchResumeNeighbors(HnswElement element, Page page)
+{
+    OffsetNumber off = element->neighborOffno;
+    if (OffsetNumberIsValid(off) && off <= PageGetMaxOffsetNumber(page) &&
+        ItemIdIsNormal(PageGetItemId(page, off)))
+        HnswPrefetchNeighborTids(element, page);
+}
+
 /*
  * Advisory buffer locations, never cached page contents or persistent pins.
  * Keep one physical index per owner and a fixed ~32 KiB table. A buffer can
@@ -1134,7 +1153,7 @@ HnswWorkerCache *HnswGetWorkerCache()
     return t_thrd.storage_cxt.hnsw_worker_cache;
 }
 
-static HnswBufferHintCache *HnswInitBufferHints(Relation index)
+HnswBufferHintCache *HnswInitBufferHints(Relation index)
 {
 #ifdef ENABLE_NEON
     return NULL;
@@ -1172,7 +1191,7 @@ static HnswBufferHintCache *HnswInitBufferHints(Relation index)
 #endif
 }
 
-static Buffer HnswReadBufferWithHint(Relation index, BlockNumber block, HnswBufferHintCache *hints)
+Buffer HnswReadBufferWithHint(Relation index, BlockNumber block, HnswBufferHintCache *hints)
 {
     if (hints == NULL || block == P_NEW) {
         return ReadBuffer(index, block);
@@ -1216,12 +1235,10 @@ static Buffer HnswReadBufferWithHint(Relation index, BlockNumber block, HnswBuff
 }
 
 /*
- * A bounded lookahead for the ordinary, unquantized vector scan.  A pin keeps
- * the page address valid, but is NOT permission to inspect its contents.  Take
- * a short shared content lock to locate the tuple and hint only its header and
- * first vector cache lines; whole-page hints cost more than they save.  Do not
- * retain a tuple pointer or any tuple contents across the unlock.  The actual
- * load below re-reads the line pointer and tuple under its own content lock.
+ * A pin stabilizes the buffer address, not the line pointers or tuples.
+ * Warm the page header and content lock after acquiring the pin.  Defer
+ * every page access, including PageGetItemId, to the single shared lock
+ * used for the distance calculation.  Only buffer numbers cross this gap.
  *
  * This is query-local pin ownership, not a page/tuple cache.  ReadBuffer's
  * ResourceOwner registration handles ERROR cleanup.  Normal and early exits
@@ -1229,18 +1246,32 @@ static Buffer HnswReadBufferWithHint(Relation index, BlockNumber block, HnswBuff
  */
 #define HNSW_ELEMENT_PREFETCH_DISTANCE 4
 
-static Buffer HnswPrefetchElementPage(Relation index, HnswElement element, HnswBufferHintCache *hints)
+static Buffer HnswPrefetchElementPage(Relation index, HnswElement element, HnswBufferHintCache *hints,
+                                      Size elementSize, Size pairSize)
 {
     Buffer buf = HnswReadBufferWithHint(index, element->blkno, hints);
-    LockBuffer(buf, BUFFER_LOCK_SHARE);
-    Page page = BufferGetPage(buf);
-    ItemId itemId = PageGetItemId(page, element->offno);
-    const char *tuple = (const char *)PageGetItem(page, itemId);
-
-    for (Size offset = 0; offset < Min((Size)ItemIdGetLength(itemId), (Size)512); offset += 64) {
-        __builtin_prefetch(tuple + offset, 0, 3);
+    if (hints != NULL && buf > 0 && buf <= NORMAL_SHARED_BUFFER_NUM) {
+        const char *page = (const char *)BufferGetPage(buf);
+        __builtin_prefetch(page, 0, 3);
+        __builtin_prefetch(BufferDescriptorGetContentLock(GetBufferDescriptor(buf - 1)), 0, 3);
+        /*
+         * The builder normally appends (element, level-zero neighbors) pairs
+         * from the end of a page.  Use that layout only to hint cache lines
+         * several candidates ahead.  No line pointer or tuple is read here.
+         * Extra levels, page splits and reuse can spoil the guess but cannot
+         * change which tuple we read under the shared content lock below.
+         */
+        if ((element->offno & 1) != 0) {
+            Size back = MAXALIGN(sizeof(HnswPageOpaqueData)) + elementSize +
+                        (element->offno / 2) * pairSize;
+            if (back <= BLCKSZ) {
+                const char *hint = page + (BLCKSZ - back);
+                for (Size pos = 0; pos < Min((Size)512, elementSize); pos += 64) {
+                    __builtin_prefetch(hint + pos, 0, 3);
+                }
+            }
+        }
     }
-    LockBuffer(buf, BUFFER_LOCK_UNLOCK);
     return buf;
 }
 
@@ -1250,9 +1281,14 @@ static void HnswLoadPrefetchedVectorElement(HnswElement element, float *distance
 {
     LockBuffer(buf, BUFFER_LOCK_SHARE);
     Page page = BufferGetPage(buf);
-    HnswElementTuple etup =
-        (HnswElementTuple)PageGetItem(page, PageGetItemId(page, element->offno));
+    ItemId itemId = PageGetItemId(page, element->offno);
+    HnswElementTuple etup = (HnswElementTuple)PageGetItem(page, itemId);
 
+    /* The tuple address and length are valid only under the content lock. */
+    Size prefix = Min((Size)ItemIdGetLength(itemId), (Size)512);
+    for (Size offset = 0; offset < prefix; offset += 64) {
+        __builtin_prefetch((const char *)etup + offset, 0, 3);
+    }
     Assert(HnswIsElementTuple(etup));
     if (maxDistance != NULL && !BlockNumberIsValid(element->neighborPage)) {
         element->version = etup->version;
@@ -1525,20 +1561,49 @@ static int CompareFurthestCandidates(const pairingheap_node *a, const pairinghea
 /*
  * Create a pairing heap node for a candidate
  */
-static HnswPairingHeapNode *CreatePairingHeapNode(HnswCandidate *c)
+static inline HnswPairingHeapNode *CreatePairingHeapNode(HnswCandidate *c, HnswElement attached = NULL)
 {
-    HnswPairingHeapNode *node = (HnswPairingHeapNode *)palloc(sizeof(HnswPairingHeapNode));
+    HnswPairingHeapNode *node = attached != NULL ? &((HnswDiskSearchItem *)attached)->node :
+        (HnswPairingHeapNode *)palloc(sizeof(HnswPairingHeapNode));
 
     node->inner = c;
     return node;
 }
 
 /*
+ * Exact set for small, unquantized disk scans. Each bit denotes a distinct
+ * (block, offset). The hash stores ALL TIDs outside the covered range, so
+ * stale catalog estimates, index growth and different layouts are harmless.
+ * Both parts belong to the scan context and survive an iterative resume.
+ */
+#define HNSW_VISITED_BITMAP_BLOCKS 4096
+static inline void HnswVisitDiskTid(tidhash_hash *tids, ItemPointer tid, bool *found)
+{
+    uint8 *bits = (uint8 *)tids->private_data;
+    if (bits != NULL) {
+        BlockNumber block = ItemPointerGetBlockNumber(tid);
+        OffsetNumber offset = ItemPointerGetOffsetNumber(tid);
+        if (block < HNSW_VISITED_BITMAP_BLOCKS && offset >= 1 && offset <= 8) {
+            uint8 mask = (uint8)(1U << (offset - 1));
+            *found = (bits[block] & mask) != 0;
+            bits[block] |= mask;
+            return;
+        }
+    }
+    tidhash_insert(tids, *tid, found);
+}
+
+/*
  * Init visited
  */
-static inline void InitVisited(char *base, VisitedHash *v, Relation index, int ef, int m, bool inserting)
+static inline void InitVisited(char *base, VisitedHash *v, Relation index, int ef, int m, bool inserting,
+                               bool useBitmap)
 {
     if (index != NULL) {
+        if (useBitmap) {
+            v->tids = tidhash_create(CurrentMemoryContext, 64, palloc0(HNSW_VISITED_BITMAP_BLOCKS));
+            return;
+        }
         uint32 initialSize = (uint32)ef * m * 2;
         /*
          * A high ef or graph degree can vastly over-size the visited set for
@@ -1569,7 +1634,7 @@ static inline void AddToVisited(char *base, VisitedHash *v, HnswCandidate *hc, R
         ItemPointerData indextid;
 
         ItemPointerSet(&indextid, element->blkno, element->offno);
-        tidhash_insert(v->tids, indextid, found);
+        HnswVisitDiskTid(v->tids, &indextid, found);
     } else if (base != NULL) {
         offsethash_insert(v->offsets, HnswPtrOffset(hc->element), found);
     } else {
@@ -1625,8 +1690,8 @@ HnswLoadUnvisitedFromMemory(char *base, HnswElement element, HnswElement *unvisi
 /*
  * Load unvisited neighbors from disk
  */
-void HnswLoadUnvisitedFromDisk(HnswElement element, HnswElement *unvisited, int *unvisitedLength,
-                          VisitedHash *v, Relation index, int m, int lm, int lc)
+static void HnswLoadDiskNeighbors(HnswElement element, HnswElement *unvisited, int *unvisitedLength,
+                                  VisitedHash *v, Relation index, int m, int lm, int lc, bool attachNode)
 {
     Buffer buf;
     Page page;
@@ -1669,13 +1734,19 @@ void HnswLoadUnvisitedFromDisk(HnswElement element, HnswElement *unvisited, int 
             break;
         }
 
-        tidhash_insert(v->tids, *indextid, &found);
+        HnswVisitDiskTid(v->tids, indextid, &found);
 
         if (!found) {
-            unvisited[(*unvisitedLength)++] = HnswInitElementFromBlock(ItemPointerGetBlockNumber(indextid),
-                                                                       ItemPointerGetOffsetNumber(indextid));
+            unvisited[(*unvisitedLength)++] = HnswNewDiskElement(ItemPointerGetBlockNumber(indextid),
+                                                                  ItemPointerGetOffsetNumber(indextid), attachNode);
         }
     }
+}
+
+void HnswLoadUnvisitedFromDisk(HnswElement element, HnswElement *unvisited, int *unvisitedLength,
+                               VisitedHash *v, Relation index, int m, int lm, int lc)
+{
+    HnswLoadDiskNeighbors(element, unvisited, unvisitedLength, v, index, m, lm, lc, false);
 }
 
 bool HnswRbqNeedReorder(bool enableRabitQ, RabitqQueryParams *rbqParams, int lc)
@@ -1743,6 +1814,9 @@ List *HnswSearchLayer(char *base, Datum q, List *ep, int ef, int lc, Relation in
                             procinfo->fn_oid == IP_FUNC_OID && DatumGetPointer(q) != NULL &&
                             ((Vector *)DatumGetPointer(q))->dim >= 256;
     HnswBufferHintCache *bufferHints = prefetchElements ? HnswInitBufferHints(index) : NULL;
+    Size elementSize = prefetchElements ?
+        HNSW_ELEMENT_TUPLE_SIZE(VECTOR_SIZE(((Vector *)DatumGetPointer(q))->dim)) : 0;
+    Size pairSize = elementSize + HNSW_NEIGHBOR_TUPLE_SIZE(0, m);
     /*
      * Iterative scans traditionally materialize every discarded element so
      * it is ready if the executor later asks for another batch.  Most
@@ -1755,13 +1829,20 @@ List *HnswSearchLayer(char *base, Datum q, List *ep, int ef, int lc, Relation in
     bool lazyDiscarded = discarded != NULL && index != NULL && !enablePQ && !enableRabitQ &&
                          !enableLsg && !CanUseMmap(index);
 
+    /* Only fresh disk elements use the spare space in a 256-byte AllocSet
+     * chunk. Entry points, including resumed candidates, get a separate node. */
+    const bool attachNode = prefetchElements && lazyDiscarded &&
+                            sizeof(HnswElementData) > 128 && sizeof(HnswDiskSearchItem) <= 256;
+
     if (v == NULL) {
         v = &vh;
         initVisited = true;
     }
 
     if (initVisited) {
-        InitVisited(base, v, index, ef, m, inserting);
+        bool useBitmap = prefetchElements && lc == 0 && ef >= 32 && index->rd_rel->relpages > 0 &&
+                         index->rd_rel->relpages <= HNSW_VISITED_BITMAP_BLOCKS;
+        InitVisited(base, v, index, ef, m, inserting, useBitmap);
 
         if (discarded != NULL) {
             *discarded = pairingheap_allocate(CompareNearestDiscardedCandidates, NULL);
@@ -1818,10 +1899,11 @@ List *HnswSearchLayer(char *base, Datum q, List *ep, int ef, int lc, Relation in
             HnswLoadUnvisitedFromMemory(base, cElement, unvisited, &unvisitedLength, v,
                                         lc, neighborhoodData, neighborhoodSize);
         } else {
-            if (tryMmap) {
+            /* A bitmap scan must keep the same visited representation across resumes. */
+            if (tryMmap && !attachNode && v->tids->private_data == NULL) {
                 HnswLoadUnvisitedFromMmap(cElement, unvisited, &unvisitedLength, v, index, m, lm, lc);
             } else {
-                HnswLoadUnvisitedFromDisk(cElement, unvisited, &unvisitedLength, v, index, m, lm, lc);
+                HnswLoadDiskNeighbors(cElement, unvisited, &unvisitedLength, v, index, m, lm, lc, attachNode);
             }
         }
 
@@ -1835,7 +1917,8 @@ List *HnswSearchLayer(char *base, Datum q, List *ep, int ef, int lc, Relation in
         };
         if (prefetchElements) {
             for (int i = 0; i < Min(unvisitedLength, HNSW_ELEMENT_PREFETCH_DISTANCE); i++) {
-                prefetchedBuffers[i] = HnswPrefetchElementPage(index, unvisited[i], bufferHints);
+                prefetchedBuffers[i] = HnswPrefetchElementPage(index, unvisited[i],
+                                                                bufferHints, elementSize, pairSize);
             }
         }
 
@@ -1868,7 +1951,8 @@ List *HnswSearchLayer(char *base, Datum q, List *ep, int ef, int lc, Relation in
                     vacuumVisibility = true;
                     int next = i + HNSW_ELEMENT_PREFETCH_DISTANCE;
                     if (next < unvisitedLength) {
-                        prefetchedBuffers[slot] = HnswPrefetchElementPage(index, unvisited[next], bufferHints);
+                        prefetchedBuffers[slot] = HnswPrefetchElementPage(index, unvisited[next],
+                                                                           bufferHints, elementSize, pairSize);
                     }
                 } else if (tryMmap) {
                     vacuumVisibility = MmapLoadElement(eElement, &eDistance, &q, index, procinfo, collation, inserting,
@@ -1901,7 +1985,7 @@ List *HnswSearchLayer(char *base, Datum q, List *ep, int ef, int lc, Relation in
                 HnswPtrStore(base, e->element, eElement);
                 e->distance = eDistance;
 
-                node = CreatePairingHeapNode(e);
+                node = CreatePairingHeapNode(e, attachNode ? eElement : NULL);
                 pairingheap_add(C, &node->c_node);
                 pairingheap_add(W, &node->w_node);
                 candidateNum++;
@@ -1916,12 +2000,13 @@ List *HnswSearchLayer(char *base, Datum q, List *ep, int ef, int lc, Relation in
 
                     /* No need to decrement wlen */
                     if (wlen > ef) {
-                        HnswCandidate *d = HnswGetPairingHeapCandidate(w_node, pairingheap_remove_first(W));
+                        pairingheap_node *evicted = pairingheap_remove_first(W);
                         candidateNum--;
 
                         if (discarded != NULL) {
-                            node = CreatePairingHeapNode(d);
-                            pairingheap_add(*discarded, &node->w_node);
+                            /* W no longer owns this link. pairingheap_add resets its links;
+                             * the candidate may still be in C through a different c_node. */
+                            pairingheap_add(*discarded, evicted);
                         }
                     }
                 }
@@ -1934,7 +2019,7 @@ List *HnswSearchLayer(char *base, Datum q, List *ep, int ef, int lc, Relation in
                     HnswPtrStore(base, e->element, eElement);
                     e->distance = eDistance;
 
-                    node = CreatePairingHeapNode(e);
+                    node = CreatePairingHeapNode(e, attachNode ? eElement : NULL);
                     pairingheap_add(*discarded, &node->w_node);
                 }
             }

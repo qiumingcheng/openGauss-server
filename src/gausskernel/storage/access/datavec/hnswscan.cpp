@@ -31,7 +31,11 @@
 #include "pgstat.h"
 #include "storage/buf/bufmgr.h"
 #include "storage/lmgr.h"
+#include "miscadmin.h"
 #include "utils/memutils.h"
+
+extern bool HybridTidMaskEnabled(IndexScanDesc scan);
+extern bool HybridTidMaskMayMatch(IndexScanDesc scan, ItemPointer tid);
 
 /*
  * Algorithm 5 from paper
@@ -116,7 +120,13 @@ static List *GetScanItems(IndexScanDesc scan, Datum q)
 /*
  * Resume scan at ground level with discarded candidates
  */
-static bool MaterializeDiscardedElement(IndexScanDesc scan, HnswCandidate *candidate)
+struct HnswBufferHintCache;
+extern HnswBufferHintCache *HnswInitBufferHints(Relation index);
+extern Buffer HnswReadBufferWithHint(Relation index, BlockNumber block, HnswBufferHintCache *hints);
+extern void HnswPrefetchResumeNeighbors(HnswElement element, Page page);
+
+static bool MaterializeDiscardedElement(IndexScanDesc scan, HnswCandidate *candidate,
+                                         HnswBufferHintCache *hints)
 {
     char *base = NULL;
     HnswElement element = (HnswElement)HnswPtrAccess(base, candidate->element);
@@ -127,7 +137,8 @@ static bool MaterializeDiscardedElement(IndexScanDesc scan, HnswCandidate *candi
         return true;
     }
 
-    Buffer buf = ReadBuffer(scan->indexRelation, element->blkno);
+    Buffer buf = hints == NULL ? ReadBuffer(scan->indexRelation, element->blkno) :
+                                 HnswReadBufferWithHint(scan->indexRelation, element->blkno, hints);
     LockBuffer(buf, BUFFER_LOCK_SHARE);
     Page page = BufferGetPage(buf);
     HnswElementTuple etup = (HnswElementTuple)PageGetItem(page, PageGetItemId(page, element->offno));
@@ -142,18 +153,22 @@ static bool MaterializeDiscardedElement(IndexScanDesc scan, HnswCandidate *candi
     }
 
     HnswLoadElementFromTuple(element, etup, true, false, (Datum)0);
+    /* A resumed seed is likely to be expanded immediately. As in the initial
+     * search, copy the same-page adjacency while the shared lock is held. */
+    if (hints != NULL && element->neighborPage == element->blkno && HnswPtrIsNull(base, element->neighbors))
+        HnswPrefetchResumeNeighbors(element, page);
     UnlockReleaseBuffer(buf);
     return true;
 }
 
-static HnswCandidate *PopMaterializedDiscarded(IndexScanDesc scan)
+static HnswCandidate *PopMaterializedDiscarded(IndexScanDesc scan, HnswBufferHintCache *hints = NULL)
 {
     HnswScanOpaque so = (HnswScanOpaque)scan->opaque;
 
     while (!pairingheap_is_empty(so->discarded)) {
         HnswCandidate *candidate = HnswGetPairingHeapCandidate(
             w_node, pairingheap_remove_first(so->discarded));
-        if (MaterializeDiscardedElement(scan, candidate)) {
+        if (MaterializeDiscardedElement(scan, candidate, hints)) {
             return candidate;
         }
     }
@@ -173,9 +188,14 @@ static List *ResumeScanItems(IndexScanDesc scan)
         return NIL;
     }
 
-    /* Get next batch of candidates */
+    /* Get next batch of candidates. Do not make extra copies when the
+     * max-scan-tuples path only drains the queue without graph expansion. */
+    HnswBufferHintCache *hints = NULL;
+    if (HybridTidMaskEnabled(scan) && !so->enablePQ && !so->enableRabitQ &&
+        !HnswGetEnableLsg(index) && !CanUseMmap(index))
+        hints = HnswInitBufferHints(index);
     for (int i = 0; i < batchSize; i++) {
-        HnswCandidate *hc = PopMaterializedDiscarded(scan);
+        HnswCandidate *hc = PopMaterializedDiscarded(scan, hints);
         if (hc == NULL)
             break;
         ep = lappend(ep, hc);
@@ -556,6 +576,8 @@ bool hnswgettuple_internal(IndexScanDesc scan, ScanDirection dir)
 
     }
 
+    const bool maskEnabled = HybridTidMaskEnabled(scan);
+    unsigned skipped = 0;
     for (;;) {
         char *base = NULL;
         HnswCandidate *hc;
@@ -628,6 +650,18 @@ bool hnswgettuple_internal(IndexScanDesc scan, ScanDirection dir)
             }
 
             so->previousDistance = hc->distance;
+        }
+
+        /*
+         * Mask only outgoing heap TIDs. Rejected vertices may still connect
+         * valid neighbors, and strict order must observe their distances.
+         * Check each member of a duplicate vector separately. The executor
+         * still checks heap visibility and all predicates on every survivor.
+         */
+        if (maskEnabled && !HybridTidMaskMayMatch(scan, heaptid)) {
+            if ((++skipped & 127U) == 0)
+                CHECK_FOR_INTERRUPTS();
+            continue;
         }
 
         MemoryContextSwitchTo(oldCtx);

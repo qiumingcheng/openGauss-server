@@ -22,6 +22,7 @@
  */
 
 #include "postgres.h"
+#include "miscadmin.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "access/xlog.h"
@@ -38,6 +39,9 @@
 #include "access/datavec/varblock.h"
 #include "storage/buf/bufmgr.h"
 #include "storage/buf/bufpage.h"
+
+extern bool HybridTidMaskEnabled(IndexScanDesc scan);
+extern bool HybridTidMaskMayMatch(IndexScanDesc scan, ItemPointer tid);
 
 const uint32 DEFAULT_EXPAND_TIME = 8;
 const float BM25_DEFAULT_OFFSET = 0.5f;
@@ -306,10 +310,18 @@ private:
     size_t scoreHashCapacity;
 };
 
+/* The cursor borrows this view for one synchronous DAAT/TAAT pass. A
+ * posting added after the metapage read may exceed this pass's mask. */
+struct BM25PostingWindow {
+    const unsigned char *excluded;
+    uint32 limit;
+};
+
 static inline bool BM25IsDocFiltered(const unsigned char *docIdfilter, uint32 docId)
 {
-    return docIdfilter &&
-        ((docIdfilter[docId / BM25_DOCID_MASK_BITS_PER_BYTE] >> (docId % BM25_DOCID_MASK_BITS_PER_BYTE)) & 1u);
+    const BM25PostingWindow *window = (const BM25PostingWindow *)docIdfilter;
+    return window != NULL && (docId >= window->limit ||
+        ((window->excluded[docId / BM25_DOCID_MASK_BITS_PER_BYTE] >> (docId % BM25_DOCID_MASK_BITS_PER_BYTE)) & 1u));
 }
 
 static bool BM25NextFromVarBlock(BM25ScanCursor *cursor)
@@ -581,7 +593,7 @@ static FORCE_INLINE int CompareQueryTokenFunc(const void *left, const void *righ
 }
 
 static void SearchDaatMaxscore(Relation index, BM25QueryTokensInfo &queryTokenInfo, MaxMinHeap& heap,
-    uint32 maxDocId, BM25Scorer& scorer, unsigned char* docIdMask)
+    uint32 maxDocId, BM25Scorer& scorer, unsigned char* docIdMask, bool prefiltered)
 {
     BM25QueryToken *queryTokens = queryTokenInfo.queryTokens;
     uint32 querySize = queryTokenInfo.size;
@@ -605,8 +617,10 @@ static void SearchDaatMaxscore(Relation index, BM25QueryTokensInfo &queryTokenIn
         }
     }
 
+    /* A filtered top-K reaches different thresholds. Score all retained
+     * terms in the original order instead of trusting historical bounds. */
     size_t firstNeIdx = cursors.size();
-    while (firstNeIdx != 0 && upperBounds[firstNeIdx - 1] <= threshold) {
+    while (!prefiltered && firstNeIdx != 0 && upperBounds[firstNeIdx - 1] <= threshold) {
         --firstNeIdx;
         if (firstNeIdx == 0) {
             CloseCursors(cursors);
@@ -659,7 +673,7 @@ static void SearchDaatMaxscore(Relation index, BM25QueryTokensInfo &queryTokenIn
         if (currCandScore > threshold) {
             heap.push(currCandDocId, currCandScore);
             threshold = heap.full() ? heap.top().val : 0;
-            while (firstNeIdx != 0 && upperBounds[firstNeIdx - 1] <= threshold) {
+            while (!prefiltered && firstNeIdx != 0 && upperBounds[firstNeIdx - 1] <= threshold) {
                 --firstNeIdx;
                 if (firstNeIdx == 0) {
                     CloseCursors(cursors);
@@ -687,14 +701,76 @@ static FORCE_INLINE int CompareBM25ScanDataByScore(const void *left, const void 
     return rightRes->score - leftRes->score > 0 ? 1 : -1;
 }
 
-static void DocIdsGetHeapCtids(Relation index, BM25EntryPages &entryPages, BM25ScanOpaque so, uint32 indexVersion)
+/*
+ * A heap drain already yields descending scores. For a dense batch in a
+ * small index, form the exact docId order in linear time. Use one-based
+ * ranks so zero means "absent". Do not trust catalog estimates or assume
+ * that document ids are unique. Scratch space is capped at 128 KiB.
+ */
+static uint16 *BM25BatchDocOrder(BM25ScanOpaque so, bool *strictRank)
+{
+    const uint32 n = so->candNums;
+    if (n < 64 || n > 65535)
+        return NULL;
+
+    uint32 maxId = 0;
+    *strictRank = true;
+    for (uint32 i = 0; i < n; i++) {
+        maxId = Max(maxId, so->candDocs[i].docId);
+        if (i > 0 && !(so->candDocs[i - 1].score > so->candDocs[i].score))
+            *strictRank = false;
+    }
+    if (maxId >= 65536 || maxId >= 128 * n)
+        return NULL;
+
+    uint16 *ranks = (uint16 *)palloc0((maxId + 1) * sizeof(uint16));
+    for (uint32 i = 0; i < n; i++) {
+        const uint32 id = so->candDocs[i].docId;
+        if (ranks[id] != 0) {
+            pfree(ranks);
+            return NULL;
+        }
+        ranks[id] = (uint16)(i + 1);
+    }
+    /* Compact in place: out never overtakes id. */
+    uint32 out = 0;
+    for (uint32 id = 0; id <= maxId; id++) {
+        if (ranks[id] != 0)
+            ranks[out++] = (uint16)(ranks[id] - 1);
+    }
+    Assert(out == n);
+    return ranks;
+}
+
+static void DocIdsGetHeapCtids(Relation index, BM25EntryPages &entryPages, BM25ScanOpaque so, uint32 indexVersion,
+    bool batchByPage)
 {
     Buffer buf;
-    Page page;
     uint32 curBlkno;
-    uint32 curdDocId;
     const Size docAreaOff = BM25PageDocumentAreaOffset(indexVersion);
-    qsort(so->candDocs, (size_t)so->candNums, sizeof(BM25ScanData), CompareBM25ScanDataByDocId);
+    bool strictRank = false;
+    uint16 *order = batchByPage ? BM25BatchDocOrder(so, &strictRank) : NULL;
+    if (order == NULL) {
+        qsort(so->candDocs, (size_t)so->candNums, sizeof(BM25ScanData), CompareBM25ScanDataByDocId);
+    } else if (!strictRank) {
+        /* Preserve the original score sort's exact input even for ties. */
+        for (uint32 j = 0; j < so->candNums; j++) {
+            if (order[j] == j)
+                continue;
+            BM25ScanData saved = so->candDocs[j];
+            uint32 dst = j;
+            while (order[dst] != j) {
+                const uint32 src = order[dst];
+                so->candDocs[dst] = so->candDocs[src];
+                order[dst] = (uint16)dst;
+                dst = src;
+            }
+            so->candDocs[dst] = saved;
+            order[dst] = (uint16)dst;
+        }
+        pfree(order);
+        order = NULL;
+    }
 
     /* doc meta page */
     buf = ReadBuffer(index, entryPages.documentMetaPage);
@@ -703,34 +779,92 @@ static void DocIdsGetHeapCtids(Relation index, BM25EntryPages &entryPages, BM25S
     curBlkno = docMetaPage->docBlknoTable;
     UnlockReleaseBuffer(buf);
 
-    for (uint32 i = 0; i < so->candNums; ++i) {
-        curdDocId = so->candDocs[i].docId;
-        if (curdDocId == BM25_INVALID_DOC_ID) {
+    /* Candidates are ordered by docId. Resolve each document page once
+     * per run and copy only its live TIDs under the shared content lock.
+     * Drop the pin before the next directory lookup or any heap access. */
+    uint32 i = 0;
+    while (i < so->candNums) {
+        const uint32 firstId = so->candDocs[order != NULL ? order[i] : i].docId;
+        if (firstId == BM25_INVALID_DOC_ID) {
+            ++i;
             continue;
         }
 
-        BlockNumber docBlkno = SeekBlocknoForDoc(index, curdDocId, curBlkno);
-        uint16 offset = curdDocId % BM25_DOCUMENT_MAX_COUNT_IN_PAGE;
+        const uint32 pageIndex = firstId / BM25_DOCUMENT_MAX_COUNT_IN_PAGE;
+        BlockNumber docBlkno = SeekBlocknoForDoc(index, firstId, curBlkno);
         Assert(BlockNumberIsValid(docBlkno));
         buf = ReadBuffer(index, docBlkno);
         LockBuffer(buf, BUFFER_LOCK_SHARE);
-        page = BufferGetPage(buf);
-
-        BM25DocumentItem *docItem =
-            (BM25DocumentItem*)((char *)page + docAreaOff + offset * BM25_DOCUMENT_ITEM_SIZE);
-        if (!docItem->isActived) {
-            so->candDocs[i].docId = BM25_INVALID_DOC_ID;
-            UnlockReleaseBuffer(buf);
-            continue;
-        }
-        so->candDocs[i].heapCtid = docItem->ctid.t_tid;
+        const char *docArea = (const char *)BufferGetPage(buf) + docAreaOff;
+        do {
+            BM25ScanData &candidate = so->candDocs[order != NULL ? order[i] : i];
+            ++i;
+            const uint32 offset = candidate.docId % BM25_DOCUMENT_MAX_COUNT_IN_PAGE;
+            const BM25DocumentItem *docItem = (const BM25DocumentItem *)(docArea + offset * BM25_DOCUMENT_ITEM_SIZE);
+            if (docItem->isActived) {
+                candidate.heapCtid = docItem->ctid.t_tid;
+            } else {
+                candidate.docId = BM25_INVALID_DOC_ID;
+            }
+        } while (batchByPage && i < so->candNums &&
+            so->candDocs[order != NULL ? order[i] : i].docId != BM25_INVALID_DOC_ID &&
+            so->candDocs[order != NULL ? order[i] : i].docId / BM25_DOCUMENT_MAX_COUNT_IN_PAGE == pageIndex);
         UnlockReleaseBuffer(buf);
     }
-    qsort(so->candDocs, (size_t)so->candNums, sizeof(BM25ScanData), CompareBM25ScanDataByScore);
+    if (order != NULL) {
+        /* Strict scores: TID lookups did not disturb the original rank. */
+        pfree(order);
+    } else {
+        qsort(so->candDocs, (size_t)so->candNums, sizeof(BM25ScanData), CompareBM25ScanDataByScore);
+    }
+}
+
+/* Translate the statement's conservative heap-TID mask to the existing
+ * posting exclusion bitmap once, before selecting candidates. Follow the
+ * same document-page chain as MarkDeleteDocuments. No page pointers or
+ * pins survive a page, and no heap/index callbacks run under its lock. */
+static void BM25ExcludeNonmatchingDocs(IndexScanDesc scan, const BM25MetaPageData &meta, BM25ScanOpaque so)
+{
+    Relation index = scan->indexRelation;
+    Buffer buf = ReadBuffer(index, meta.entryPageList.documentMetaPage);
+    LockBuffer(buf, BUFFER_LOCK_SHARE);
+    const BM25DocumentMetaPageData docs = *BM25PageGetDocMeta(BufferGetPage(buf));
+    UnlockReleaseBuffer(buf);
+
+    const uint32 limit = Min(docs.docCapacity, meta.nextDocId);
+    const Size docAreaOff = BM25PageDocumentAreaOffset(meta.version);
+    BlockNumber block = docs.startDocPage;
+    ItemPointerData tids[BM25_DOCUMENT_MAX_COUNT_IN_PAGE];
+    for (uint32 first = 0; first < limit && BlockNumberIsValid(block);) {
+        CHECK_FOR_INTERRUPTS();
+        const uint32 count = Min(limit - first, (uint32)BM25_DOCUMENT_MAX_COUNT_IN_PAGE);
+        buf = ReadBuffer(index, block);
+        LockBuffer(buf, BUFFER_LOCK_SHARE);
+        Page page = BufferGetPage(buf);
+        const char *area = (const char *)page + docAreaOff;
+        for (uint32 i = 0; i < count; ++i) {
+            const BM25DocumentItem *item = (const BM25DocumentItem *)(area + i * BM25_DOCUMENT_ITEM_SIZE);
+            /* Unknown, reused or inactive slots stay on the ordinary path. */
+            if (item->isActived && item->docId == first + i)
+                tids[i] = item->ctid.t_tid;
+            else
+                ItemPointerSetInvalid(&tids[i]);
+        }
+        block = BM25PageGetOpaque(page)->nextblkno;
+        UnlockReleaseBuffer(buf);
+
+        for (uint32 i = 0; i < count; ++i) {
+            if (ItemPointerIsValid(&tids[i]) && !HybridTidMaskMayMatch(scan, &tids[i])) {
+                uint32 id = first + i;
+                so->docIdMask[id / BM25_DOCID_MASK_BITS_PER_BYTE] |= 1u << (id % BM25_DOCID_MASK_BITS_PER_BYTE);
+            }
+        }
+        first += count;
+    }
 }
 
 static void BM25IndexScan(Relation index, BM25QueryTokensInfo &queryTokenInfo, uint32 docNums,
-    float avgdl, BM25ScanOpaque so)
+    float avgdl, BM25ScanOpaque so, bool prefiltered)
 {
     if (queryTokenInfo.size == 0) {
         return;
@@ -740,10 +874,11 @@ static void BM25IndexScan(Relation index, BM25QueryTokensInfo &queryTokenInfo, u
     size_t capacity = so->expectedCandNums == 0 ? docNums : so->expectedCandNums;
     MaxMinHeap heap;
     heap.InitHeap(capacity);
+    BM25PostingWindow window = {so->docIdMask, docNums};
     if (so->expectedCandNums == 0) {
-        SearchTaat(index, queryTokenInfo, heap, docNums, scorer, so->docIdMask);
+        SearchTaat(index, queryTokenInfo, heap, docNums, scorer, (unsigned char *)&window);
     } else {
-        SearchDaatMaxscore(index, queryTokenInfo, heap, docNums, scorer, so->docIdMask);
+        SearchDaatMaxscore(index, queryTokenInfo, heap, docNums, scorer, (unsigned char *)&window, prefiltered);
     }
 
     uint32 docId;
@@ -867,6 +1002,13 @@ void bm25rescan_internal(IndexScanDesc scan, ScanKey keys, int nkeys, ScanKey or
 {
     BM25ScanOpaque so = (BM25ScanOpaque)scan->opaque;
     so->cursor = 0;
+    if (so->candDocs != NULL || so->expandedTimes != 0) {
+        pfree_ext(so->candDocs);
+        so->candNums = 0;
+        so->expandedTimes = 0;
+        so->expectedCandNums = u_sess->attr.attr_sql.enable_bm25_taat ? 0 : u_sess->attr.attr_sql.bm25_topk;
+        MemSet(so->docIdMask, 0, so->docIdMaskSize);
+    }
 
     if (keys && scan->numberOfKeys > 0) {
         errno_t rc = memmove_s(scan->keyData, scan->numberOfKeys * sizeof(ScanKeyData),
@@ -934,15 +1076,22 @@ bool bm25gettuple_internal(IndexScanDesc scan, ScanDirection dir)
      */
     Assert(ScanDirectionIsForward(dir));
 
-    BM25MetaPageData meta;
-    BM25GetMetaPageInfo(scan->indexRelation, &meta);
     BM25ScanOpaque so = (BM25ScanOpaque)scan->opaque;
-    if (meta.documentCount == 0) {
-        return false;
+    /* Hybrid RRF has already copied this batch's TIDs. IndexScan checks
+     * each tuple against the scan snapshot. Statistics are needed again
+     * on first fetch, rescan or expansion, never for an interior TID. */
+    const bool rankOnlyMvcc = so->skipScoreKeys && scan->xs_snapshot != NULL &&
+        scan->xs_snapshot->satisfies == SNAPSHOT_MVCC;
+    const bool insideBatch = rankOnlyMvcc && so->cursor > 0 && so->cursor < so->candNums;
+    BM25MetaPageData meta;
+    if (!insideBatch) {
+        BM25GetMetaPageInfo(scan->indexRelation, &meta);
+        if (meta.documentCount == 0) {
+            return false;
+        }
     }
 
-    bool needSearch = CheckIfNeedExpandSearch(so);
-    if (needSearch) {
+    if (!insideBatch && CheckIfNeedExpandSearch(so)) {
         ArrayType *arr = NULL;
         if (scan->orderByData != NULL && !(scan->orderByData[0].sk_flags & SK_ISNULL)) {
             arr = DatumGetArrayTypeP(scan->orderByData[0].sk_argument);
@@ -958,9 +1107,20 @@ bool bm25gettuple_internal(IndexScanDesc scan, ScanDirection dir)
             return false;
         }
 
+        /* Allow for index growth since beginscan, retaining previous exclusions. */
+        const uint32 bytes = meta.nextDocId / BM25_DOCID_MASK_BITS_PER_BYTE + 1;
+        if (bytes > so->docIdMaskSize) {
+            so->docIdMask = (unsigned char *)repalloc(so->docIdMask, bytes);
+            MemSet(so->docIdMask + so->docIdMaskSize, 0, bytes - so->docIdMaskSize);
+            so->docIdMaskSize = bytes;
+        }
+        const bool prefiltered = rankOnlyMvcc && HybridTidMaskEnabled(scan);
+        if (prefiltered && so->expandedTimes == 0)
+            BM25ExcludeNonmatchingDocs(scan, meta, so);
+
         float avgdl = (meta.tokenCount * 1.0) / meta.documentCount;
-        BM25IndexScan(scan->indexRelation, queryTokenInfo, meta.nextDocId, avgdl, so);
-        DocIdsGetHeapCtids(scan->indexRelation, meta.entryPageList, so, meta.version);
+        BM25IndexScan(scan->indexRelation, queryTokenInfo, meta.nextDocId, avgdl, so, prefiltered);
+        DocIdsGetHeapCtids(scan->indexRelation, meta.entryPageList, so, meta.version, rankOnlyMvcc);
         /* RRF needs the ordered TIDs, not the text-keyed raw-score lookup.
          * The normal IndexScan still fetches each tuple under its snapshot;
          * candidate expansion and MVCC visibility are not bypassed here. */

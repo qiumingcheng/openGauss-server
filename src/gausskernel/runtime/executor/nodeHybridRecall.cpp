@@ -29,7 +29,12 @@
 #include "access/datavec/bm25.h"
 #include "access/relscan.h"
 #include "access/tableam.h"
+#include "access/genam.h"
 #include "catalog/pg_am.h"
+#include "catalog/pg_opfamily.h"
+#include "utils/relcache.h"
+#include "storage/buf/bufmgr.h"
+#include "catalog/pg_operator.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
 #include "executor/exec/localStreamPoll.h"
@@ -40,6 +45,8 @@
 #include "nodes/execnodes.h"
 #include "nodes/nodeFuncs.h"
 #include "utils/datum.h"
+#include "utils/fmgroids.h"
+#include "utils/snapshot.h"
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -279,15 +286,66 @@ static bool hybrid_rank_only_projection(List* targetlist, bool branch)
     return !branch || null_score;
 }
 
+/* Check both the built-in operator and its resolved implementation. No
+ * expression evaluation or unwrapping of casts, Params or function calls. */
+static bool hybrid_plain_integer_comparison(const OpExpr* op, Oid type)
+{
+    static const struct {
+        Oid type;
+        Oid opno;
+        Oid func;
+    } allowed[] = {
+        {INT2OID, INT2EQOID, F_INT2EQ}, {INT2OID, INT2NEOID, F_INT2NE},
+        {INT2OID, INT2LTOID, F_INT2LT}, {INT2OID, INT2LEOID, F_INT2LE},
+        {INT2OID, INT2GTOID, F_INT2GT}, {INT2OID, INT2GEOID, F_INT2GE},
+        {INT4OID, INT4EQOID, F_INT4EQ}, {INT4OID, INT4NEOID, F_INT4NE},
+        {INT4OID, INT4LTOID, F_INT4LT}, {INT4OID, INT4LEOID, F_INT4LE},
+        {INT4OID, INT4GTOID, F_INT4GT}, {INT4OID, INT4GEOID, F_INT4GE},
+        {INT8OID, INT8EQOID, F_INT8EQ}, {INT8OID, INT8NEOID, F_INT8NE},
+        {INT8OID, INT8LTOID, F_INT8LT}, {INT8OID, INT8LEOID, F_INT8LE},
+        {INT8OID, INT8GTOID, F_INT8GT}, {INT8OID, INT8GEOID, F_INT8GE}
+    };
+    for (const auto& entry : allowed) {
+        if (type == entry.type && op->opno == entry.opno && op->opfuncid == entry.func)
+            return true;
+    }
+    return false;
+}
+
+/* The scan still has base-table Vars. hybrid_map_planner_vars has already
+ * mapped the fusion recheck to the branch slot, whose column 2 is the score.
+ * Check each list independently and leave both filters in place. */
+static bool hybrid_rank_only_integer_quals(List* quals, Index varno)
+{
+    ListCell* lc = NULL;
+    foreach (lc, quals) {
+        OpExpr* op = (OpExpr*)lfirst(lc);
+        if (op == NULL || !IsA(op, OpExpr) || op->opresulttype != BOOLOID || op->opretset ||
+            list_length(op->args) != 2)
+            return false;
+        Node* a = (Node*)linitial(op->args);
+        Node* b = (Node*)lsecond(op->args);
+        if (a == NULL || b == NULL)
+            return false;
+        Var* var = (Var*)(IsA(a, Var) ? a : b);
+        Const* value = (Const*)(IsA(a, Var) ? b : a);
+        if (!IsA(var, Var) || !IsA(value, Const) || value->constisnull || value->consttype != var->vartype ||
+            var->varlevelsup != 0 || var->varno != varno || var->varattno <= 0 ||
+            (varno == OUTER_VAR && var->varattno == 2) || !hybrid_plain_integer_comparison(op, var->vartype))
+            return false;
+    }
+    return true;
+}
+
 /*
  * A scan-local opt-in, not a session GUC: ordinary BM25 scans must still
  * populate the raw-score table for projections, filters and other consumers.
- * Only accept the direct, unfiltered, planner-generated rank-only text branch.
+ * Only the leader can prove a filtered plan safe at both scan and fusion.
  * Partition/bucket scans and arbitrary expressions retain the original path.
  * A fresh descriptor defaults to false; every execution repeats this proof
  * in the owning session, and a rescan of this same plan retains the proof.
  */
-static void hybrid_enable_rank_only_bm25_branch(PlanState* limit_state)
+static void hybrid_enable_rank_only_bm25_branch(PlanState* limit_state, bool integerFilter = false)
 {
     if (limit_state == NULL || !IsA(limit_state, LimitState) || limit_state->righttree != NULL)
         return;
@@ -306,7 +364,8 @@ static void hybrid_enable_rank_only_bm25_branch(PlanState* limit_state)
     IndexScanState* index_state = (IndexScanState*)scan_state;
     IndexScan* index_plan = (IndexScan*)scan_state->plan;
     Relation heap = index_state->ss.ss_currentRelation;
-    if (!IsA(index_plan, IndexScan) || index_plan->scan.plan.qual != NIL ||
+    if (!IsA(index_plan, IndexScan) || (index_plan->scan.plan.qual != NIL) != integerFilter ||
+        !hybrid_rank_only_integer_quals(index_plan->scan.plan.qual, index_plan->scan.scanrelid) ||
         index_plan->scan.plan.initPlan != NIL || index_plan->indexqual != NIL ||
         index_plan->indexqualorig != NIL || index_plan->is_partial ||
         !hybrid_rank_only_projection(index_plan->scan.plan.targetlist, true) ||
@@ -328,7 +387,8 @@ static void hybrid_enable_rank_only_bm25_branch(PlanState* limit_state)
 
     IndexScanDesc scan = index_state->iss_ScanDesc;
     if (scan == NULL || scan->indexRelation == NULL || scan->opaque == NULL ||
-        scan->indexRelation->rd_rel->relam != BM25_AM_OID)
+        scan->indexRelation->rd_rel->relam != BM25_AM_OID ||
+        (integerFilter && (scan->xs_snapshot == NULL || scan->xs_snapshot->satisfies != SNAPSHOT_MVCC)))
         return;
 
     ((BM25ScanOpaque)scan->opaque)->skipScoreKeys = true;
@@ -338,11 +398,123 @@ static void hybrid_enable_rank_only_bm25(HybridRecallState* state)
 {
     HybridRecall* plan = (HybridRecall*)state->ps.plan;
     if (plan->fusion != HYBRID_FUSION_RRF || plan->text_score_resno != 0 ||
-        plan->recheck_quals != NIL || plan->plan.qual != NIL || plan->plan.initPlan != NIL ||
+        !hybrid_rank_only_integer_quals(plan->recheck_quals, OUTER_VAR) ||
+        plan->plan.qual != NIL || plan->plan.initPlan != NIL ||
         !hybrid_rank_only_projection(plan->plan.targetlist, false))
         return;
 
-    hybrid_enable_rank_only_bm25_branch(state->text_state);
+    hybrid_enable_rank_only_bm25_branch(state->text_state, plan->recheck_quals != NIL);
+}
+
+/* An execution-local superset of live matches. No cross-query state is
+ * retained. Compare index root TIDs, never the replacement HOT member. */
+struct HybridTidScope {
+    IndexScanDesc text;
+    IndexScanDesc vector;
+    uint8* blocks;
+    BlockNumber pages;
+};
+static THR_LOCAL HybridTidScope* activeHybridMask = NULL;
+static const uint32 HYBRID_TID_BYTES = (MaxHeapTuplesPerPage + 7) / 8;
+bool HybridTidMaskEnabled(IndexScanDesc scan)
+{
+    HybridTidScope* s = activeHybridMask;
+    return s && scan && (scan == s->text || scan == s->vector);
+}
+bool HybridTidMaskMayMatch(IndexScanDesc scan, ItemPointer tid)
+{
+    if (!HybridTidMaskEnabled(scan) || !ItemPointerIsValid(tid))
+        return true;
+    HybridTidScope* s = activeHybridMask;
+    BlockNumber b = ItemPointerGetBlockNumber(tid);
+    uint32 off = ItemPointerGetOffsetNumber(tid) - 1U;
+    if (b >= s->pages || off >= MaxHeapTuplesPerPage)
+        return true;
+    return (s->blocks[b * HYBRID_TID_BYTES + (off >> 3)] & (1U << (off & 7))) != 0;
+}
+
+static bool hybrid_build_mask(HybridRecallState* state, HybridTidScope* s)
+{
+    PlanState* t = state->text_state;
+    if (t == NULL || !IsA(t, LimitState) || !t->lefttree || !IsA(t->lefttree, IndexScanState))
+        return false;
+    IndexScanState* ti = (IndexScanState*)t->lefttree;
+    IndexScanDesc txt = ti->iss_ScanDesc;
+    if (!txt || !txt->opaque || !txt->xs_snapshot || txt->xs_snapshot->satisfies != SNAPSHOT_MVCC ||
+        !txt->indexRelation || txt->indexRelation->rd_rel->relam != BM25_AM_OID ||
+        !((BM25ScanOpaque)txt->opaque)->skipScoreKeys)
+        return false;
+    Relation rel = ti->ss.ss_currentRelation;
+    if (!rel || rel != txt->heapRelation || RELATION_HAS_BUCKET(rel) ||
+        rel->rd_rel->relkind != RELKIND_RELATION || !RelationIsAstoreFormat(rel) ||
+        ti->ss.isPartTbl || !rel->rd_rel->relhasindex)
+        return false;
+    Plan* plan = t->lefttree->plan;
+    if (list_length(plan->qual) != 1 || rel->rd_rel->reltuples <= 0 ||
+        plan->plan_rows > 0.70 * rel->rd_rel->reltuples)
+        return false;
+    OpExpr* op = (OpExpr*)linitial(plan->qual);
+    if (!IsA(op, OpExpr) || op->opno != INT4LEOID || op->opfuncid != F_INT4LE ||
+        list_length(op->args) != 2 || !IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), Const))
+        return false;
+    Var* var = (Var*)linitial(op->args);
+    Const* maxKey = (Const*)lsecond(op->args);
+    if (var->vartype != INT4OID || maxKey->constisnull || maxKey->consttype != INT4OID)
+        return false;
+    Oid oid = RelationGetPrimaryKeyIndex(rel);
+    if (!OidIsValid(oid))
+        return false;
+    BlockNumber nblocks = RelationGetNumberOfBlocks(rel);
+    Size bytes = (Size)nblocks * HYBRID_TID_BYTES;
+    if (nblocks == 0 || bytes > 512 * 1024 ||
+        bytes > (Size)u_sess->datavec_ctx.hybrid_recall_max_candidate_memory_kb * 128)
+        return false;
+    Relation idx = index_open(oid, AccessShareLock);
+    if (idx->rd_rel->relam != BTREE_AM_OID || !IndexIsValid(idx->rd_index) ||
+        !idx->rd_index->indisprimary || idx->rd_index->indcheckxmin ||
+        idx->rd_index->indnatts != 1 || idx->rd_index->indkey.values[0] != var->varattno ||
+        idx->rd_opfamily[0] != INTEGER_BTREE_FAM_OID || idx->rd_indoption[0] != 0 ||
+        RelationGetIndexPredicate(idx) != NIL) {
+        index_close(idx, AccessShareLock);
+        return false;
+    }
+    s->blocks = (uint8*)MemoryContextAllocZero(state->candidate_cxt, bytes);
+    s->pages = nblocks;
+    s->text = txt;
+    s->vector = NULL;
+    PlanState* v = state->vector_state;
+    if (v && IsA(v, LimitState) && v->lefttree && IsA(v->lefttree, AnnIndexScanState)) {
+        AnnIndexScanState* vi = (AnnIndexScanState*)v->lefttree;
+        IndexScanDesc vec = vi->iss_ScanDesc;
+        if (vec && vec->heapRelation == rel && vec->xs_snapshot == txt->xs_snapshot &&
+            vec->indexRelation && vec->indexRelation->rd_rel->relam == HNSW_AM_OID &&
+            equal(plan->qual, v->lefttree->plan->qual))
+            s->vector = vec;
+    }
+    ScanKeyData key;
+    ScanKeyInit(&key, 1, BTLessEqualStrategyNumber, F_INT4LE, maxKey->constvalue);
+    IndexScanDesc scan = index_beginscan(rel, idx, txt->xs_snapshot, 1, 0);
+    index_rescan(scan, &key, 1, NULL, 0);
+    bool valid = true;
+    uint32 count = 0;
+    ItemPointer tid;
+    while ((tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
+        if (++count > 65536 || !ItemPointerIsValid(tid)) {
+            valid = false;
+            break;
+        }
+        BlockNumber b = ItemPointerGetBlockNumber(tid);
+        uint32 off = ItemPointerGetOffsetNumber(tid) - 1U;
+        if (b < nblocks && off < MaxHeapTuplesPerPage)
+            s->blocks[b * HYBRID_TID_BYTES + (off >> 3)] |= (uint8)(1U << (off & 7));
+        if ((count & 255) == 0)
+            CHECK_FOR_INTERRUPTS();
+    }
+    index_endscan(scan);
+    index_close(idx, AccessShareLock);
+    if (!valid)
+        pfree_ext(s->blocks);
+    return valid;
 }
 
 /*
@@ -1087,19 +1259,36 @@ static TupleTableSlot* ExecHybridRecall(PlanState* state)
             hybrid_drain_parallel_branches(node);
         } else {
             INSTR_TIME_SET_CURRENT(node->text_first_tuple);
-            hybrid_drain_branch(node, node->text_state, true, &node->text_rows);
-            INSTR_TIME_SET_CURRENT(node->text_end);
-            /* OPT-2 [T1]: vector branch through the fetcher (serial for
-             * data-plane verification; T3 replaces run_serial with the
-             * background thread).  Output must stay byte-identical. */
-            INSTR_TIME_SET_CURRENT(node->vector_first_tuple);
+            HybridTidScope scope = {};
+            HybridTidScope* previous = activeHybridMask;
+            bool enabled = hybrid_build_mask(node, &scope);
+            PG_TRY();
             {
-                HybridVectorFetcher* fetcher = hybrid_fetcher_create(node);
-                hybrid_fetcher_run_serial(fetcher);
-                INSTR_TIME_SET_CURRENT(node->vector_end);
-                hybrid_fetcher_replay(node, fetcher);
-                hybrid_fetcher_destroy(fetcher);
+                if (enabled)
+                    activeHybridMask = &scope;
+                hybrid_drain_branch(node, node->text_state, true, &node->text_rows);
+                INSTR_TIME_SET_CURRENT(node->text_end);
+                /* OPT-2 [T1]: vector branch through the fetcher (serial for
+                 * data-plane verification; T3 replaces run_serial with the
+                 * background thread).  Output must stay byte-identical. */
+                INSTR_TIME_SET_CURRENT(node->vector_first_tuple);
+                {
+                    HybridVectorFetcher* fetcher = hybrid_fetcher_create(node);
+                    hybrid_fetcher_run_serial(fetcher);
+                    INSTR_TIME_SET_CURRENT(node->vector_end);
+                    hybrid_fetcher_replay(node, fetcher);
+                    hybrid_fetcher_destroy(fetcher);
+                }
+                activeHybridMask = previous;
             }
+            PG_CATCH();
+            {
+                activeHybridMask = previous;
+                PG_RE_THROW();
+            }
+            PG_END_TRY();
+            if (enabled)
+                pfree(scope.blocks);
         }
         hybrid_fuse(node);
         INSTR_TIME_SET_CURRENT(node->fusion_time);

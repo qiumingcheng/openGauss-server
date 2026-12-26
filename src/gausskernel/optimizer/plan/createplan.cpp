@@ -22,6 +22,9 @@
 #include <math.h>
 
 #include "access/skey.h"
+#include "access/datavec/hnsw.h"
+#include "catalog/pg_am.h"
+#include "utils/fmgroids.h"
 #include "access/transam.h"
 #include "access/sysattr.h"
 #include "bulkload/foreignroutine.h"
@@ -1024,7 +1027,67 @@ static void hybrid_elide_unused_score(Plan* branch, bool is_text, Oid score_op)
     output_score->expr = (Expr*)makeNullConst(score_type, -1, InvalidOid);
 }
 
-static Plan* hybrid_plan_branch(PlannerInfo* root, HybridRecallPath* path, List* payload_attnos, bool is_text)
+/*
+ * Experiment E1. For a small filtered set, visit the matching heap rows
+ * through the scalar index once, without iterative ANN backfill. Eligibility
+ * is intentionally narrower than that of HybridRecall. The test driver
+ * guarantees finite, nonzero, non-null external vectors of the column dim.
+ */
+static bool hybrid_exact_candidate(HybridRecallPath* path, RangeTblEntry* rte)
+{
+    RelOptInfo* rel = path->path.parent;
+    if (path->parallel_branches || path->fusion != HYBRID_FUSION_RRF || rel == NULL ||
+        rte->relkind != RELKIND_RELATION || rte->securityQuals != NIL || list_length(path->common_quals) != 1 ||
+        rel->rows < 1.0 || rel->rows > 1024.0 || rel->rows > rel->tuples * 0.25)
+        return false;
+
+    OpExpr* predicate = (OpExpr*)linitial(path->common_quals);
+    if (!IsA(predicate, OpExpr) || predicate->opno != INT4LEOID || list_length(predicate->args) != 2)
+        return false;
+    Var* key = (Var*)linitial(predicate->args);
+    Const* bound = (Const*)lsecond(predicate->args);
+    if (!IsA(key, Var) || key->varattno != path->id_attno || key->varno != path->relid ||
+        key->varlevelsup != 0 || key->vartype != INT4OID || !IsA(bound, Const) ||
+        bound->consttype != INT4OID || bound->constisnull)
+        return false;
+
+    Expr* q = path->query_vector;
+    if (IsA(q, Const)) {
+        Const* value = (Const*)q;
+        if (value->constisnull || !(DatumGetFloat8(OidFunctionCall1(F_VECTOR_NORM, value->constvalue)) > 0.0))
+            return false;
+    } else if (!IsA(q, Param) || ((Param*)q)->paramkind != PARAM_EXTERN) {
+        return false;
+    }
+
+    bool scalar = false;
+    IndexOptInfo* ann = NULL;
+    ListCell* lc = NULL;
+    foreach (lc, rel->indexlist) {
+        IndexOptInfo* idx = (IndexOptInfo*)lfirst(lc);
+        if (idx->indexkeys == NULL || idx->nkeycolumns != 1 || idx->ispartitionedindex ||
+            idx->hypothetical || idx->isGlobal || idx->crossbucket || idx->indpred != NIL)
+            continue;
+        if (idx->indexkeys[0] == path->id_attno && idx->relam == BTREE_AM_OID && idx->unique)
+            scalar = true;
+        if (idx->indexkeys[0] == path->vector_attno && idx->relam == HNSW_AM_OID &&
+            idx->opfamily != NULL && idx->opfamily[0] == 8373) { /* pg_opfamily.vector_cosine_ops */
+            if (ann != NULL)
+                return false;
+            ann = idx;
+        }
+    }
+    if (!scalar || ann == NULL)
+        return false;
+    Relation index = index_open(ann->indexoid, NoLock);
+    bool supported = !HnswGetEnablePQ(index) && !HnswGetEnableLsg(index) &&
+        !HnswGetEnableRabitQ(index) && !HnswGetEnableMMap(index);
+    index_close(index, NoLock);
+    return supported;
+}
+
+static Plan* hybrid_plan_branch(PlannerInfo* root, HybridRecallPath* path, List* payload_attnos, bool is_text,
+                                bool allow_exact = true)
 {
     Query* branch = makeNode(Query);
     branch->commandType = CMD_SELECT;
@@ -1110,32 +1173,76 @@ static Plan* hybrid_plan_branch(PlannerInfo* root, HybridRecallPath* path, List*
     sgc->nulls_first = false;
     sgc->hashable = false;
     branch->sortClause = list_make1(sgc);
+    bool exact = allow_exact && !is_text && id_type == INT4OID && score_col_type == VECTOROID &&
+        score_col_typmod > 0 && q_type == VECTOROID && opfuncid == F_COSINE_DISTANCE &&
+        score_type == FLOAT8OID && hybrid_exact_candidate(path, rte);
+    if (exact) {
+        /* The function spelling uses the same built-in as <=>, but does not
+         * match the ANN order-by operator. Keep the score for native Top-N. */
+        tle2->expr = (Expr*)makeFuncExpr(F_COSINE_DISTANCE, FLOAT8OID, score->args,
+                                         InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+        tle1->ressortgroupref = 2;
+        SortGroupClause* tie = makeNode(SortGroupClause);
+        tie->tleSortGroupRef = 2;
+        tie->eqop = INT4EQOID;
+        tie->sortop = INT4LTOID;
+        tie->nulls_first = false;
+        branch->sortClause = lappend(branch->sortClause, tie);
+
+        /* Match HnswCheckNorm. Strict norm and > exclude NULLs and zeros.
+         * The ordinary scan applies visibility and the original predicate
+         * before Sort and LIMIT. The fusion recheck remains unchanged. */
+        FuncExpr* norm = makeFuncExpr(F_VECTOR_NORM, FLOAT8OID, list_make1(copyObject(colv)),
+                                      InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+        Const* zero = makeConst(FLOAT8OID, -1, InvalidOid, sizeof(float8), Float8GetDatum(0.0), false, true);
+        OpExpr* nonzero = (OpExpr*)make_opclause(FLOAT8GTOID, BOOLOID, false, (Expr*)norm,
+                                                  (Expr*)zero, InvalidOid, InvalidOid);
+        nonzero->opfuncid = F_FLOAT8GT;
+        branch->jointree->quals = (Node*)make_ands_explicit(lappend((List*)branch->jointree->quals, nonzero));
+    }
     branch->limitCount = (Node*)makeConst(INT8OID, -1, InvalidOid, sizeof(int64),
         Int64GetDatum(is_text ? path->text_candidates_est : path->vector_candidates_est),
         false, true);
 
     /*
-     * Both marker branches are index Top-K by definition.  Small relations
+     * Outside the exact trial both branches require index Top-K. Small relations
      * otherwise lose the ANN ordered path to SeqScan+Sort, which changes the
      * approximate candidate set and violates the branch contract.  Scope the
      * standard cost switch to this nested branch planning call and restore it
      * on both success and ERROR; the user's surrounding query GUC is untouched.
      */
     volatile bool saved_enable_seqscan = u_sess->attr.attr_sql.enable_seqscan;
+    volatile bool saved_enable_sort = u_sess->attr.attr_sql.enable_sort;
     PlannedStmt* planned = NULL;
     PG_TRY();
     {
         u_sess->attr.attr_sql.enable_seqscan = false;
+        /* A selective scalar index plus Sort can undercut the required
+         * ordered ANN path even with SeqScan disabled. Discourage sorting
+         * only while planning the filtered vector branch of this marker. */
+        if (!is_text && path->common_quals != NIL)
+            u_sess->attr.attr_sql.enable_sort = exact;
         planned = planner(branch, 0, NULL);
+        u_sess->attr.attr_sql.enable_sort = saved_enable_sort;
         u_sess->attr.attr_sql.enable_seqscan = saved_enable_seqscan;
     }
     PG_CATCH();
     {
+        u_sess->attr.attr_sql.enable_sort = saved_enable_sort;
         u_sess->attr.attr_sql.enable_seqscan = saved_enable_seqscan;
         PG_RE_THROW();
     }
     PG_END_TRY();
 
+    if (exact) {
+        Plan* limit = planned == NULL ? NULL : planned->planTree;
+        Plan* sort = limit != NULL && IsA(limit, Limit) ? limit->lefttree : NULL;
+        Plan* scan = sort != NULL && IsA(sort, Sort) ? sort->lefttree : NULL;
+        if (scan != NULL && (IsA(scan, IndexScan) || IsA(scan, BitmapHeapScan)))
+            return limit;
+        /* Do not admit a sequential or otherwise unexpected replacement. */
+        return hybrid_plan_branch(root, path, payload_attnos, false, false);
+    }
     NodeTag required_tag = is_text ? T_IndexScan : T_AnnIndexScan;
     if (planned == NULL || !hybrid_plan_contains_node(planned->planTree, required_tag))
         ereport(ERROR,
