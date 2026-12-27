@@ -1,0 +1,70 @@
+# ----------
+# src/test/regress/parallel_schedule.graph_ustore
+#
+# Complete openGauss Ustore + UBTree (RCR & PCR) native graph B-tree regression
+# suite (46 tests):
+#   - 3 SQL/PGQ core DDL, query rewrite, and RLS tests
+#   - 16 C-helper & graph statistics/cost/lifecycle/plan contract tests
+#   - 23 PG19 graph B-tree execution, IDP, meet, route, traverse & stats tests
+#   - 4 Ustore + UBTree (RCR & PCR) specialized suites (QA42, Semantics29, Agg56, MVCC)
+#
+# Each test creates and drops its own isolated PG-compatible database with
+# enable_default_ustore_table = on, so entries run serially to avoid template1
+# locking contention during CREATE DATABASE.
+# ----------
+
+# --- 1. SQL/PGQ Core DDL, Query Semantics & Row-Level Security (3) ---
+test: graph_create_property_graph
+test: graph_table_pgq
+test: graph_table_rls
+
+# --- 2. Graph Core Contracts, Provider, Batch, Plan, Fixed, CBO & Lifecycle (10) ---
+test: graph_provenance
+test: graph_plan
+test: graph_btree
+test: graph_batch
+test: graph_batch_resources
+test: graph_fixed
+test: graph_cbo
+test: graph_pgq
+test: graph_lifecycle
+test: graph_native_reuse
+
+# --- 3. Graph B-tree Multi-hop, IDP, Meet, Route, Orders, Mappings & Traversal (22) ---
+test: graph_auto_chain
+test: graph_binding_reuse
+test: graph_composition
+test: graph_directions
+test: graph_idp
+test: graph_index_cost
+test: graph_integer_acl
+test: graph_limit_stream
+test: graph_local_quals
+test: graph_mappings
+test: graph_meet
+test: graph_native
+test: graph_orders
+test: graph_pattern_paths
+test: graph_properties
+test: graph_quantifier
+test: graph_regions
+test: graph_resources
+test: graph_route
+test: graph_sequences
+test: graph_stage_cost
+test: graph_traverse
+
+# --- 4. Graph Statistics Collection, Access, Membership, Cost & Path Budget (7) ---
+test: graph_stats_collect
+test: graph_stats_reassign
+test: graph_stats_access
+test: graph_stats_membership
+test: graph_stats_cost
+test: graph_stats_path
+test: graph_auto_stats
+
+# --- 5. Ustore + UBTree (RCR & PCR) Specialized Regression Suites (4) ---
+test: graph_ustore_qa42
+test: graph_ustore_semantics29
+test: graph_ustore_agg56
+test: graph_ustore_mvcc

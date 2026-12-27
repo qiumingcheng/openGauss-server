@@ -81,6 +81,7 @@
 #include "optimizer/clauses.h"
 #include "optimizer/cost.h"
 #include "graph/graph_pgq.h"
+#include "graph/graph_path_cost.h"
 #include "optimizer/optimizerdebug.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
@@ -6696,7 +6697,12 @@ void set_function_size_estimates(PlannerInfo* root, RelOptInfo* rel)
         "when set the size estimates for a base relation that is a subquery.");
 
     /* Estimate number of rows the function itself will return */
-    rel->tuples = expression_returns_set_rows(rte->funcexpr);
+    double graph_rows = 0.0;
+    if (GgcEstimateGraphPathsRows(root, rte->funcexpr, &graph_rows)) {
+        rel->tuples = graph_rows;
+    } else {
+        rel->tuples = expression_returns_set_rows(rte->funcexpr);
+    }
     set_local_rel_size(root, rel);
 
     /* Now estimate number of output rows, etc */

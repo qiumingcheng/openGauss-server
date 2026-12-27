@@ -663,6 +663,9 @@ graph_stats_counter_baseline(const GgcStatsScope *scope)
 	StringInfoData output;
 	bool		first = true;
 
+	PgStat_StatDBEntry *dbentry = pgstat_fetch_stat_dbentry(u_sess->proc_cxt.MyDatabaseId);
+	TimestampTz db_reset_ts = dbentry ? dbentry->stat_reset_timestamp : 0;
+
 	initStringInfo(&output);
 	appendStringInfo(&output,
 		"{\"version\":2,\"sampled_at_us\":" INT64_FORMAT ",\"relations\":[",
@@ -688,8 +691,8 @@ graph_stats_counter_baseline(const GgcStatsScope *scope)
 		tabkey.statFlag = STATFLG_RELATION;
 		stats = pgstat_fetch_stat_tabentry(&tabkey);
 		pending = find_tabstat_entry(relid, STATFLG_RELATION);
-		available = (stats != NULL || pending != NULL) &&
-			u_sess->attr.attr_common.pgstat_track_counts;
+		available = u_sess->attr.attr_common.pgstat_track_counts &&
+			(stats != NULL || pending != NULL || db_reset_ts != 0);
 		appendStringInfo(&output, "%s{\"relid\":%u,\"relfilenode\":%u,\"available\":%s",
 			first ? "" : ",", relid, filenode,
 			available ? "true" : "false");
@@ -704,12 +707,21 @@ graph_stats_counter_baseline(const GgcStatsScope *scope)
 				(pending ? pending->t_counts.t_tuples_deleted : 0);
 			TimestampTz an_ts = stats ? stats->analyze_timestamp : 0;
 			TimestampTz autoan_ts = stats ? stats->autovac_analyze_timestamp : 0;
+
+			for (PgStat_TableXactStatus *tx = pending ? pending->trans : NULL;
+				 tx != NULL;
+				 tx = tx->upper)
+			{
+				ins += tx->tuples_inserted;
+				upd += tx->tuples_updated + tx->tuples_inplace_updated;
+				del += tx->tuples_deleted;
+			}
 			appendStringInfo(&output,
 				",\"inserted\":" INT64_FORMAT ",\"updated\":" INT64_FORMAT
 				",\"deleted\":" INT64_FORMAT
-				",\"reset_at_us\":0,\"analyze_at_us\":" INT64_FORMAT
+				",\"reset_at_us\":" INT64_FORMAT ",\"analyze_at_us\":" INT64_FORMAT
 				",\"autoanalyze_at_us\":" INT64_FORMAT,
-				ins, upd, del, (int64) an_ts, (int64) autoan_ts);
+				ins, upd, del, (int64) db_reset_ts, (int64) an_ts, (int64) autoan_ts);
 		}
 		appendStringInfoChar(&output, '}');
 	}

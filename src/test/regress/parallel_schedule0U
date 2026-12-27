@@ -23,6 +23,13 @@ test: median
 # we'd prefer not to have checkpoints later in the tests because that
 # interferes with crash-recovery testing.
 test: single_node_tablespace
+test: graph_create_property_graph
+test: graph_table_pgq
+test: graph_table_rls
+test: graph_ustore_qa42
+test: graph_ustore_semantics29
+test: graph_ustore_agg56
+test: graph_ustore_mvcc
 
 test: large_sequence int16 gs_dump_sequence
 

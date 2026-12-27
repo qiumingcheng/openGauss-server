@@ -184,7 +184,34 @@ rewriteGraphTable(Query *parsetree, int rt_index)
 
     AcquireRewriteLocks(graph_table_query, false);
 
+    /*
+     * Preserve the property graph's permission, lock, and invalidation entry
+     * as an unreferenced RTE_RELATION (matching view rewriting's OLD RTE
+     * contract) before converting this RTE into an RTE_SUBQUERY.
+     */
+    if (OidIsValid(rte->relid)) {
+        RangeTblEntry *pg_rte = makeNode(RangeTblEntry);
+        char *graph_name = get_rel_name(rte->relid);
+
+        pg_rte->rtekind = RTE_RELATION;
+        pg_rte->relid = rte->relid;
+        pg_rte->relkind = RELKIND_PROPGRAPH;
+        pg_rte->inh = false;
+        pg_rte->inFromCl = false;
+        pg_rte->requiredPerms = rte->requiredPerms;
+        pg_rte->checkAsUser = rte->checkAsUser;
+        pg_rte->alias = rte->alias ? (Alias *) copyObject(rte->alias) : NULL;
+        pg_rte->eref = rte->eref ? (Alias *) copyObject(rte->eref) :
+            makeAlias(graph_name ? graph_name : "propgraph", NIL);
+        pg_rte->relname = graph_name;
+        parsetree->rtable = lappend(parsetree->rtable, pg_rte);
+    }
+
     rte->rtekind = RTE_SUBQUERY;
+    rte->relid = InvalidOid;
+    rte->relkind = 0;
+    rte->requiredPerms = 0;
+    rte->checkAsUser = InvalidOid;
     rte->subquery = graph_table_query;
     rte->lateral = true;
 
@@ -1023,7 +1050,9 @@ generate_setop_from_pathqueries(List *pathqueries, List **rtable, List **targetl
     lquery = linitial_node(Query, pathqueries);
     IncrementVarSublevelsUp((Node *) lquery, 1, 1);
 
-    sub_rte = addRangeTableEntryForSubquery(make_parsestate(NULL), lquery, NULL, false, false);
+    sub_rte = addRangeTableEntryForSubquery(make_parsestate(NULL), lquery,
+                                            makeAlias(psprintf("*SELECT* %d", list_length(*rtable) + 1), NIL),
+                                            false, false);
     *rtable = lappend(*rtable, sub_rte);
     lrtr->rtindex = list_length(*rtable);
     rarg = generate_setop_from_pathqueries(list_delete_first(pathqueries), rtable, &rtargetlist);
@@ -1121,9 +1150,11 @@ get_labels_for_expr(Oid propgraphid, Node *labelexpr)
         label_oids = list_make1_oid(glr->labelid);
     } else if (IsA(labelexpr, BoolExpr)) {
         BoolExpr *be = castNode(BoolExpr, labelexpr);
+        ListCell *lc;
         label_oids = NIL;
-        foreach_node(GraphLabelRef, glr, be->args) {
-            label_oids = lappend_oid(label_oids, glr->labelid);
+        foreach (lc, be->args) {
+            label_oids = list_concat_unique_oid(
+                label_oids, get_labels_for_expr(propgraphid, (Node *) lfirst(lc)));
         }
     } else {
         elog(ERROR, "unsupported label expression node: %d", (int) nodeTag(labelexpr));
@@ -1403,7 +1434,7 @@ is_property_associated_with_label(Oid labeloid, Oid propoid)
     HeapTuple tup;
     bool associated = false;
 
-    rel = table_open(PropgraphElementLabelRelationId, RowShareLock);
+    rel = table_open(PropgraphElementLabelRelationId, AccessShareLock);
     ScanKeyInit(&key[0],
                 Anum_pg_propgraph_element_label_pgellabelid,
                 BTEqualStrategyNumber, F_OIDEQ,
@@ -1416,7 +1447,7 @@ is_property_associated_with_label(Oid labeloid, Oid propoid)
                                            ObjectIdGetDatum(propoid));
     }
     systable_endscan(scan);
-    table_close(rel, RowShareLock);
+    table_close(rel, AccessShareLock);
 
     return associated;
 }
@@ -1430,7 +1461,7 @@ get_element_property_expr(Oid elemoid, Oid propoid, int rtindex)
     HeapTuple labeltup;
     Node *n = NULL;
 
-    rel = table_open(PropgraphElementLabelRelationId, RowShareLock);
+    rel = table_open(PropgraphElementLabelRelationId, AccessShareLock);
     ScanKeyInit(&key[0],
                 Anum_pg_propgraph_element_label_pgelelid,
                 BTEqualStrategyNumber, F_OIDEQ,

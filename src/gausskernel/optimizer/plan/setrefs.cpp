@@ -260,7 +260,9 @@ Plan* set_plan_references(PlannerInfo* root, Plan* plan)
          * Note we don't bother to avoid duplicate list entries.  We could,
          * but it would probably cost more cycles than it would save.
          */
-        if (newrte->rtekind == RTE_RELATION)
+        if (newrte->rtekind == RTE_RELATION ||
+            newrte->rtekind == RTE_GRAPH_TABLE ||
+            (newrte->rtekind == RTE_SUBQUERY && OidIsValid(newrte->relid)))
             glob->relationOids = lappend_oid(glob->relationOids, newrte->relid);
     }
 
@@ -595,6 +597,34 @@ static Plan* set_plan_refs(PlannerInfo* root, Plan* plan, int rtoffset)
         case T_GraphExpand: {
             GraphExpand* gscan = (GraphExpand*)plan;
             ListCell* lc = NULL;
+            Bitmapset* paramids = NULL;
+
+            /*
+             * Every locally supplied parameter needs exactly one visible source.
+             * Do not accept a bitmap that merely suppresses dependency errors
+             * while leaving PARAM_EXEC without a referent in the saved Plan.
+             */
+            if ((gscan->graph_param_ids && !IsA(gscan->graph_param_ids, IntList)) ||
+                (gscan->graph_param_exprs && !IsA(gscan->graph_param_exprs, List)) ||
+                list_length(gscan->graph_param_ids) != list_length(gscan->graph_param_exprs)) {
+                elog(ERROR, "invalid graph scan parameter source lists");
+            }
+            foreach (lc, gscan->graph_param_ids) {
+                int paramid = lfirst_int(lc);
+                if (paramid < 0 || bms_is_member(paramid, paramids)) {
+                    elog(ERROR, "invalid or duplicate graph scan parameter id");
+                }
+                paramids = bms_add_member(paramids, paramid);
+            }
+            if (!bms_equal(paramids, gscan->graph_params)) {
+                elog(ERROR, "graph scan parameter sources do not match locally supplied parameters");
+            }
+            bms_free(paramids);
+            foreach (lc, gscan->graph_param_exprs) {
+                if (lfirst(lc) == NULL) {
+                    elog(ERROR, "graph scan parameter has no source expression");
+                }
+            }
 
             if (gscan->scan.scanrelid > 0)
                 gscan->scan.scanrelid += (unsigned int)rtoffset;
@@ -2576,11 +2606,13 @@ static bool extract_query_dependencies_walker(Node* node, PlannerInfo* context)
         foreach (lc, query->rtable) {
             RangeTblEntry* rte = (RangeTblEntry*)lfirst(lc);
 
-            if (rte->rtekind == RTE_RELATION) {
+            if (rte->rtekind == RTE_RELATION ||
+                rte->rtekind == RTE_GRAPH_TABLE ||
+                (rte->rtekind == RTE_SUBQUERY && OidIsValid(rte->relid))) {
                 context->glob->relationOids = lappend_oid(context->glob->relationOids, rte->relid);
 
                 /* use glob.vectorized here to mark if we contain hdfs table */
-                if (REL_PAX_ORIENTED == rte->orientation)
+                if (rte->rtekind == RTE_RELATION && REL_PAX_ORIENTED == rte->orientation)
                     context->glob->vectorized = true;
             }
         }

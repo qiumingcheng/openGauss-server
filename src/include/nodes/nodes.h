@@ -976,7 +976,8 @@ typedef enum NodeTag {
     T_GgcPathConstraint,
     T_GgcFixedHop,
     T_GgcOutput,
-    T_GgcFixedProgram
+    T_GgcFixedProgram,
+    T_AlterPropGraphStmt
 } NodeTag;
 
 /* if you add to NodeTag also need to add nodeTagToString */

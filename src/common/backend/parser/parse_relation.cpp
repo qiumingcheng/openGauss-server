@@ -2128,7 +2128,7 @@ RangeTblEntry* addRangeTableEntryForSubquery(
     RangeTblEntry* rte = makeNode(RangeTblEntry);
     char* refname = NULL;
     Alias* eref = NULL;
-    int numaliases;
+    int numaliases = 0;
     int varattno;
     ListCell* tlistitem = NULL;
 
@@ -2409,7 +2409,25 @@ RangeTblEntry *addRangeTableEntryForTableFunc(ParseState *pstate,
 
 Relation parserOpenPropGraph(ParseState* pstate, const RangeVar* relation, int lockmode)
 {
-    Relation rel = parserOpenTable(pstate, relation, lockmode);
+    Relation rel;
+    ParseCallbackState pcbstate;
+
+    setup_parser_errposition_callback(&pcbstate, pstate, relation->location);
+    rel = relation_openrv_extended(relation, lockmode, true);
+    if (rel == NULL) {
+        if (relation->schemaname) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_UNDEFINED_TABLE),
+                     errmsg("relation \"%s.%s\" does not exist",
+                            relation->schemaname, relation->relname)));
+        } else {
+            ereport(ERROR,
+                    (errcode(ERRCODE_UNDEFINED_TABLE),
+                     errmsg("relation \"%s\" does not exist",
+                            relation->relname)));
+        }
+    }
+    cancel_parser_errposition_callback(&pcbstate);
 
     if (rel->rd_rel->relkind != RELKIND_PROPGRAPH) {
         ereport(ERROR,
@@ -2617,7 +2635,7 @@ RangeTblEntry* addRangeTableEntryForCTE(
     Alias* alias = rv->alias;
     char* refname = alias ? alias->aliasname : cte->ctename;
     Alias* eref = NULL;
-    int numaliases;
+    int numaliases = 0;
     int varattno;
     ListCell* lc = NULL;
 

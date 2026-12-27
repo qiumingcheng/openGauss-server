@@ -1,0 +1,5 @@
+CREATE DATABASE graph_quantifier_db DBCOMPATIBILITY 'PG';
+\c graph_quantifier_db
+SET enable_default_ustore_table = on;
+\set ECHO none
+quantified anonymous edges, label combinations and permissions: ok

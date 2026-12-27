@@ -1,0 +1,42 @@
+\set ECHO none
+ERROR:  access method "graph_adj" does not support row store
+ERROR:  GraphRoute(adj) is not supported in openGauss Ustore/UBTree build
+2
+btree
+1|{1,2,4}|{101,103}|{a,c}
+1|{1,3,4}|{102,104}|{b,d}
+2|{2,4,1}|{103,105}|{c,e}
+2|{2,4,5}|{103,106}|{c,f}
+t
+t
+2
+abi_reject
+ERROR:  fixed graph stage has no valid startup provider
+DETAIL:  Primary rejection: 1; fallback rejection: -1.
+t
+abi_reject
+t
+t
+2
+abi_reject
+t
+2
+runtime_error
+ERROR:  graph batch injected provider error
+t
+4
+btree
+t
+2
+btree
+1|1|{1,2,4}|{101,103}|{a,c}
+1|1|{1,3,4}|{102,104}|{b,d}
+2|2|{2,4,1}|{103,105}|{c,e}
+2|2|{2,4,5}|{103,106}|{c,f}
+t
+t
+2
+t
+t
+t
+t|t

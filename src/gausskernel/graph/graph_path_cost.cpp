@@ -103,11 +103,102 @@ GgcBatchChoose(const GgcTraverseRequest *r, const GgcBatchCost *cost,
 	return choice;
 }
 
-/*
- * openGauss does not expose SupportRequestRows / SupportRequestCost planner
- * support callbacks; runtime batch estimation still uses GgcBatchEstimate and
- * GgcBatchChoose above.
- */
+/* A NULL array of targets means all destinations. Unknown list parameters
+ * retain the default function estimate. */
+static double
+batch_size(PlannerInfo *root, Node *arg)
+{
+	Const	   *value;
+	ArrayType  *a;
+
+	if (arg && !IsA(arg, Const))
+		arg = estimate_expression_value(root, arg);
+	if (!arg || !IsA(arg, Const))
+		return -1;
+	value = (Const *) arg;
+	if (value->constisnull || value->consttype != INT8ARRAYOID)
+		return -1;
+	a = DatumGetArrayTypeP(value->constvalue);
+	return ArrayGetNItems(ARR_NDIM(a), ARR_DIMS(a));
+}
+
+bool
+GgcEstimateGraphPathsRows(PlannerInfo *root, Node *funcexpr, double *rows)
+{
+	FuncExpr   *fexpr;
+	List	   *args;
+	Node	   *target;
+	Node	   *kind;
+	int			base;
+	double		pairs = 1.0;
+	char	   *value;
+	Oid			funcid;
+
+	if (!root || !funcexpr || !IsA(funcexpr, FuncExpr))
+		return false;
+	fexpr = (FuncExpr *) funcexpr;
+	funcid = fexpr->funcid;
+	if (funcid != F_PG_GRAPH_PATHS &&
+		funcid != F_PG_GRAPH_PATHS_FILTERED &&
+		funcid != F_PG_GRAPH_PATHS_QUAL &&
+		funcid != F_PG_GRAPH_PATTERN_PATHS &&
+		funcid != F_PG_GRAPH_PATTERN_PATHS_QUAL &&
+		funcid != F_PG_GRAPH_SEQUENCE_PATHS &&
+		funcid != F_PG_GRAPH_BATCH_PATHS &&
+		funcid != F_PG_GRAPH_WEIGHTED_PATH)
+		return false;
+	args = fexpr->args;
+	if (list_length(args) < 7)
+		return false;
+	base = funcid == F_PG_GRAPH_SEQUENCE_PATHS ? 7 :
+		exprType((Node *) lsecond(args)) == TEXTARRAYOID ? 6 : 4;
+	target = estimate_expression_value(root, (Node *) list_nth(args, base - 1));
+	if (!IsA(target, Const) || ((Const *) target)->constisnull)
+		return false;
+	if (funcid == F_PG_GRAPH_WEIGHTED_PATH)
+	{
+		*rows = 1.0;
+		return true;
+	}
+	if (funcid == F_PG_GRAPH_BATCH_PATHS)
+	{
+		double		starts = batch_size(root, (Node *) lthird(args));
+		double		ends = batch_size(root, target);
+
+		if (starts < 0 || ends < 0)
+			return false;
+		pairs = Max(1.0, starts * ends);
+	}
+	if (list_length(args) <= base + 2)
+		return false;
+	kind = estimate_expression_value(root, (Node *) list_nth(args, base + 2));
+	if (!IsA(kind, Const) || ((Const *) kind)->constisnull ||
+		((Const *) kind)->consttype != TEXTOID)
+		return false;
+	value = TextDatumGetCString(((Const *) kind)->constvalue);
+	if (pg_strcasecmp(value, "shortest") == 0 ||
+		pg_strcasecmp(value, "reachable") == 0)
+	{
+		*rows = pairs;
+		return true;
+	}
+	if (pg_strcasecmp(value, "shortest_k") == 0)
+	{
+		int			karg = base + (funcid == F_PG_GRAPH_SEQUENCE_PATHS ? 4 : 5);
+		Node	   *k;
+
+		if (list_length(args) <= karg)
+			return false;
+		k = estimate_expression_value(root, (Node *) list_nth(args, karg));
+		if (!IsA(k, Const) || ((Const *) k)->constisnull ||
+			((Const *) k)->consttype != INT4OID)
+			return false;
+		*rows = pairs * Max(1, DatumGetInt32(((Const *) k)->constvalue));
+		return true;
+	}
+	return false;
+}
+
 Datum
 pg_graph_paths_support(PG_FUNCTION_ARGS)
 {

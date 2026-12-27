@@ -17,7 +17,7 @@ all: pg_config.h pg_config_os.h
 
 
 # Subdirectories containing headers for server-side dev
-SUBDIRS = bootstrap catalog commands client_logic datatype executor foreign gs_policy gs_ledger iprange lib libpq mb \
+SUBDIRS = bootstrap catalog commands client_logic datatype executor foreign graph gs_policy gs_ledger iprange lib libpq mb \
 	nodes optimizer parser pgxc postmaster regex replication rewrite  \
 	tcop snowball snowball/libstemmer tsearch tsearch/dicts utils\
 	port port/win32 port/win32_msvc port/win32_msvc/sys \

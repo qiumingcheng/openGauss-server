@@ -1087,6 +1087,28 @@ static CreatePropGraphStmt* _copyCreatePropGraphStmt(const CreatePropGraphStmt *
     return newnode;
 }
 
+static AlterPropGraphStmt* _copyAlterPropGraphStmt(const AlterPropGraphStmt *from)
+{
+    AlterPropGraphStmt *newnode = makeNode(AlterPropGraphStmt);
+
+    COPY_NODE_FIELD(pgname);
+    COPY_SCALAR_FIELD(missing_ok);
+    COPY_NODE_FIELD(add_vertex_tables);
+    COPY_NODE_FIELD(add_edge_tables);
+    COPY_NODE_FIELD(drop_vertex_tables);
+    COPY_NODE_FIELD(drop_edge_tables);
+    COPY_SCALAR_FIELD(drop_behavior);
+    COPY_SCALAR_FIELD(element_kind);
+    COPY_STRING_FIELD(element_alias);
+    COPY_NODE_FIELD(add_labels);
+    COPY_STRING_FIELD(drop_label);
+    COPY_STRING_FIELD(alter_label);
+    COPY_NODE_FIELD(add_properties);
+    COPY_NODE_FIELD(drop_properties);
+
+    return newnode;
+}
+
 static PropGraphVertex* _copyPropGraphVertex(const PropGraphVertex *from)
 {
     PropGraphVertex *newnode = makeNode(PropGraphVertex);
@@ -8698,6 +8720,9 @@ void* copyObject(const void* from)
             break;
         case T_CreatePropGraphStmt:
             retval = _copyCreatePropGraphStmt((CreatePropGraphStmt*)from);
+            break;
+        case T_AlterPropGraphStmt:
+            retval = _copyAlterPropGraphStmt((AlterPropGraphStmt*)from);
             break;
         case T_PropGraphVertex:
             retval = _copyPropGraphVertex((PropGraphVertex*)from);

@@ -64,6 +64,7 @@ static AclResult CheckObjectCommentPrivilege(const CommentStmt* stmt, Oid object
         case OBJECT_VIEW:
         case OBJECT_MATVIEW:
         case OBJECT_FOREIGN_TABLE:
+        case OBJECT_PROPGRAPH:
             aclresult = pg_class_aclcheck(objectId, GetUserId(), ACL_COMMENT);
             break;
         case OBJECT_INDEX:

@@ -314,6 +314,16 @@ pgq_native_exec(GraphExpandState *css)
 	PgqNativeState *state = (PgqNativeState *) css->graph_state;
 	TupleTableSlot *flat = css->ss.ss_ScanTupleSlot;
 	ExprContext *context = css->ss.ps.ps_ExprContext;
+
+	if (css->ss.ps.ps_vec_TupFromTlist)
+	{
+		ExprDoneCond is_done;
+		TupleTableSlot *res = ExecProject(css->ss.ps.ps_ProjInfo, &is_done);
+		if (is_done == ExprMultipleResult)
+			return res;
+		css->ss.ps.ps_vec_TupFromTlist = false;
+	}
+
 	if (!state->gated)
 	{
 		state->gated = true;
@@ -366,7 +376,18 @@ pgq_native_exec(GraphExpandState *css)
 		if (!ExecQual(stage->qual, context, false))
 			continue;
 		if (state->depth == state->count-1)
-			return css->ss.ps.ps_ProjInfo ? ExecProject(css->ss.ps.ps_ProjInfo, NULL) : flat;
+		{
+			if (css->ss.ps.ps_ProjInfo)
+			{
+				ExprDoneCond is_done;
+				TupleTableSlot *res = ExecProject(css->ss.ps.ps_ProjInfo, &is_done);
+				if (is_done == ExprEndResult)
+					continue;
+				css->ss.ps.ps_vec_TupFromTlist = (is_done == ExprMultipleResult);
+				return res;
+			}
+			return flat;
+		}
 		state->stages[++state->depth].restart = true;
 	}
 	return ExecClearTuple(css->ss.ps.ps_ResultTupleSlot);
@@ -376,6 +397,7 @@ static void
 pgq_native_rescan(GraphExpandState *css)
 {
 	PgqNativeState *state = (PgqNativeState *) css->graph_state;
+	css->ss.ps.ps_vec_TupFromTlist = false;
 	for (int i = 0; i < state->count; i++)
 	{
 		PgqNativeStage *stage = &state->stages[i];

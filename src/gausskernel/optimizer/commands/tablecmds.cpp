@@ -19383,6 +19383,7 @@ void ATExecChangeOwner(Oid relationOid, Oid newOwnerId, bool recursing, LOCKMODE
         case RELKIND_MATVIEW:
         case RELKIND_FOREIGN_TABLE:
         case RELKIND_STREAM:
+        case RELKIND_PROPGRAPH:
             /* ok to change owner */
             if (IS_PGXC_COORDINATOR && in_logic_cluster()) {
                 Oid new_group_oid, group_oid;
@@ -24535,7 +24536,8 @@ static void RangeVarCallbackForAlterRelation(
         !RELKIND_IS_SEQUENCE(relkind) &&
         relkind != RELKIND_STREAM &&
         relkind != RELKIND_FOREIGN_TABLE &&
-        relkind != RELKIND_MATVIEW) {
+        relkind != RELKIND_MATVIEW &&
+        relkind != RELKIND_PROPGRAPH) {
         ereport(ERROR,
             (errcode(ERRCODE_WRONG_OBJECT_TYPE),
                 errmsg("\"%s\" is not a table, view, sequence, or foreign table", rv->relname)));

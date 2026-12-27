@@ -1,0 +1,5 @@
+CREATE DATABASE graph_sequences_db DBCOMPATIBILITY 'PG';
+\c graph_sequences_db
+SET enable_default_ustore_table = on;
+\set ECHO none
+graph sequence groups, prefilters, batch costing, weighted paths and ACLs: ok

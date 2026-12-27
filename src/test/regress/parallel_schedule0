@@ -13,6 +13,13 @@ test: ai_vector
 test: diskann_vector
 test: hnsw_rabitq_vector
 test: hnsw_lsg_vector
+test: graph_create_property_graph
+test: graph_table_pgq
+test: graph_table_rls
+test: graph_ustore_qa42
+test: graph_ustore_semantics29
+test: graph_ustore_agg56
+test: graph_ustore_mvcc
 test: timecapsule_partition_ustore_test_1
 test: timecapsule_partition_ustore_test_2
 test: ddl

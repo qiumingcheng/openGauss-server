@@ -1844,6 +1844,11 @@ Relation heap_openrv(const RangeVar* relation, LOCKMODE lockmode)
     } else if (r->rd_rel->relkind == RELKIND_COMPOSITE_TYPE) {
         ereport(ERROR,
                 (errcode(ERRCODE_WRONG_OBJECT_TYPE), errmsg("\"%s\" is a composite type", RelationGetRelationName(r))));
+    } else if (r->rd_rel->relkind == RELKIND_PROPGRAPH) {
+        ereport(ERROR,
+                (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+                 errmsg("cannot open relation \"%s\"", RelationGetRelationName(r)),
+                 errdetail("This operation is not supported for property graphs.")));
     }
 
     return r;
@@ -1876,6 +1881,11 @@ Relation HeapOpenrvExtended(
                         (errcode(ERRCODE_WRONG_OBJECT_TYPE),
                                 errmsg("\"%s\" is a composite type", RelationGetRelationName(r)),
                                 errdetail("%s", detailInfo->data)));
+            } else if (r->rd_rel->relkind == RELKIND_PROPGRAPH) {
+                ereport(ERROR,
+                        (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+                         errmsg("cannot open relation \"%s\"", RelationGetRelationName(r)),
+                         errdetail("This operation is not supported for property graphs.")));
             }
         } else {
             if (RelationIsIndex(r)) {
@@ -1886,6 +1896,11 @@ Relation HeapOpenrvExtended(
                 ereport(ERROR,
                         (errcode(ERRCODE_WRONG_OBJECT_TYPE),
                                 errmsg("\"%s\" is a composite type", RelationGetRelationName(r))));
+            } else if (r->rd_rel->relkind == RELKIND_PROPGRAPH) {
+                ereport(ERROR,
+                        (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+                         errmsg("cannot open relation \"%s\"", RelationGetRelationName(r)),
+                         errdetail("This operation is not supported for property graphs.")));
             }
         }
     }

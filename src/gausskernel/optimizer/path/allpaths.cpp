@@ -1001,6 +1001,7 @@ static void set_rel_pathlist(PlannerInfo* root, RelOptInfo* rel, Index rti, Rang
     if (set_rel_pathlist_hook) {
         (*set_rel_pathlist_hook) (root, rel, rti, rte);
     }
+    GgcSetRelPathlist(root, rel, rti, rte);
 
     /* add baserel cn gather path when gather hint switch on */
     if (IS_STREAM_PLAN && permit_gather(root, HINT_GATHER_REL)) {

@@ -712,7 +712,8 @@ typedef enum GrantObjectType {
     ACL_OBJECT_DATA_SOURCE,    /* data source */
     ACL_OBJECT_GLOBAL_SETTING, /* Global Setting */
     ACL_OBJECT_COLUMN_SETTING, /* Column Setting */
-    ACL_OBJECT_DIRECTORY       /* directory */
+    ACL_OBJECT_DIRECTORY,      /* directory */
+    ACL_OBJECT_PROPGRAPH       /* property graph */
 } GrantObjectType;
 
 typedef struct GrantStmt {
@@ -2606,6 +2607,29 @@ typedef struct CreatePropGraphStmt {
     List *vertex_tables;
     List *edge_tables;
 } CreatePropGraphStmt;
+
+typedef enum AlterPropGraphElementKind {
+    PROPGRAPH_ELEMENT_KIND_VERTEX = 1,
+    PROPGRAPH_ELEMENT_KIND_EDGE = 2
+} AlterPropGraphElementKind;
+
+typedef struct AlterPropGraphStmt {
+    NodeTag type;
+    RangeVar *pgname;
+    bool missing_ok;
+    List *add_vertex_tables;
+    List *add_edge_tables;
+    List *drop_vertex_tables;
+    List *drop_edge_tables;
+    DropBehavior drop_behavior;
+    AlterPropGraphElementKind element_kind;
+    const char *element_alias;
+    List *add_labels;
+    const char *drop_label;
+    const char *alter_label;
+    struct PropGraphProperties *add_properties;
+    List *drop_properties;
+} AlterPropGraphStmt;
 
 typedef struct PropGraphVertex {
     NodeTag type;

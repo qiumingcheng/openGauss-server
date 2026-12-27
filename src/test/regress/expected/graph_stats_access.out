@@ -1,0 +1,191 @@
+\set ECHO none
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_denied 
+--------------
+ 
+(1 row)
+
+ stats_denied 
+--------------
+ 
+(1 row)
+
+ stats_denied 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_denied 
+--------------
+ 
+(1 row)
+
+ stats_denied 
+--------------
+ 
+(1 row)
+
+ stats_denied 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_denied 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_denied 
+--------------
+ 
+(1 row)
+
+ stats_denied 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_denied 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_denied 
+--------------
+ 
+(1 row)
+
+ stats_denied 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ pg_stat_reset_single_table_counters 
+-------------------------------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ stats_assert 
+--------------
+ 
+(1 row)
+
+ pg_graph_statistic_drop | pg_graph_statistic_drop 
+-------------------------+-------------------------
+                         | 
+(1 row)
+
+       ?column?        
+-----------------------
+ graph_stats_access_ok
+(1 row)
+

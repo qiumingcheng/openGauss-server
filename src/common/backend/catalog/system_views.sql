@@ -548,6 +548,8 @@ CREATE VIEW pg_catalog.pg_ext_stats AS
 
 REVOKE ALL on pg_statistic FROM public;
 REVOKE ALL on pg_statistic_ext FROM public;
+REVOKE ALL on pg_graph_statistic FROM public;
+REVOKE ALL on pg_graph_statistic_data FROM public;
 
 CREATE VIEW pg_locks AS
     SELECT * FROM pg_catalog.pg_lock_status() AS L;

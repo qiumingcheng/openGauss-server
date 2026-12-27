@@ -241,6 +241,8 @@ typedef struct GraphSessionOptState
     List *route_cardinalities;
     void *ubt_workspaces[GGC_UBT_WORKSPACE_CACHE_SIZE];
     int  ubt_num_workspaces;
+    const GgcGraphDiagnosticOps *diagnostic_ops;
+    bool diagnostic_gucs_registered;
 } GraphSessionOptState;
 
 static inline GraphSessionOptState *
@@ -327,6 +329,15 @@ GgcSessionUbtWorkspacePush(void *workspace, MemoryContext workspace_context)
 #define route_candidate_mode (G_OPT->route_candidate_mode)
 #define route_regions (G_OPT->route_regions)
 #define route_cardinalities (G_OPT->route_cardinalities)
+#define diagnostic_ops (G_OPT->diagnostic_ops)
+
+static const GgcAdjProviderV2 *
+graph_diagnostic_wrapper(const GgcAdjProviderV2 *provider, int mode, int pause_ms)
+{
+	if (!diagnostic_ops)
+		elog(ERROR, "graph diagnostics are not registered");
+	return diagnostic_ops->wrap(provider, mode, pause_ms);
+}
 
 static Plan *pgq_plan_fixed_path(PlannerInfo *root, RelOptInfo *rel,
 								  GraphExpandPath *best_path, List *tlist,
@@ -1494,7 +1505,6 @@ pgq_fallback_estimates(PlannerInfo *root, const int *stage_rtis,
 		n = get_variable_numdistinct(&data, &isdefault, false);
 		if (!isdefault && n > 0)
 			fanouts[i] = Max(edge->tuples / n, 1.0e-6);
-		ReleaseVariableStats(data);
 		if (directions[i] != GGC_UNDIRECTED)
 		{
 			Expr *value = pgq_estimated_lookup_value(root,
@@ -1506,11 +1516,48 @@ pgq_fallback_estimates(PlannerInfo *root, const int *stage_rtis,
 					src->vartype, exprType((Node *) value), BTEqualStrategyNumber);
 				RestrictInfo *lookup = pgq_lookup_restriction(root, src, value,
 					equality);
+				double selec = clause_selectivity(root,
+					(Node *) lookup, stage_rtis[i], JOIN_INNER, NULL);
 
-				fanouts[i] = Max(edge->tuples * clause_selectivity(root,
-					(Node *) lookup, stage_rtis[i], JOIN_INNER, NULL), 1.0e-6);
+				/*
+				 * openGauss single-node var_eq_const applies histogram bucket-width
+				 * scaling to non-MCV constants, which can drastically underestimate
+				 * equality fanout inside sparse integer ID ranges. Preserve the
+				 * standard non-MCV uniform floor (1 - sumcommon - nullfrac) / otherdistinct
+				 * while keeping higher MCV estimates untouched.
+				 */
+				if (HeapTupleIsValid(data.statsTuple) && !isdefault && n > 0)
+				{
+					Form_pg_statistic stats = (Form_pg_statistic) GETSTRUCT(data.statsTuple);
+					float4 *numbers = NULL;
+					int nnumbers = 0;
+					double sumcommon = 0.0;
+					double pg_floor;
+					double otherdistinct;
+
+					if (get_attstatsslot(data.statsTuple, data.atttype, data.atttypmod,
+						STATISTIC_KIND_MCV, InvalidOid, NULL, NULL, NULL,
+						&numbers, &nnumbers))
+					{
+						for (int k = 0; k < nnumbers; k++)
+							sumcommon += numbers[k];
+					}
+					pg_floor = 1.0 - sumcommon - stats->stanullfrac;
+					CLAMP_PROBABILITY(pg_floor);
+					otherdistinct = n - nnumbers;
+					if (otherdistinct > 1.0)
+						pg_floor /= otherdistinct;
+					if (nnumbers > 0 && pg_floor > numbers[nnumbers - 1])
+						pg_floor = numbers[nnumbers - 1];
+					if (numbers != NULL)
+						free_attstatsslot(data.atttype, NULL, 0, numbers, nnumbers);
+					if (selec < pg_floor)
+						selec = pg_floor;
+				}
+				fanouts[i] = Max(edge->tuples * selec, 1.0e-6);
 			}
 		}
+		ReleaseVariableStats(data);
 		examine_variable(root, (Node *) dst, 0, &data);
 		data.enablePossion = false;
 		n = get_variable_numdistinct(&data, &isdefault, false);
@@ -3300,6 +3347,56 @@ test_fixed_set_join_pathlist(PlannerInfo *root, RelOptInfo *joinrel,
 	}
 }
 
+static void
+test_fixed_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
+							Index rti, RangeTblEntry *rte)
+{
+	Path *subpath = NULL;
+	GraphExpandPath *path;
+
+	if (!test_config.enabled || rte->rtekind != RTE_RELATION ||
+		rte->relid != test_config.request_relid ||
+		rel->reloptkind != RELOPT_BASEREL || !target_has_request_columns(rel, rti))
+		return;
+	foreach_ptr(Path, candidate, rel->pathlist)
+		if (!subpath || compare_path_costs(candidate, subpath, TOTAL_COST) < 0)
+			subpath = candidate;
+	if (!subpath)
+		return;
+	path = makeNode(GraphExpandPath);
+	path->path.pathtype = T_GraphExpand;
+	path->path.parent = rel;
+	path->path.pathtarget = rel->reltarget;
+	path->path.param_info = subpath->param_info;
+	path->path.dop = 1;
+	path->path.rows = Max(subpath->rows, 1.0);
+	path->path.startup_cost = subpath->startup_cost;
+	path->path.total_cost = subpath->startup_cost + 0.0001;
+	path->path.pathkeys = NIL;
+	path->path.locator_type = LOCATOR_TYPE_NONE;
+	path->flags = 0;
+	path->kind = GRAPH_EXPAND_PGQ_FIXED;
+	path->hop_count = (int) test_config.stage_count;
+	path->distinct_endpoints = test_config.endpoint_set;
+	path->graph_paths = list_make1(subpath);
+	path->graph_private = serialize_config();
+	/* Explicit runtime-test mode only, activated by test_graph_fixed_config.
+	 * It synthesizes paths from a request table for lifecycle/fault tests.
+	 * Natural CBO tests use test_graph_cbo_config and the separate join hook.
+	 * Preserve the anchor child: add_path must not free it as dominated. */
+	rel->pathlist = NIL;
+	add_path(root, rel, &path->path);
+	set_cheapest(rel);
+}
+
+void
+GgcSetRelPathlist(PlannerInfo *root, RelOptInfo *rel,
+                  Index rti, RangeTblEntry *rte)
+{
+	if (unlikely(u_sess->opt_cxt.graph_opt_cxt != NULL && test_config.enabled))
+		test_fixed_set_rel_pathlist(root, rel, rti, rte);
+}
+
 RelOptInfo *
 GgcRouteGraphJoinSearch(PlannerInfo *root, int levels_needed, List *initial_rels)
 {
@@ -3680,6 +3777,7 @@ pgq_plan_fixed_path(PlannerInfo *root, RelOptInfo *rel,
 	return &scan->scan.plan;
 }
 
+#include "graph_pgq_diagnostic.inc"
 #include "graph_pgq_exec.inc"
 
 /* -------------------------------------------------------------------------

@@ -1,0 +1,55 @@
+\set ECHO none
+ membership_check 
+------------------
+ 
+(1 row)
+
+ membership_check 
+------------------
+ 
+(1 row)
+
+ membership_check 
+------------------
+ 
+(1 row)
+
+ membership_check 
+------------------
+ 
+(1 row)
+
+ membership_check 
+------------------
+ 
+(1 row)
+
+ membership_assert 
+-------------------
+ 
+(1 row)
+
+ membership_assert 
+-------------------
+ 
+(1 row)
+
+ membership_assert 
+-------------------
+ 
+(1 row)
+
+        phase        |                             statistics                              | ordinary_mark | native_mark 
+---------------------+---------------------------------------------------------------------+---------------+-------------
+ initial             | logical=READY generation=1 physical=READY generation=1 cost=MISSING |             1 |           1
+ membership_revoked  | logical=STALE generation=0 physical=STALE generation=0 cost=MISSING |             1 |           2
+ membership_restored | logical=READY generation=1 physical=READY generation=1 cost=MISSING |             1 |           3
+ role_noinherit      | logical=STALE generation=0 physical=STALE generation=0 cost=MISSING |             1 |           4
+ role_inherit        | logical=READY generation=1 physical=READY generation=1 cost=MISSING |             1 |           5
+(5 rows)
+
+         ?column?          
+---------------------------
+ graph_stats_membership_ok
+(1 row)
+

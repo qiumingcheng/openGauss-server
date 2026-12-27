@@ -1747,6 +1747,26 @@ static void _outCreatePropGraphStmt(StringInfo str, CreatePropGraphStmt *node)
     WRITE_NODE_FIELD(edge_tables);
 }
 
+static void _outAlterPropGraphStmt(StringInfo str, AlterPropGraphStmt *node)
+{
+    WRITE_NODE_TYPE("ALTERPROPGRAPHSTMT");
+
+    WRITE_NODE_FIELD(pgname);
+    WRITE_BOOL_FIELD(missing_ok);
+    WRITE_NODE_FIELD(add_vertex_tables);
+    WRITE_NODE_FIELD(add_edge_tables);
+    WRITE_NODE_FIELD(drop_vertex_tables);
+    WRITE_NODE_FIELD(drop_edge_tables);
+    WRITE_ENUM_FIELD(drop_behavior, DropBehavior);
+    WRITE_ENUM_FIELD(element_kind, AlterPropGraphElementKind);
+    WRITE_STRING_FIELD(element_alias);
+    WRITE_NODE_FIELD(add_labels);
+    WRITE_STRING_FIELD(drop_label);
+    WRITE_STRING_FIELD(alter_label);
+    WRITE_NODE_FIELD(add_properties);
+    WRITE_NODE_FIELD(drop_properties);
+}
+
 static void _outPropGraphVertex(StringInfo str, PropGraphVertex *node)
 {
     WRITE_NODE_TYPE("PROPGRAPHVERTEX");
@@ -7273,6 +7293,9 @@ static void _outNode(StringInfo str, const void* obj)
                 break;
             case T_CreatePropGraphStmt:
                 _outCreatePropGraphStmt(str, (CreatePropGraphStmt*)obj);
+                break;
+            case T_AlterPropGraphStmt:
+                _outAlterPropGraphStmt(str, (AlterPropGraphStmt*)obj);
                 break;
             case T_PropGraphVertex:
                 _outPropGraphVertex(str, (PropGraphVertex*)obj);

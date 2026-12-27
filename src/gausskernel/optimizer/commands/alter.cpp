@@ -406,6 +406,7 @@ ExecRenameStmt(RenameStmt *stmt)
         case OBJECT_INDEX:
         case OBJECT_FOREIGN_TABLE:
         case OBJECT_STREAM:
+        case OBJECT_PROPGRAPH:
             return RenameRelation(stmt);
 
         case OBJECT_COLUMN:
@@ -490,6 +491,7 @@ ObjectAddress ExecAlterObjectSchemaStmt(AlterObjectSchemaStmt* stmt, ObjectAddre
         case OBJECT_MATVIEW:
         case OBJECT_FOREIGN_TABLE:
         case OBJECT_STREAM:
+        case OBJECT_PROPGRAPH:
             if (stmt->objectType == OBJECT_STREAM)
                 ereport(ERROR,
                     (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -1032,6 +1034,18 @@ ObjectAddress ExecAlterOwnerStmt(AlterOwnerStmt* stmt)
         case OBJECT_TRIGGER:
             return AlterTriggerOwner(stmt->relation, strVal(linitial(stmt->object)), newowner);
             break;
+        case OBJECT_PROPGRAPH: {
+            Oid relid = RangeVarGetRelidExtended(stmt->relation, AccessExclusiveLock,
+                false, false, false, false, RangeVarCallbackOwnsRelation, NULL);
+            if (get_rel_relkind(relid) != RELKIND_PROPGRAPH) {
+                ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+                    errmsg("\"%s\" is not a property graph", stmt->relation->relname)));
+            }
+            ATExecChangeOwner(relid, newowner, false, AccessExclusiveLock);
+            ObjectAddress address;
+            ObjectAddressSet(address, RelationRelationId, relid);
+            return address;
+        }
         default:
             ereport(ERROR,
                 (errcode(ERRCODE_UNRECOGNIZED_NODE_TYPE),

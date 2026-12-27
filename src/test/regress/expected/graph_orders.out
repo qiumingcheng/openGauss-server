@@ -1,0 +1,5 @@
+CREATE DATABASE graph_orders_db DBCOMPATIBILITY 'PG';
+\c graph_orders_db
+SET enable_default_ustore_table = on;
+\set ECHO none
+graph start orders and bound keys: ok

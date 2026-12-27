@@ -135,6 +135,8 @@ const struct AclObjectType {
         ACL_ALL_DDL_RIGHTS_RELATION, gettext_noop("invalid privilege type %s for relation")},
     {ACL_OBJECT_SEQUENCE, ACL_ALL_RIGHTS_SEQUENCE, ACL_ALL_DDL_RIGHTS_SEQUENCE, 
         gettext_noop("invalid privilege type %s for sequence")},
+    {ACL_OBJECT_PROPGRAPH, ACL_ALL_RIGHTS_PROPGRAPH, ACL_ALL_DDL_RIGHTS_PROPGRAPH,
+        gettext_noop("invalid privilege type %s for property graph")},
     {ACL_OBJECT_DATABASE, ACL_ALL_RIGHTS_DATABASE, ACL_ALL_DDL_RIGHTS_DATABASE, 
         gettext_noop("invalid privilege type %s for database")},
     {ACL_OBJECT_DOMAIN, ACL_ALL_RIGHTS_TYPE, ACL_ALL_DDL_RIGHTS_DOMAIN, 
@@ -699,6 +701,7 @@ static void ExecGrantStmt_oids(InternalGrant* istmt)
     switch (istmt->objtype) {
         case ACL_OBJECT_RELATION:
         case ACL_OBJECT_SEQUENCE:
+        case ACL_OBJECT_PROPGRAPH:
             ExecGrant_Relation(istmt);
             break;
         case ACL_OBJECT_DATABASE:
@@ -814,6 +817,7 @@ static List *objectNamesToOids(GrantObjectType objtype, List *objnames)
     switch (objtype) {
         case ACL_OBJECT_RELATION:
         case ACL_OBJECT_SEQUENCE:
+        case ACL_OBJECT_PROPGRAPH:
             foreach (cell, objnames) {
                 RangeVar* relvar = (RangeVar*)lfirst(cell);
                 Oid relOid;
@@ -1022,6 +1026,10 @@ static List* objectsInSchemaToOids(GrantObjectType objtype, List* nspnames)
                 objs = getRelationsInNamespace(namespaceId, RELKIND_LARGE_SEQUENCE);
                 objects = list_concat(objects, objs);
                 objs = getRelationsInNamespace(namespaceId, RELKIND_LARGE_SEQUENCE_GSC);
+                objects = list_concat(objects, objs);
+                break;
+            case ACL_OBJECT_PROPGRAPH:
+                objs = getRelationsInNamespace(namespaceId, RELKIND_PROPGRAPH);
                 objects = list_concat(objects, objs);
                 break;
             case ACL_OBJECT_FUNCTION: {
@@ -1849,8 +1857,9 @@ static void expand_all_col_privileges(
 
         if (curr_att == BucketIdAttributeNumber && !relhasbucket)
             continue;
-        /* Views don't have any system columns at all */
-        if ((classForm->relkind == RELKIND_VIEW || classForm->relkind == RELKIND_CONTQUERY) 
+        /* Views and property graphs don't have any system columns at all */
+        if ((classForm->relkind == RELKIND_VIEW || classForm->relkind == RELKIND_CONTQUERY ||
+             classForm->relkind == RELKIND_PROPGRAPH)
             && curr_att < 0)
             continue;
 
@@ -2066,12 +2075,22 @@ static void ExecGrantRelationTypeCheck(Form_pg_class classTuple, const InternalG
                 errcause("GRANT/REVOKE SEQUENCE only support sequence objects."),
                     erraction("Check GRANT/REVOKE syntax to obtain the supported object types.")));
 
+    /* Used GRANT PROPERTY GRAPH on a non-property-graph? */
+    if (istmt->objtype == ACL_OBJECT_PROPGRAPH && classTuple->relkind != RELKIND_PROPGRAPH)
+        ereport(ERROR, (errmodule(MOD_SEC_FE), errcode(ERRCODE_WRONG_OBJECT_TYPE),
+            errmsg("wrong object type"), errdetail("\"%s\" is not a property graph", NameStr(classTuple->relname)),
+                errcause("GRANT/REVOKE PROPERTY GRAPH only support property graph objects."),
+                    erraction("Check GRANT/REVOKE syntax to obtain the supported object types.")));
+
     /* Adjust the default permissions based on object type */
     if (istmt->all_privs && istmt->privileges == ACL_NO_RIGHTS && istmt->ddl_privileges == ACL_NO_DDL_RIGHTS) {
         if (RELKIND_IS_SEQUENCE(classTuple->relkind)) {
             *privileges = ACL_ALL_RIGHTS_SEQUENCE;
             *ddlPrivileges = (t_thrd.proc->workingVersionNum >= PRIVS_VERSION_NUM) ?
                 ACL_ALL_DDL_RIGHTS_SEQUENCE : ACL_NO_DDL_RIGHTS;
+        } else if (classTuple->relkind == RELKIND_PROPGRAPH) {
+            *privileges = ACL_ALL_RIGHTS_PROPGRAPH;
+            *ddlPrivileges = ACL_NO_DDL_RIGHTS;
         } else {
             *privileges = ACL_ALL_RIGHTS_RELATION;
             *ddlPrivileges = (t_thrd.proc->workingVersionNum >= PRIVS_VERSION_NUM) ?
@@ -2104,6 +2123,12 @@ static void ExecGrantRelationPrivilegesCheck(Form_pg_class tuple, AclMode* privi
             *ddlprivileges &= (AclMode)ACL_ALL_DDL_RIGHTS_SEQUENCE;
             *privileges &= (AclMode)ACL_ALL_RIGHTS_SEQUENCE;
         }
+    } else if (tuple->relkind == RELKIND_PROPGRAPH) {
+        if (*privileges & ~((AclMode)ACL_ALL_RIGHTS_PROPGRAPH)) {
+            ereport(ERROR, (errmodule(MOD_SEC), errcode(ERRCODE_INVALID_GRANT_OPERATION),
+                errmsg("invalid privilege type for property graph \"%s\"", NameStr(tuple->relname))));
+        }
+        *ddlprivileges &= (AclMode)ACL_ALL_DDL_RIGHTS_PROPGRAPH;
     } else {
         if (*privileges & ~((AclMode)ACL_ALL_RIGHTS_RELATION)) {
             /*
@@ -2227,6 +2252,9 @@ void ExecGrant_Relation(InternalGrant* istmt)
                 case RELKIND_SEQUENCE_GSC:
                 case RELKIND_LARGE_SEQUENCE_GSC:
                     old_acl = acldefault(ACL_OBJECT_SEQUENCE, ownerId);
+                    break;
+                case RELKIND_PROPGRAPH:
+                    old_acl = acldefault(ACL_OBJECT_PROPGRAPH, ownerId);
                     break;
                 default:
                     old_acl = acldefault(ACL_OBJECT_RELATION, ownerId);
@@ -5268,6 +5296,9 @@ AclMode pg_class_aclmask(Oid table_oid, Oid roleid, AclMode mask, AclMaskHow how
             case RELKIND_SEQUENCE_GSC:
             case RELKIND_LARGE_SEQUENCE_GSC:
                 acl = acldefault(ACL_OBJECT_SEQUENCE, ownerId);
+                break;
+            case RELKIND_PROPGRAPH:
+                acl = acldefault(ACL_OBJECT_PROPGRAPH, ownerId);
                 break;
             default:
                 acl = acldefault(ACL_OBJECT_RELATION, ownerId);

@@ -100,11 +100,15 @@ GgcRegisterIndexLease(const GgcAdjProviderV2 *provider,
 {
     List **listp;
 
-    if (provider == GetGgcBtreeAdjProvider())
-        return;
     if (!ops || ops->struct_size != sizeof(*ops) ||
         ops->version != GGC_INDEX_LEASE_VERSION || !ops->begin || !ops->finish)
         elog(ERROR, "invalid graph index lease registration");
+    if (provider == GetGgcBtreeAdjProvider())
+    {
+        if (ops != GetGgcBtreeIndexLeaseOps())
+            elog(ERROR, "graph index lease already registered");
+        return;
+    }
     GgcRegisterAdjProvider(provider);
     listp = session_provider_list();
     foreach_ptr(GgcRegisteredAdjProvider, entry, *listp)
@@ -141,11 +145,15 @@ GgcRegisterProviderSetup(const GgcAdjProviderV2 *provider,
 {
     List **listp;
 
-    if (provider == GetGgcBtreeAdjProvider())
-        return;
     if (!ops || ops->struct_size != sizeof(*ops) ||
         ops->version != GGC_PROVIDER_SETUP_VERSION || !ops->validate_open)
         elog(ERROR, "invalid graph provider setup registration");
+    if (provider == GetGgcBtreeAdjProvider())
+    {
+        if (ops != GetGgcBtreeProviderSetupOps())
+            elog(ERROR, "graph provider setup already registered");
+        return;
+    }
     GgcRegisterAdjProvider(provider);
     listp = session_provider_list();
     foreach_ptr(GgcRegisteredAdjProvider, entry, *listp)

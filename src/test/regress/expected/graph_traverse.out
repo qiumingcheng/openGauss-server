@@ -1,0 +1,5 @@
+CREATE DATABASE graph_traverse_db DBCOMPATIBILITY 'PG';
+\c graph_traverse_db
+SET enable_default_ustore_table = on;
+\set ECHO none
+graph traversal modes, shortest witnesses, visibility and ACLs: ok

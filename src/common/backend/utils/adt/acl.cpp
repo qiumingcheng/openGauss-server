@@ -118,6 +118,7 @@ const struct AclObjType {
 } acl_obj_type[] = {
     {ACL_OBJECT_COLUMN, ACL_NO_RIGHTS, ACL_NO_RIGHTS},
     {ACL_OBJECT_SEQUENCE, ACL_NO_RIGHTS, ACL_ALL_RIGHTS_SEQUENCE},
+    {ACL_OBJECT_PROPGRAPH, ACL_NO_RIGHTS, ACL_ALL_RIGHTS_PROPGRAPH},
     {ACL_OBJECT_DATABASE, (ACL_CREATE_TEMP | ACL_CONNECT), ACL_ALL_RIGHTS_DATABASE},
     {ACL_OBJECT_FUNCTION, ACL_EXECUTE, ACL_ALL_RIGHTS_FUNCTION},
     {ACL_OBJECT_PACKAGE, ACL_NO_RIGHTS, ACL_ALL_RIGHTS_PACKAGE},
@@ -867,6 +868,9 @@ Datum acldefault_sql(PG_FUNCTION_ARGS)
     switch (objtypec) {
         case 'c':
             objtype = ACL_OBJECT_COLUMN;
+            break;
+        case 'g':
+            objtype = ACL_OBJECT_PROPGRAPH;
             break;
         case 'r':
             objtype = ACL_OBJECT_RELATION;
@@ -5287,6 +5291,7 @@ void initialize_acl(void)
          * pg_auth_members rows
          */
         CacheRegisterSessionSyscacheCallback(AUTHMEMROLEMEM, RoleMembershipCacheCallback, (Datum)0);
+        CacheRegisterSessionSyscacheCallback(AUTHOID, RoleMembershipCacheCallback, (Datum)0);
     }
 }
 

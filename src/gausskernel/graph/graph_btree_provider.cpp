@@ -41,6 +41,7 @@ struct GgcAdjScanV2
     Relation    edge;
     Relation    index;
     IndexScanDesc index_scan;
+    TupleTableSlot *recheck_slot;
     Oid         equality_function;
     uint32      endpoint;
     uint64      ordinal;
@@ -418,6 +419,33 @@ btree_getnext(GgcAdjScanV2 *scan, GgcAdjItemV2 *items, int capacity)
             scan->primed = false;
             continue;
         }
+        /*
+         * For Ustore in-place UPDATE/DELETE within the current transaction,
+         * UBTree marks candidate entries with xs_recheck_itup = true because
+         * the heap TID may now hold a different indexed key or INCLUDE value.
+         * Recheck against the visible Ustore tuple right here so downstream
+         * TID-based batch/direct fetches never emit stale or duplicate rows.
+         */
+        if (unlikely(scan->index_scan->xs_recheck_itup))
+        {
+            MemoryContext recheck_ctx = scan->request.estate ?
+                scan->request.estate->es_query_cxt : scan->request.scan_context;
+            MemoryContext prev = MemoryContextSwitchTo(recheck_ctx);
+            bool matched;
+
+            if (scan->recheck_slot == NULL)
+                scan->recheck_slot = graph_slot_create(scan->edge, NULL);
+            matched = graph_index_fetch_heap(scan->index_scan, scan->recheck_slot);
+            ExecClearTuple(scan->recheck_slot);
+            if (BufferIsValid(scan->index_scan->xs_cbuf))
+            {
+                ReleaseBuffer(scan->index_scan->xs_cbuf);
+                scan->index_scan->xs_cbuf = InvalidBuffer;
+            }
+            MemoryContextSwitchTo(prev);
+            if (!matched)
+                continue;
+        }
         if (scan->array_probe)
         {
             bool        isnull;
@@ -521,6 +549,11 @@ btree_finish_lease(GgcAdjScanV2 *scan, const GgcIndexLease *lease,
 static void
 close_scan(GgcAdjScanV2 *scan)
 {
+    if (scan->recheck_slot)
+    {
+        ExecDropSingleTupleTableSlot(scan->recheck_slot);
+        scan->recheck_slot = NULL;
+    }
     if (scan->index_scan)
         index_endscan(scan->index_scan);
     if (scan->index)

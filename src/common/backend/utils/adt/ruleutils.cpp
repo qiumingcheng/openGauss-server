@@ -43,6 +43,11 @@
 #include "catalog/pg_partition.h"
 #include "catalog/pg_partition_fn.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_propgraph_element.h"
+#include "catalog/pg_propgraph_element_label.h"
+#include "catalog/pg_propgraph_label.h"
+#include "catalog/pg_propgraph_label_property.h"
+#include "catalog/pg_propgraph_property.h"
 #include "catalog/pg_rewrite.h"
 #include "catalog/pg_synonym.h"
 #include "catalog/pg_trigger.h"
@@ -475,6 +480,298 @@ static bool has_schema_privileges_of_viewoid(Oid viewoid)
  *				  only return the SELECT part of a view
  * ----------
  */
+typedef struct pg_propgraph_oid_str_pair {
+    Oid oid;
+    char *str;
+} pg_propgraph_oid_str_pair;
+
+typedef struct pg_propgraph_prop_pair {
+    char *name;
+    Node *expr;
+} pg_propgraph_prop_pair;
+
+static int
+pg_propgraph_oid_str_cmp(const void *a, const void *b)
+{
+    const pg_propgraph_oid_str_pair *pa = (const pg_propgraph_oid_str_pair *)a;
+    const pg_propgraph_oid_str_pair *pb = (const pg_propgraph_oid_str_pair *)b;
+    return strcmp(pa->str, pb->str);
+}
+
+static int
+pg_propgraph_prop_cmp(const void *a, const void *b)
+{
+    const pg_propgraph_prop_pair *pa = (const pg_propgraph_prop_pair *)a;
+    const pg_propgraph_prop_pair *pb = (const pg_propgraph_prop_pair *)b;
+    return strcmp(pa->name, pb->name);
+}
+
+static void
+make_propgraphdef_properties(StringInfo buf, Oid ellabelid, Oid elrelid)
+{
+    Relation plprel;
+    ScanKeyData scankey[1];
+    SysScanDesc scan;
+    HeapTuple tup;
+    List *outlist = NIL;
+
+    plprel = heap_open(PropgraphLabelPropertyRelationId, AccessShareLock);
+    ScanKeyInit(&scankey[0],
+                Anum_pg_propgraph_label_property_plpellabelid,
+                BTEqualStrategyNumber, F_OIDEQ,
+                ObjectIdGetDatum(ellabelid));
+    scan = systable_beginscan(plprel, PropgraphLabelPropertyLabelPropIndexId, true, NULL, 1, scankey);
+    while (HeapTupleIsValid(tup = systable_getnext(scan))) {
+        Form_pg_propgraph_label_property plpform = (Form_pg_propgraph_label_property)GETSTRUCT(tup);
+        Datum exprDatum;
+        bool isnull;
+        char *tmp;
+        Node *expr;
+        pg_propgraph_prop_pair *pair;
+
+        exprDatum = heap_getattr(tup, Anum_pg_propgraph_label_property_plpexpr, RelationGetDescr(plprel), &isnull);
+        Assert(!isnull);
+        tmp = TextDatumGetCString(exprDatum);
+        expr = (Node *)stringToNode(tmp);
+        pfree(tmp);
+
+        pair = (pg_propgraph_prop_pair *)palloc(sizeof(pg_propgraph_prop_pair));
+        pair->name = get_propgraph_property_name(plpform->plppropid);
+        pair->expr = expr;
+        outlist = lappend(outlist, pair);
+    }
+    systable_endscan(scan);
+    heap_close(plprel, AccessShareLock);
+
+    if (outlist != NIL) {
+        int count = list_length(outlist);
+        pg_propgraph_prop_pair *arr = (pg_propgraph_prop_pair *)palloc(sizeof(pg_propgraph_prop_pair) * count);
+        ListCell *lc;
+        int idx = 0;
+        List *context = deparse_context_for(get_relation_name(elrelid), elrelid);
+
+        foreach (lc, outlist) {
+            arr[idx++] = *(pg_propgraph_prop_pair *)lfirst(lc);
+        }
+        qsort(arr, count, sizeof(pg_propgraph_prop_pair), pg_propgraph_prop_cmp);
+
+        appendStringInfoString(buf, " PROPERTIES (");
+        for (int i = 0; i < count; i++) {
+            if (i > 0) {
+                appendStringInfoString(buf, ", ");
+            }
+            if (IsA(arr[i].expr, Var) &&
+                strcmp(arr[i].name, get_attname(elrelid, ((Var *)arr[i].expr)->varattno)) == 0) {
+                appendStringInfoString(buf, quote_identifier(arr[i].name));
+            } else {
+                appendStringInfo(buf, "%s AS %s",
+                                 deparse_expression_pretty(arr[i].expr, context, false, false, 0, 0),
+                                 quote_identifier(arr[i].name));
+            }
+        }
+        appendStringInfoChar(buf, ')');
+        pfree(arr);
+    } else {
+        appendStringInfoString(buf, " NO PROPERTIES");
+    }
+}
+
+static void
+make_propgraphdef_labels(StringInfo buf, Oid elid, const char *elalias, Oid elrelid)
+{
+    Relation pglrel;
+    ScanKeyData scankey[1];
+    SysScanDesc scan;
+    HeapTuple tup;
+    List *label_list = NIL;
+    int count;
+
+    pglrel = heap_open(PropgraphElementLabelRelationId, AccessShareLock);
+    ScanKeyInit(&scankey[0],
+                Anum_pg_propgraph_element_label_pgelelid,
+                BTEqualStrategyNumber, F_OIDEQ,
+                ObjectIdGetDatum(elid));
+    scan = systable_beginscan(pglrel, PropgraphElementLabelElementLabelIndexId, true, NULL, 1, scankey);
+    while (HeapTupleIsValid(tup = systable_getnext(scan))) {
+        Form_pg_propgraph_element_label pgelform = (Form_pg_propgraph_element_label)GETSTRUCT(tup);
+        pg_propgraph_oid_str_pair *osp = (pg_propgraph_oid_str_pair *)palloc(sizeof(pg_propgraph_oid_str_pair));
+        osp->oid = HeapTupleGetOid(tup);
+        osp->str = get_propgraph_label_name(pgelform->pgellabelid);
+        label_list = lappend(label_list, osp);
+    }
+    systable_endscan(scan);
+    heap_close(pglrel, AccessShareLock);
+
+    count = list_length(label_list);
+    Assert(count > 0);
+
+    pg_propgraph_oid_str_pair *arr = (pg_propgraph_oid_str_pair *)palloc(sizeof(pg_propgraph_oid_str_pair) * count);
+    ListCell *lc;
+    int idx = 0;
+    foreach (lc, label_list) {
+        arr[idx++] = *(pg_propgraph_oid_str_pair *)lfirst(lc);
+    }
+    qsort(arr, count, sizeof(pg_propgraph_oid_str_pair), pg_propgraph_oid_str_cmp);
+
+    for (int i = 0; i < count; i++) {
+        if (strcmp(arr[i].str, elalias) == 0) {
+            if (count != 1) {
+                appendStringInfoString(buf, " DEFAULT LABEL");
+            }
+        } else {
+            appendStringInfo(buf, " LABEL %s", quote_identifier(arr[i].str));
+        }
+        make_propgraphdef_properties(buf, arr[i].oid, elrelid);
+    }
+    pfree(arr);
+}
+
+static void
+make_propgraphdef_elements(StringInfo buf, Oid pgrelid, char pgekind)
+{
+    Relation pgerel;
+    ScanKeyData scankey[1];
+    SysScanDesc scan;
+    bool first = true;
+    HeapTuple tup;
+
+    pgerel = heap_open(PropgraphElementRelationId, AccessShareLock);
+    ScanKeyInit(&scankey[0],
+                Anum_pg_propgraph_element_pgepgid,
+                BTEqualStrategyNumber, F_OIDEQ,
+                ObjectIdGetDatum(pgrelid));
+    scan = systable_beginscan(pgerel, PropgraphElementAliasIndexId, true, NULL, 1, scankey);
+    while (HeapTupleIsValid(tup = systable_getnext(scan))) {
+        Form_pg_propgraph_element pgeform = (Form_pg_propgraph_element)GETSTRUCT(tup);
+        char *relname;
+        Datum datum;
+        bool isnull;
+
+        if (pgeform->pgekind != pgekind) {
+            continue;
+        }
+        if (first) {
+            appendStringInfo(buf, "\n    %s TABLES (\n", pgekind == PGEKIND_VERTEX ? "VERTEX" : "EDGE");
+            first = false;
+        } else {
+            appendStringInfoString(buf, ",\n");
+        }
+
+        relname = get_rel_name(pgeform->pgerelid);
+        if (relname && strcmp(relname, NameStr(pgeform->pgealias)) == 0) {
+            appendStringInfo(buf, "        %s", generate_relation_name(pgeform->pgerelid, NIL));
+        } else {
+            appendStringInfo(buf, "        %s AS %s",
+                             generate_relation_name(pgeform->pgerelid, NIL),
+                             quote_identifier(NameStr(pgeform->pgealias)));
+        }
+
+        datum = heap_getattr(tup, Anum_pg_propgraph_element_pgekey, RelationGetDescr(pgerel), &isnull);
+        if (!isnull) {
+            appendStringInfoString(buf, " KEY (");
+            decompile_column_index_array(datum, pgeform->pgerelid, buf);
+            appendStringInfoChar(buf, ')');
+        } else {
+            elog(ERROR, "null pgekey for element %u", HeapTupleGetOid(tup));
+        }
+
+        if (pgekind == PGEKIND_EDGE) {
+            Datum srckey;
+            Datum srcref;
+            Datum destkey;
+            Datum destref;
+            HeapTuple tup2;
+            Form_pg_propgraph_element pgeform2;
+
+            datum = heap_getattr(tup, Anum_pg_propgraph_element_pgesrckey, RelationGetDescr(pgerel), &isnull);
+            srckey = isnull ? 0 : datum;
+            datum = heap_getattr(tup, Anum_pg_propgraph_element_pgesrcref, RelationGetDescr(pgerel), &isnull);
+            srcref = isnull ? 0 : datum;
+            datum = heap_getattr(tup, Anum_pg_propgraph_element_pgedestkey, RelationGetDescr(pgerel), &isnull);
+            destkey = isnull ? 0 : datum;
+            datum = heap_getattr(tup, Anum_pg_propgraph_element_pgedestref, RelationGetDescr(pgerel), &isnull);
+            destref = isnull ? 0 : datum;
+
+            appendStringInfoString(buf, " SOURCE");
+            tup2 = SearchSysCache1(PROPGRAPHELOID, ObjectIdGetDatum(pgeform->pgesrcvertexid));
+            if (!HeapTupleIsValid(tup2)) {
+                elog(ERROR, "cache lookup failed for property graph element %u", pgeform->pgesrcvertexid);
+            }
+            pgeform2 = (Form_pg_propgraph_element)GETSTRUCT(tup2);
+            if (srckey) {
+                appendStringInfoString(buf, " KEY (");
+                decompile_column_index_array(srckey, pgeform->pgerelid, buf);
+                appendStringInfo(buf, ") REFERENCES %s (", quote_identifier(NameStr(pgeform2->pgealias)));
+                decompile_column_index_array(srcref, pgeform2->pgerelid, buf);
+                appendStringInfoChar(buf, ')');
+            } else {
+                appendStringInfo(buf, " %s ", quote_identifier(NameStr(pgeform2->pgealias)));
+            }
+            ReleaseSysCache(tup2);
+
+            appendStringInfoString(buf, " DESTINATION");
+            tup2 = SearchSysCache1(PROPGRAPHELOID, ObjectIdGetDatum(pgeform->pgedestvertexid));
+            if (!HeapTupleIsValid(tup2)) {
+                elog(ERROR, "cache lookup failed for property graph element %u", pgeform->pgedestvertexid);
+            }
+            pgeform2 = (Form_pg_propgraph_element)GETSTRUCT(tup2);
+            if (destkey) {
+                appendStringInfoString(buf, " KEY (");
+                decompile_column_index_array(destkey, pgeform->pgerelid, buf);
+                appendStringInfo(buf, ") REFERENCES %s (", quote_identifier(NameStr(pgeform2->pgealias)));
+                decompile_column_index_array(destref, pgeform2->pgerelid, buf);
+                appendStringInfoChar(buf, ')');
+            } else {
+                appendStringInfo(buf, " %s", quote_identifier(NameStr(pgeform2->pgealias)));
+            }
+            ReleaseSysCache(tup2);
+        }
+
+        make_propgraphdef_labels(buf, HeapTupleGetOid(tup), NameStr(pgeform->pgealias), pgeform->pgerelid);
+    }
+    if (!first) {
+        appendStringInfoString(buf, "\n    )");
+    }
+    systable_endscan(scan);
+    heap_close(pgerel, AccessShareLock);
+}
+
+/*
+ * pg_get_propgraphdef - get the definition of a property graph
+ */
+Datum pg_get_propgraphdef(PG_FUNCTION_ARGS)
+{
+    Oid pgrelid = PG_GETARG_OID(0);
+    StringInfoData buf;
+    HeapTuple classtup;
+    Form_pg_class classform;
+    char *name;
+    char *nsp;
+
+    initStringInfo(&buf);
+
+    classtup = SearchSysCache1(RELOID, ObjectIdGetDatum(pgrelid));
+    if (!HeapTupleIsValid(classtup)) {
+        PG_RETURN_NULL();
+    }
+    classform = (Form_pg_class)GETSTRUCT(classtup);
+    name = NameStr(classform->relname);
+    if (classform->relkind != RELKIND_PROPGRAPH) {
+        ereport(ERROR,
+                (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+                 errmsg("\"%s\" is not a property graph", name)));
+    }
+    nsp = get_namespace_name(classform->relnamespace);
+    appendStringInfo(&buf, "CREATE PROPERTY GRAPH %s",
+                     quote_qualified_identifier(nsp, name));
+    ReleaseSysCache(classtup);
+
+    make_propgraphdef_elements(&buf, pgrelid, PGEKIND_VERTEX);
+    make_propgraphdef_elements(&buf, pgrelid, PGEKIND_EDGE);
+
+    PG_RETURN_TEXT_P(cstring_to_text(buf.data));
+}
+
 Datum pg_get_viewdef(PG_FUNCTION_ARGS)
 {
     /* By OID */

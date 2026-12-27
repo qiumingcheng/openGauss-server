@@ -3284,6 +3284,25 @@ static bool _equalCreatePropGraphStmt(const CreatePropGraphStmt *a, const Create
     return true;
 }
 
+static bool _equalAlterPropGraphStmt(const AlterPropGraphStmt *a, const AlterPropGraphStmt *b)
+{
+    COMPARE_NODE_FIELD(pgname);
+    COMPARE_SCALAR_FIELD(missing_ok);
+    COMPARE_NODE_FIELD(add_vertex_tables);
+    COMPARE_NODE_FIELD(add_edge_tables);
+    COMPARE_NODE_FIELD(drop_vertex_tables);
+    COMPARE_NODE_FIELD(drop_edge_tables);
+    COMPARE_SCALAR_FIELD(drop_behavior);
+    COMPARE_SCALAR_FIELD(element_kind);
+    COMPARE_STRING_FIELD(element_alias);
+    COMPARE_NODE_FIELD(add_labels);
+    COMPARE_STRING_FIELD(drop_label);
+    COMPARE_STRING_FIELD(alter_label);
+    COMPARE_NODE_FIELD(add_properties);
+    COMPARE_NODE_FIELD(drop_properties);
+    return true;
+}
+
 static bool _equalPropGraphVertex(const PropGraphVertex *a, const PropGraphVertex *b)
 {
     COMPARE_NODE_FIELD(vtable);
@@ -4967,6 +4986,9 @@ bool equal(const void* a, const void* b)
             break;
         case T_CreatePropGraphStmt:
             retval = _equalCreatePropGraphStmt((CreatePropGraphStmt*)a, (CreatePropGraphStmt*)b);
+            break;
+        case T_AlterPropGraphStmt:
+            retval = _equalAlterPropGraphStmt((AlterPropGraphStmt*)a, (AlterPropGraphStmt*)b);
             break;
         case T_PropGraphVertex:
             retval = _equalPropGraphVertex((PropGraphVertex*)a, (PropGraphVertex*)b);

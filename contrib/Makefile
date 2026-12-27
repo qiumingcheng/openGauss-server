@@ -75,7 +75,8 @@ SUBDIRS = \
 	jieba_tokenizer   \
 	shark \
 	rack_dev	\
-	ogai
+	ogai \
+	test_graph_core
 
 ifeq ($(with_openssl),yes)
 SUBDIRS += sslinfo

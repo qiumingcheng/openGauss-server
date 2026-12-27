@@ -886,6 +886,7 @@ vertex_visible(GgcFixedState *state, uint32 stage_index, Datum key)
 	GgcFixedLocalFilter *filter = &state->stages[stage_index].filter;
 	GgcFixedStageInstrumentation *instr = &state->stage_instrumentation[stage_index];
 	ScanKeyData scan_key;
+	MemoryContext old;
 	bool found = false;
 	bool index_only;
 
@@ -896,6 +897,7 @@ vertex_visible(GgcFixedState *state, uint32 stage_index, Datum key)
 		BTEqualStrategyNumber, key);
 	/* VM proves existence, not values; a predicate requires the real row. */
 	index_only = owned->vertex_index_only && filter->vertex == NULL;
+	old = MemoryContextSwitchTo(state->context);
 	rescan_vertex(state, stage_index, &scan_key, 1, index_only);
 	if (index_only)
 	{
@@ -907,7 +909,10 @@ vertex_visible(GgcFixedState *state, uint32 stage_index, Datum key)
 			/* Built-in bigint B-tree equality is exact. Never accept a lossy
 			 * answer without rechecking should the access contract change. */
 			if (owned->vertex_scan->xs_recheck)
+			{
+				MemoryContextSwitchTo(old);
 				elog(ERROR, "lossy fixed graph vertex index probe");
+			}
 			if (graph_index_tuple_visible_index_only(owned->vertex_scan,
 					ItemPointerGetBlockNumber(tid), &owned->vertex_vm_buffer))
 			{
@@ -933,9 +938,12 @@ vertex_visible(GgcFixedState *state, uint32 stage_index, Datum key)
 		found = graph_index_getnext_slot(owned->vertex_scan, ForwardScanDirection,
 			owned->vertex_slot);
 	}
+	MemoryContextSwitchTo(old);
 	if (found && filter->vertex)
 		found = filter->vertex(filter->vertex_arg, owned->vertex_slot);
+	old = MemoryContextSwitchTo(state->context);
 	release_vertex_scan(owned);
+	MemoryContextSwitchTo(old);
 	if (!found)
 		state->stage_instrumentation[stage_index].vertex_rejections++;
 	return found;

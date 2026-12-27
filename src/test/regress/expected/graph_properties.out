@@ -1,0 +1,4 @@
+CREATE DATABASE graph_properties_db DBCOMPATIBILITY 'PG';
+\c graph_properties_db
+SET enable_default_ustore_table = on;
+\set ECHO none

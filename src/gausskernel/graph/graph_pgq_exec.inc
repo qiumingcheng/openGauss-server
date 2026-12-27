@@ -384,16 +384,27 @@ fill_property_slots(PgqFixedScanState *state, const GgcFixedResult *result,
 		else
 		{
 			bool repeated = property->identity_seen && property->cached_identity == identity;
+			MemoryContext tuple_cxt = CurrentMemoryContext;
 
 			if (property->cache_valid)
 				pgq_reset_property_cache(state, property);
 			Assert(property->cache_context == NULL && property->cache_bytes == 0);
 			GgcIntegerScanKey(&key, property->index->rd_opcintype[0],
 			BTEqualStrategyNumber, Int64GetDatum(identity));
+			/*
+			 * Index scan state (e.g. UBTree lastSelfModifiedItup, killedItems,
+			 * fakeEstate/indexInfo for RecheckIndexTuple) must be allocated in
+			 * the query context, never in the caller's per-tuple memory context.
+			 */
+			MemoryContextSwitchTo(state->css->ss.ps.state->es_query_cxt);
 			index_rescan(property->scan, &key, 1, NULL, 0);
 			if (!graph_index_getnext_slot(property->scan, ForwardScanDirection, property->slot) ||
 				property->scan->xs_recheck)
+			{
+				MemoryContextSwitchTo(tuple_cxt);
 				elog(ERROR, "graph property binding has no exact visible row");
+			}
+			MemoryContextSwitchTo(tuple_cxt);
 			property->fetches++;
 			property->cached_identity = identity;
 			property->identity_seen = true;
@@ -425,8 +436,12 @@ fill_property_slots(PgqFixedScanState *state, const GgcFixedResult *result,
 		}
 		if (!cached)
 		{
+			MemoryContext tuple_cxt = CurrentMemoryContext;
+
+			MemoryContextSwitchTo(state->css->ss.ps.state->es_query_cxt);
 			ExecClearTuple(property->slot);
 			index_rescan(property->scan, NULL, 1, NULL, 0);
+			MemoryContextSwitchTo(tuple_cxt);
 		}
 	}
 }
@@ -568,7 +583,9 @@ pgq_begin_fixed(GraphExpandState *node, EState *estate, int eflags)
 		node->ss.ss_ScanTupleSlot->tts_tupleDescriptor->natts != 1)
 		elog(ERROR, "graph endpoint sets require one scalar target");
 	if (decoded->wrapper_mode != 0)
-		elog(ERROR, "graph diagnostics are not registered");
+		(void) graph_diagnostic_wrapper(
+			graph_index_provider(stages[0].primary.index_relid),
+			decoded->wrapper_mode, state->pause_ms);
 	options.column_acl = state->join_mode &&
 		(graph_index_provider(stages[0].primary.index_relid)->capabilities & GGC_CAP_COLUMN_ACL);
 	/* This test frontend declares a configurable request budget for PGQ.
@@ -758,6 +775,15 @@ pgq_exec_fixed(GraphExpandState *node)
 	int64		endpoint_anchor = 0;
 	int64		endpoint = 0;
 
+	if (node->ss.ps.ps_vec_TupFromTlist)
+	{
+		ExprDoneCond is_done;
+		TupleTableSlot *res = ExecProject(node->ss.ps.ps_ProjInfo, &is_done);
+		if (is_done == ExprMultipleResult)
+			return res;
+		node->ss.ps.ps_vec_TupFromTlist = false;
+	}
+
 next_binding:
 	CHECK_FOR_INTERRUPTS();
 	if (state->timing)
@@ -796,7 +822,14 @@ next_binding:
 		/* Next has reset the per-tuple context and filled final owned arrays.
 		 * Projection still executes exactly once, after result production. */
 		if (node->ss.ps.ps_ProjInfo)
-			slot = ExecProject(node->ss.ps.ps_ProjInfo, NULL);
+		{
+			ExprDoneCond is_done;
+			TupleTableSlot *res = ExecProject(node->ss.ps.ps_ProjInfo, &is_done);
+			if (is_done == ExprEndResult)
+				goto next_binding;
+			node->ss.ps.ps_vec_TupFromTlist = (is_done == ExprMultipleResult);
+			return res;
+		}
 		return slot;
 	}
 	if (state->timing)
@@ -842,7 +875,22 @@ next_binding:
 
 project_result:
 	if (node->ss.ps.ps_ProjInfo)
-		slot = ExecProject(node->ss.ps.ps_ProjInfo, NULL);
+	{
+		ExprDoneCond is_done;
+		TupleTableSlot *res = ExecProject(node->ss.ps.ps_ProjInfo, &is_done);
+		if (is_done == ExprEndResult)
+		{
+			if (state->timing)
+			{
+				INSTR_TIME_SET_CURRENT_FAST(finished);
+				INSTR_TIME_SUBTRACT(finished, started);
+				state->result_build_us += INSTR_TIME_GET_MILLISEC(finished) * 1000.0;
+			}
+			goto next_binding;
+		}
+		node->ss.ps.ps_vec_TupFromTlist = (is_done == ExprMultipleResult);
+		slot = res;
+	}
 	if (state->timing)
 	{
 		INSTR_TIME_SET_CURRENT_FAST(finished);
@@ -885,6 +933,7 @@ pgq_rescan_fixed(GraphExpandState *node)
 {
 	PgqFixedScanState *state = (PgqFixedScanState *) node->graph_state;
 
+	node->ss.ps.ps_vec_TupFromTlist = false;
 	for (int i = 0; i < state->property_count; i++)
 		pgq_reset_property_cache(state, &state->properties[i]);
 	if (state->meet)

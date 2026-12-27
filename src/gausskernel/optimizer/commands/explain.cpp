@@ -723,17 +723,23 @@ static void ExplainOneQuery(
      */
     int nest_level = apply_set_hint(query);
     AFTER_EXPLAIN_APPLY_SET_HINT();
+    const char* saved_debug_query_string = t_thrd.postgres_cxt.debug_query_string;
     PG_TRY();
     {
+        if (queryString != NULL) {
+            t_thrd.postgres_cxt.debug_query_string = queryString;
+        }
         plan = pg_plan_query(query, CURSOR_OPT_SPQ_OK, params, true);
     }
     PG_CATCH();
     {
+        t_thrd.postgres_cxt.debug_query_string = saved_debug_query_string;
         recover_set_hint(nest_level);
         AFTER_EXPLAIN_RECOVER_SET_HINT();
         PG_RE_THROW();
     }
     PG_END_TRY();
+    t_thrd.postgres_cxt.debug_query_string = saved_debug_query_string;
 
     recover_set_hint(nest_level);
     AFTER_EXPLAIN_RECOVER_SET_HINT();

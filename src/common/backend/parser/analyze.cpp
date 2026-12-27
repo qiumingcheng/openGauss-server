@@ -6251,6 +6251,13 @@ static void transformLockingClause(ParseState* pstate, Query* qry, LockingClause
                                            NOKEYUPDATE_KEYSHARE_ERRMSG),
                                     parser_errposition(pstate, thisrel->location)));
                             break;
+                        case RTE_GRAPH_TABLE:
+                            ereport(ERROR,
+                                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                                    errmsg("SELECT FOR UPDATE/SHARE%s cannot be applied to GRAPH_TABLE",
+                                           NOKEYUPDATE_KEYSHARE_ERRMSG),
+                                    parser_errposition(pstate, thisrel->location)));
+                            break;
                         default:
                             ereport(ERROR,
                                 (errcode(ERRCODE_UNRECOGNIZED_NODE_TYPE),

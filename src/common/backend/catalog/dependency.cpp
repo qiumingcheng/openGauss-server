@@ -958,7 +958,27 @@ static bool shouldDeletePgTypeEntry(Oid typeOid, Oid viewOid)
     return true;
 }
 
-static bool shouldKeepDependView(DropBehavior behavior, const ObjectAddress* origObject)
+static bool isPropGraphObject(const ObjectAddress* obj)
+{
+    if (obj == NULL) {
+        return false;
+    }
+    ObjectClass objClass = getObjectClass(obj);
+    if (objClass == OCLASS_PROPGRAPH_ELEMENT ||
+        objClass == OCLASS_PROPGRAPH_ELEMENT_LABEL ||
+        objClass == OCLASS_PROPGRAPH_LABEL ||
+        objClass == OCLASS_PROPGRAPH_LABEL_PROPERTY ||
+        objClass == OCLASS_PROPGRAPH_PROPERTY) {
+        return true;
+    }
+    if (objClass == OCLASS_CLASS && get_rel_relkind(obj->objectId) == RELKIND_PROPGRAPH) {
+        return true;
+    }
+    return false;
+}
+
+static bool shouldKeepDependView(
+    DropBehavior behavior, const ObjectAddress* origObject, const ObjectAddresses* targetObjects)
 {
     /*
      * return true if drop package, no need to consider behavior, because
@@ -970,6 +990,23 @@ static bool shouldKeepDependView(DropBehavior behavior, const ObjectAddress* ori
 
     if (behavior != DROP_RESTRICT) {
         return false;
+    }
+
+    /*
+     * Property graph objects and their sub-objects must not silently decouple
+     * dependent views, because GRAPH_TABLE view definitions reference graph,
+     * label, and property OIDs directly.
+     */
+    if (isPropGraphObject(origObject)) {
+        return false;
+    }
+    if (targetObjects != NULL) {
+        for (int i = 0; i < targetObjects->numrefs; i++) {
+            if ((targetObjects->extras[i].flags & DEPFLAG_ORIGINAL) &&
+                isPropGraphObject(&targetObjects->refs[i])) {
+                return false;
+            }
+        }
     }
 
     if (origObject == NULL || getObjectClass(origObject) == OCLASS_CLASS ||
@@ -1048,7 +1085,7 @@ void reportDependentObjects(
      * In restrict mode, we check targetObjects, remove object entries related to views from targetObjects,
      * and ensure that no errors are reported due to deleting table fields that have view references.
      */
-    if (shouldKeepDependView(behavior, origObject)) {
+    if (shouldKeepDependView(behavior, origObject, targetObjects)) {
         ObjectAddresses* newTargetObjects = new_object_addresses();
         List* originalObjs = NIL;
         Oid viewOid = InvalidOid;
@@ -2200,12 +2237,13 @@ static bool find_expr_references_walker(Node* node, find_expr_references_context
 
             switch (rte->rtekind) {
                 case RTE_RELATION:
+                case RTE_GRAPH_TABLE:
                     add_object_address(OCLASS_CLASS, rte->relid, 0, context->addrs);
                     /*
                      * Relation may be referenced from one synonym,
                      * which is necessary to record the raw dependency before view decoupling.
                      */
-                    if (OidIsValid(rte->refSynOid)) {
+                    if (rte->rtekind == RTE_RELATION && OidIsValid(rte->refSynOid)) {
                         add_object_address(OCLASS_SYNONYM, rte->refSynOid, 0, context->addrs);
                     }
                     break;
@@ -3586,25 +3624,121 @@ char* getObjectDescription(const ObjectAddress* object)
             break;
         }
 
-        case OCLASS_PROPGRAPH_ELEMENT:
-            appendStringInfo(&buffer, _("property graph element %u"), object->objectId);
-            break;
+        case OCLASS_PROPGRAPH_ELEMENT: {
+            HeapTuple tup;
+            Form_pg_propgraph_element pgeform;
+            StringInfoData rel;
 
-        case OCLASS_PROPGRAPH_ELEMENT_LABEL:
-            appendStringInfo(&buffer, _("property graph element label %u"), object->objectId);
+            tup = SearchSysCache1(PROPGRAPHELOID, ObjectIdGetDatum(object->objectId));
+            if (!HeapTupleIsValid(tup)) {
+                elog(ERROR, "cache lookup failed for property graph element %u", object->objectId);
+            }
+            pgeform = (Form_pg_propgraph_element)GETSTRUCT(tup);
+            initStringInfo(&rel);
+            getRelationDescription(&rel, pgeform->pgepgid);
+            if (pgeform->pgekind == PGEKIND_VERTEX) {
+                appendStringInfo(&buffer, _("vertex %s of %s"), NameStr(pgeform->pgealias), rel.data);
+            } else if (pgeform->pgekind == PGEKIND_EDGE) {
+                appendStringInfo(&buffer, _("edge %s of %s"), NameStr(pgeform->pgealias), rel.data);
+            } else {
+                appendStringInfo(&buffer, "??? element %s of %s", NameStr(pgeform->pgealias), rel.data);
+            }
+            pfree(rel.data);
+            ReleaseSysCache(tup);
             break;
+        }
 
-        case OCLASS_PROPGRAPH_LABEL:
-            appendStringInfo(&buffer, _("property graph label %u"), object->objectId);
-            break;
+        case OCLASS_PROPGRAPH_ELEMENT_LABEL: {
+            Relation rel;
+            ScanKeyData skey[1];
+            SysScanDesc scan;
+            HeapTuple tuple;
+            Form_pg_propgraph_element_label pgelform;
+            ObjectAddress oa;
 
-        case OCLASS_PROPGRAPH_LABEL_PROPERTY:
-            appendStringInfo(&buffer, _("property graph label property %u"), object->objectId);
+            rel = heap_open(PropgraphElementLabelRelationId, AccessShareLock);
+            ScanKeyInit(&skey[0], ObjectIdAttributeNumber, BTEqualStrategyNumber, F_OIDEQ,
+                        ObjectIdGetDatum(object->objectId));
+            scan = systable_beginscan(rel, PropgraphElementLabelObjectIndexId, true, NULL, 1, skey);
+            tuple = systable_getnext(scan);
+            if (!HeapTupleIsValid(tuple)) {
+                systable_endscan(scan);
+                heap_close(rel, AccessShareLock);
+                elog(ERROR, "could not find tuple for element label %u", object->objectId);
+            }
+            pgelform = (Form_pg_propgraph_element_label)GETSTRUCT(tuple);
+            ObjectAddressSet(oa, PropgraphElementRelationId, pgelform->pgelelid);
+            appendStringInfo(&buffer, _("label %s of %s"),
+                             get_propgraph_label_name(pgelform->pgellabelid),
+                             getObjectDescription(&oa));
+            systable_endscan(scan);
+            heap_close(rel, AccessShareLock);
             break;
+        }
 
-        case OCLASS_PROPGRAPH_PROPERTY:
-            appendStringInfo(&buffer, _("property graph property %u"), object->objectId);
+        case OCLASS_PROPGRAPH_LABEL: {
+            HeapTuple tuple;
+            Form_pg_propgraph_label pglform;
+            StringInfoData rel;
+
+            tuple = SearchSysCache1(PROPGRAPHLABELOID, ObjectIdGetDatum(object->objectId));
+            if (!HeapTupleIsValid(tuple)) {
+                elog(ERROR, "could not find tuple for label %u", object->objectId);
+            }
+            pglform = (Form_pg_propgraph_label)GETSTRUCT(tuple);
+            initStringInfo(&rel);
+            getRelationDescription(&rel, pglform->pglpgid);
+            appendStringInfo(&buffer, _("label %s of %s"), NameStr(pglform->pgllabel), rel.data);
+            pfree(rel.data);
+            ReleaseSysCache(tuple);
             break;
+        }
+
+        case OCLASS_PROPGRAPH_LABEL_PROPERTY: {
+            Relation rel;
+            ScanKeyData skey[1];
+            SysScanDesc scan;
+            HeapTuple tuple;
+            Form_pg_propgraph_label_property plpform;
+            ObjectAddress oa;
+
+            rel = heap_open(PropgraphLabelPropertyRelationId, AccessShareLock);
+            ScanKeyInit(&skey[0], ObjectIdAttributeNumber, BTEqualStrategyNumber, F_OIDEQ,
+                        ObjectIdGetDatum(object->objectId));
+            scan = systable_beginscan(rel, PropgraphLabelPropertyObjectIndexId, true, NULL, 1, skey);
+            tuple = systable_getnext(scan);
+            if (!HeapTupleIsValid(tuple)) {
+                systable_endscan(scan);
+                heap_close(rel, AccessShareLock);
+                elog(ERROR, "could not find tuple for label property %u", object->objectId);
+            }
+            plpform = (Form_pg_propgraph_label_property)GETSTRUCT(tuple);
+            ObjectAddressSet(oa, PropgraphElementLabelRelationId, plpform->plpellabelid);
+            appendStringInfo(&buffer, _("property %s of %s"),
+                             get_propgraph_property_name(plpform->plppropid),
+                             getObjectDescription(&oa));
+            systable_endscan(scan);
+            heap_close(rel, AccessShareLock);
+            break;
+        }
+
+        case OCLASS_PROPGRAPH_PROPERTY: {
+            HeapTuple tuple;
+            Form_pg_propgraph_property pgpform;
+            StringInfoData rel;
+
+            tuple = SearchSysCache1(PROPGRAPHPROPOID, ObjectIdGetDatum(object->objectId));
+            if (!HeapTupleIsValid(tuple)) {
+                elog(ERROR, "could not find tuple for property %u", object->objectId);
+            }
+            pgpform = (Form_pg_propgraph_property)GETSTRUCT(tuple);
+            initStringInfo(&rel);
+            getRelationDescription(&rel, pgpform->pgppgid);
+            appendStringInfo(&buffer, _("property %s of %s"), NameStr(pgpform->pgpname), rel.data);
+            pfree(rel.data);
+            ReleaseSysCache(tuple);
+            break;
+        }
 
         case OCLASS_GRAPH_STATISTIC:
             appendStringInfo(&buffer, _("graph statistic %u"), object->objectId);

@@ -43,6 +43,11 @@
 #include "catalog/pg_opfamily.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_propgraph_element.h"
+#include "catalog/pg_propgraph_element_label.h"
+#include "catalog/pg_propgraph_label.h"
+#include "catalog/pg_propgraph_label_property.h"
+#include "catalog/pg_propgraph_property.h"
 #include "catalog/pg_publication.h"
 #include "catalog/pg_publication_rel.h"
 #include "catalog/gs_package.h"
@@ -2290,6 +2295,9 @@ static void getRelationTypeDescription(StringInfo buffer, Oid relid, int32 objec
                case RELKIND_VIEW:
                        appendStringInfoString(buffer, "view");
                        break;
+               case RELKIND_PROPGRAPH:
+                       appendStringInfoString(buffer, "property graph");
+                       break;
                case RELKIND_COMPOSITE_TYPE:
                        appendStringInfoString(buffer, "composite type");
                        break;
@@ -2325,6 +2333,8 @@ get_relkind_objtype(char relkind)
             return OBJECT_SEQUENCE_GSC;
         case RELKIND_VIEW:
             return OBJECT_VIEW;
+        case RELKIND_PROPGRAPH:
+            return OBJECT_PROPGRAPH;
         case RELKIND_MATVIEW:
             return OBJECT_MATVIEW;
         case RELKIND_FOREIGN_TABLE:
@@ -3218,14 +3228,127 @@ getObjectIdentityParts(const ObjectAddress *object,
                 break;
             }
 
-        case OCLASS_PROPGRAPH_ELEMENT:
-        case OCLASS_PROPGRAPH_ELEMENT_LABEL:
-        case OCLASS_PROPGRAPH_LABEL:
-        case OCLASS_PROPGRAPH_LABEL_PROPERTY:
-        case OCLASS_PROPGRAPH_PROPERTY:
+        case OCLASS_PROPGRAPH_ELEMENT: {
+            HeapTuple tup;
+            Form_pg_propgraph_element pge;
+
+            tup = SearchSysCache1(PROPGRAPHELOID, ObjectIdGetDatum(object->objectId));
+            if (!HeapTupleIsValid(tup)) {
+                elog(ERROR, "cache lookup failed for property graph element %u", object->objectId);
+            }
+            pge = (Form_pg_propgraph_element)GETSTRUCT(tup);
+            appendStringInfo(&buffer, "%s of property graph ", quote_identifier(NameStr(pge->pgealias)));
+            getRelationIdentity(&buffer, pge->pgepgid, objname);
+            if (objname) {
+                *objname = lappend(*objname, pstrdup(NameStr(pge->pgealias)));
+            }
+            ReleaseSysCache(tup);
+            break;
+        }
+
+        case OCLASS_PROPGRAPH_LABEL: {
+            HeapTuple tup;
+            Form_pg_propgraph_label pgl;
+
+            tup = SearchSysCache1(PROPGRAPHLABELOID, ObjectIdGetDatum(object->objectId));
+            if (!HeapTupleIsValid(tup)) {
+                elog(ERROR, "cache lookup failed for property graph label %u", object->objectId);
+            }
+            pgl = (Form_pg_propgraph_label)GETSTRUCT(tup);
+            appendStringInfo(&buffer, "%s of property graph ", quote_identifier(NameStr(pgl->pgllabel)));
+            getRelationIdentity(&buffer, pgl->pglpgid, objname);
+            if (objname) {
+                *objname = lappend(*objname, pstrdup(NameStr(pgl->pgllabel)));
+            }
+            ReleaseSysCache(tup);
+            break;
+        }
+
+        case OCLASS_PROPGRAPH_PROPERTY: {
+            HeapTuple tup;
+            Form_pg_propgraph_property pgp;
+
+            tup = SearchSysCache1(PROPGRAPHPROPOID, ObjectIdGetDatum(object->objectId));
+            if (!HeapTupleIsValid(tup)) {
+                elog(ERROR, "cache lookup failed for property graph property %u", object->objectId);
+            }
+            pgp = (Form_pg_propgraph_property)GETSTRUCT(tup);
+            appendStringInfo(&buffer, "%s of property graph ", quote_identifier(NameStr(pgp->pgpname)));
+            getRelationIdentity(&buffer, pgp->pgppgid, objname);
+            if (objname) {
+                *objname = lappend(*objname, pstrdup(NameStr(pgp->pgpname)));
+            }
+            ReleaseSysCache(tup);
+            break;
+        }
+
+        case OCLASS_PROPGRAPH_ELEMENT_LABEL: {
+            Relation ellabelDesc;
+            ScanKeyData skey[1];
+            SysScanDesc scan;
+            HeapTuple tup;
+            Form_pg_propgraph_element_label pgelform;
+            ObjectAddress oa;
+            char *labelname;
+
+            ellabelDesc = heap_open(PropgraphElementLabelRelationId, AccessShareLock);
+            ScanKeyInit(&skey[0], ObjectIdAttributeNumber, BTEqualStrategyNumber, F_OIDEQ,
+                        ObjectIdGetDatum(object->objectId));
+            scan = systable_beginscan(ellabelDesc, PropgraphElementLabelObjectIndexId, true, NULL, 1, skey);
+            tup = systable_getnext(scan);
+            if (!HeapTupleIsValid(tup)) {
+                systable_endscan(scan);
+                heap_close(ellabelDesc, AccessShareLock);
+                elog(ERROR, "could not find tuple for element label %u", object->objectId);
+            }
+            pgelform = (Form_pg_propgraph_element_label)GETSTRUCT(tup);
+            labelname = get_propgraph_label_name(pgelform->pgellabelid);
+            appendStringInfo(&buffer, "%s of element ", quote_identifier(labelname));
+            ObjectAddressSet(oa, PropgraphElementRelationId, pgelform->pgelelid);
+            appendStringInfoString(&buffer, getObjectIdentityParts(&oa, objname, objargs));
+            if (objname) {
+                *objname = lappend(*objname, labelname);
+            }
+            systable_endscan(scan);
+            heap_close(ellabelDesc, AccessShareLock);
+            break;
+        }
+
+        case OCLASS_PROPGRAPH_LABEL_PROPERTY: {
+            Relation lblpropDesc;
+            ScanKeyData skey[1];
+            SysScanDesc scan;
+            HeapTuple tup;
+            Form_pg_propgraph_label_property plpform;
+            ObjectAddress oa;
+            char *propname;
+
+            lblpropDesc = heap_open(PropgraphLabelPropertyRelationId, AccessShareLock);
+            ScanKeyInit(&skey[0], ObjectIdAttributeNumber, BTEqualStrategyNumber, F_OIDEQ,
+                        ObjectIdGetDatum(object->objectId));
+            scan = systable_beginscan(lblpropDesc, PropgraphLabelPropertyObjectIndexId, true, NULL, 1, skey);
+            tup = systable_getnext(scan);
+            if (!HeapTupleIsValid(tup)) {
+                systable_endscan(scan);
+                heap_close(lblpropDesc, AccessShareLock);
+                elog(ERROR, "could not find tuple for label property %u", object->objectId);
+            }
+            plpform = (Form_pg_propgraph_label_property)GETSTRUCT(tup);
+            propname = get_propgraph_property_name(plpform->plppropid);
+            appendStringInfo(&buffer, "%s of label ", quote_identifier(propname));
+            ObjectAddressSet(oa, PropgraphElementLabelRelationId, plpform->plpellabelid);
+            appendStringInfoString(&buffer, getObjectIdentityParts(&oa, objname, objargs));
+            if (objname) {
+                *objname = lappend(*objname, propname);
+            }
+            systable_endscan(scan);
+            heap_close(lblpropDesc, AccessShareLock);
+            break;
+        }
+
         case OCLASS_GRAPH_STATISTIC:
             if (objname)
-                *objname = NIL;
+                *objname = list_make1(psprintf("%u", object->objectId));
             appendStringInfo(&buffer, "%u", object->objectId);
             break;
 
@@ -3409,6 +3532,64 @@ pg_identify_object(PG_FUNCTION_ARGS)
  
     htup = heap_form_tuple(tupdesc, values, nulls);
  
+    PG_RETURN_DATUM(HeapTupleGetDatum(htup));
+}
+
+static ArrayType *
+strlist_to_textarray_addr(List *list)
+{
+    int nitems = list_length(list);
+    Datum *elems;
+    int i = 0;
+    ListCell *lc;
+
+    if (nitems == 0) {
+        return construct_empty_array(TEXTOID);
+    }
+    elems = (Datum *)palloc(sizeof(Datum) * nitems);
+    foreach (lc, list) {
+        elems[i++] = CStringGetTextDatum((const char *)lfirst(lc));
+    }
+    return construct_array(elems, nitems, TEXTOID, -1, false, 'i');
+}
+
+Datum
+pg_identify_object_as_address(PG_FUNCTION_ARGS)
+{
+    Oid classid = PG_GETARG_OID(0);
+    Oid objid = PG_GETARG_OID(1);
+    int32 subobjid = PG_GETARG_INT32(2);
+    ObjectAddress address;
+    char *identity;
+    List *names = NIL;
+    List *args = NIL;
+    Datum values[3];
+    bool nulls[3];
+    TupleDesc tupdesc;
+    HeapTuple htup;
+
+    address.classId = classid;
+    address.objectId = objid;
+    address.objectSubId = subobjid;
+
+    tupdesc = CreateTemplateTupleDesc(3, false);
+    TupleDescInitEntry(tupdesc, (AttrNumber)1, "type", TEXTOID, -1, 0);
+    TupleDescInitEntry(tupdesc, (AttrNumber)2, "object_names", TEXTARRAYOID, -1, 0);
+    TupleDescInitEntry(tupdesc, (AttrNumber)3, "object_args", TEXTARRAYOID, -1, 0);
+    tupdesc = BlessTupleDesc(tupdesc);
+
+    values[0] = CStringGetTextDatum(getObjectTypeDescription(&address));
+    nulls[0] = false;
+
+    identity = getObjectIdentityParts(&address, &names, &args);
+    pfree(identity);
+
+    values[1] = PointerGetDatum(strlist_to_textarray_addr(names));
+    nulls[1] = false;
+    values[2] = PointerGetDatum(strlist_to_textarray_addr(args));
+    nulls[2] = false;
+
+    htup = heap_form_tuple(tupdesc, values, nulls);
     PG_RETURN_DATUM(HeapTupleGetDatum(htup));
 }
 

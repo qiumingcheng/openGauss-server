@@ -1,0 +1,18 @@
+\set ECHO none
+t
+t
+{"logical_state":1,"physical_state":1,"cost_state":1,"calibrated":true,"uncertainty_unknown":true,"logical_generation":1,"physical_generation":1,"cost_generation":1,"cost_profile_version":1,"loaded_profiles":47,"decoded_bytes":0,"startup_cost":44,"total_cost":56.149999999999999,"stages":[{"stage":1,"F":1,"B":1,"N":1,"E":1.125,"A":1,"P":1,"X":1.125,"H":1.125,"page_groups":1,"peak_restore_bytes":5334,"K":1,"R":0,"logical_fallback":false,"physical_fallback":false,"startup_cost":11,"total_cost":13.94375},{"stage":2,"F":1,"B":1,"N":1,"E":1.25,"A":1,"P":1.125,"X":1,"H":1,"page_groups":1,"peak_restore_bytes":5107,"K":1,"R":0,"logical_fallback":false,"physical_fallback":false,"startup_cost":11,"total_cost":13.862500000000001},{"stage":3,"F":1,"B":1.125,"N":1,"E":1.25,"A":1.125,"P":1.5,"X":1,"H":1,"page_groups":1,"peak_restore_bytes":4863,"K":1,"R":0,"logical_fallback":false,"physical_fallback":false,"startup_cost":11,"total_cost":13.9},{"stage":4,"F":1,"B":1.5,"N":1,"E":1.125,"A":1,"P":2.25,"X":1.625,"H":1.625,"page_groups":1,"peak_restore_bytes":4949,"K":1,"R":0,"logical_fallback":false,"physical_fallback":false,"startup_cost":11,"total_cost":14.44375}]}
+t
+t
+t
+t
+t
+ERROR:  bounded graph statistics planner load exceeded its selected profile budget
+CONTEXT:  referenced column: test_graph_path_cost
+ERROR:  bounded graph statistics planner load exceeded its byte budget
+CONTEXT:  referenced column: test_graph_path_cost
+t
+t
+t
+t
+t

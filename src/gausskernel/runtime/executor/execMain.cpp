@@ -1085,7 +1085,7 @@ static bool ExecCheckRTEPerms(RangeTblEntry *rte)
          * If we lack any permissions that exist only as relation permissions,
          * we can fail straight away.
          */
-        if (remainingPerms & ~(ACL_SELECT | ACL_INSERT | ACL_UPDATE)) {
+        if (rte->relkind == RELKIND_PROPGRAPH || (remainingPerms & ~(ACL_SELECT | ACL_INSERT | ACL_UPDATE))) {
             gstrace_exit(GS_TRC_ID_ExecCheckRTEPerms);
             return false;
         }

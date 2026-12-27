@@ -1,0 +1,11 @@
+CREATE DATABASE graph_resources_db DBCOMPATIBILITY 'PG';
+\c graph_resources_db
+SET enable_default_ustore_table = on;
+-- Standalone resource/frontier acceptance; run in an isolated test database.
+-- Requires installed test_graph_core and the ordinary B-tree provider only.
+\set ECHO none
+               ?column?                
+---------------------------------------
+ graph resource/frontier checks passed
+(1 row)
+

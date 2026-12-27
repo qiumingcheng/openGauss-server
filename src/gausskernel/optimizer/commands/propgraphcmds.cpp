@@ -1207,6 +1207,496 @@ get_element_label_property_names(Oid ellabeloid)
     return result;
 }
 
+static List *
+get_graph_property_ids(Oid graphid)
+{
+    Relation rel;
+    SysScanDesc scan;
+    ScanKeyData key[1];
+    HeapTuple tuple;
+    List *result = NIL;
+
+    rel = table_open(PropgraphPropertyRelationId, AccessShareLock);
+    ScanKeyInit(&key[0],
+                Anum_pg_propgraph_property_pgppgid,
+                BTEqualStrategyNumber, F_OIDEQ,
+                ObjectIdGetDatum(graphid));
+    scan = systable_beginscan(rel, PropgraphPropertyNameIndexId, true, NULL, 1, key);
+    while (HeapTupleIsValid(tuple = systable_getnext(scan))) {
+        result = lappend_oid(result, HeapTupleGetOid(tuple));
+    }
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+
+    return result;
+}
+
+static Oid
+get_vertex_oid(ParseState *pstate, Oid pgrelid, const char *alias, int location)
+{
+    HeapTuple tuple;
+    Oid peoid;
+
+    tuple = SearchSysCache2(PROPGRAPHELALIAS, ObjectIdGetDatum(pgrelid), CStringGetDatum(alias));
+    if (!HeapTupleIsValid(tuple)) {
+        ereport(ERROR,
+                (errcode(ERRCODE_UNDEFINED_OBJECT),
+                 errmsg("property graph \"%s\" has no element with alias \"%s\"",
+                        get_rel_name(pgrelid), alias),
+                 parser_errposition(pstate, location)));
+    }
+    if (((Form_pg_propgraph_element)GETSTRUCT(tuple))->pgekind != PGEKIND_VERTEX) {
+        ReleaseSysCache(tuple);
+        ereport(ERROR,
+                (errcode(ERRCODE_SYNTAX_ERROR),
+                 errmsg("element \"%s\" of property graph \"%s\" is not a vertex",
+                        alias, get_rel_name(pgrelid)),
+                 parser_errposition(pstate, location)));
+    }
+    peoid = HeapTupleGetOid(tuple);
+    ReleaseSysCache(tuple);
+    return peoid;
+}
+
+static Oid
+get_edge_oid(ParseState *pstate, Oid pgrelid, const char *alias, int location)
+{
+    HeapTuple tuple;
+    Oid peoid;
+
+    tuple = SearchSysCache2(PROPGRAPHELALIAS, ObjectIdGetDatum(pgrelid), CStringGetDatum(alias));
+    if (!HeapTupleIsValid(tuple)) {
+        ereport(ERROR,
+                (errcode(ERRCODE_UNDEFINED_OBJECT),
+                 errmsg("property graph \"%s\" has no element with alias \"%s\"",
+                        get_rel_name(pgrelid), alias),
+                 parser_errposition(pstate, location)));
+    }
+    if (((Form_pg_propgraph_element)GETSTRUCT(tuple))->pgekind != PGEKIND_EDGE) {
+        ReleaseSysCache(tuple);
+        ereport(ERROR,
+                (errcode(ERRCODE_SYNTAX_ERROR),
+                 errmsg("element \"%s\" of property graph \"%s\" is not an edge",
+                        alias, get_rel_name(pgrelid)),
+                 parser_errposition(pstate, location)));
+    }
+    peoid = HeapTupleGetOid(tuple);
+    ReleaseSysCache(tuple);
+    return peoid;
+}
+
+static Oid
+get_element_relid(Oid peid)
+{
+    HeapTuple tuple;
+    Oid pgerelid;
+
+    tuple = SearchSysCache1(PROPGRAPHELOID, ObjectIdGetDatum(peid));
+    if (!HeapTupleIsValid(tuple)) {
+        elog(ERROR, "cache lookup failed for property graph element %u", peid);
+    }
+    pgerelid = ((Form_pg_propgraph_element)GETSTRUCT(tuple))->pgerelid;
+    ReleaseSysCache(tuple);
+    return pgerelid;
+}
+
+/*
+ * ALTER PROPERTY GRAPH
+ */
+ObjectAddress
+AlterPropGraph(ParseState *pstate, const AlterPropGraphStmt *stmt)
+{
+    Oid pgrelid;
+    ListCell *lc;
+    ObjectAddress pgaddress;
+
+    pgrelid = RangeVarGetRelidExtended(stmt->pgname,
+                                       ShareRowExclusiveLock,
+                                       stmt->missing_ok,
+                                       false, false, false,
+                                       RangeVarCallbackOwnsRelation,
+                                       NULL);
+    if (!OidIsValid(pgrelid)) {
+        ereport(NOTICE,
+                (errmsg("relation \"%s\" does not exist, skipping",
+                        stmt->pgname->relname)));
+        return InvalidObjectAddress;
+    }
+
+    if (get_rel_relkind(pgrelid) != RELKIND_PROPGRAPH) {
+        ereport(ERROR,
+                (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+                 errmsg("\"%s\" is not a property graph", stmt->pgname->relname)));
+    }
+
+    ObjectAddressSet(pgaddress, RelationRelationId, pgrelid);
+
+    foreach (lc, stmt->add_vertex_tables) {
+        PropGraphVertex *vertex = lfirst_node(PropGraphVertex, lc);
+        struct element_info *vinfo;
+        Relation rel;
+        Oid peoid;
+
+        vinfo = palloc0_object(struct element_info);
+        vinfo->kind = PGEKIND_VERTEX;
+        vinfo->relid = RangeVarGetRelidExtended(vertex->vtable, AccessShareLock,
+                                                false, false, false, false,
+                                                RangeVarCallbackOwnsRelation, NULL);
+        rel = table_open(vinfo->relid, NoLock);
+
+        if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP &&
+            get_rel_persistence(pgrelid) != RELPERSISTENCE_TEMP) {
+            table_close(rel, NoLock);
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+                     errmsg("cannot add temporary element table to non-temporary property graph"),
+                     errdetail("Table \"%s\" is a temporary table.", get_rel_name(vinfo->relid)),
+                     parser_errposition(pstate, vertex->vtable->location)));
+        }
+
+        if (vertex->vtable->alias) {
+            vinfo->aliasname = vertex->vtable->alias->aliasname;
+        } else {
+            vinfo->aliasname = vertex->vtable->relname;
+        }
+
+        vinfo->key = propgraph_element_get_key(pstate, vertex->vkey, rel, vinfo->aliasname, vertex->location);
+        vinfo->labels = vertex->labels;
+        table_close(rel, NoLock);
+
+        if (SearchSysCacheExists2(PROPGRAPHELALIAS,
+                                  ObjectIdGetDatum(pgrelid),
+                                  CStringGetDatum(vinfo->aliasname))) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+                     errmsg("alias \"%s\" already exists in property graph \"%s\"",
+                            vinfo->aliasname, stmt->pgname->relname),
+                     parser_errposition(pstate, vertex->vtable->location)));
+        }
+
+        peoid = insert_element_record(pgaddress, vinfo);
+
+        CommandCounterIncrement();
+        check_element_properties(peoid);
+        check_all_labels_properties(pgrelid);
+    }
+
+    foreach (lc, stmt->add_edge_tables) {
+        PropGraphEdge *edge = lfirst_node(PropGraphEdge, lc);
+        struct element_info *einfo;
+        Relation rel;
+        Relation srcrel;
+        Relation destrel;
+        Oid peoid;
+
+        einfo = palloc0_object(struct element_info);
+        einfo->kind = PGEKIND_EDGE;
+        einfo->relid = RangeVarGetRelidExtended(edge->etable, AccessShareLock,
+                                                false, false, false, false,
+                                                RangeVarCallbackOwnsRelation, NULL);
+        rel = table_open(einfo->relid, NoLock);
+
+        if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP &&
+            get_rel_persistence(pgrelid) != RELPERSISTENCE_TEMP) {
+            table_close(rel, NoLock);
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+                     errmsg("cannot add temporary element table to non-temporary property graph"),
+                     errdetail("Table \"%s\" is a temporary table.", get_rel_name(einfo->relid)),
+                     parser_errposition(pstate, edge->etable->location)));
+        }
+
+        if (edge->etable->alias) {
+            einfo->aliasname = edge->etable->alias->aliasname;
+        } else {
+            einfo->aliasname = edge->etable->relname;
+        }
+
+        einfo->key = propgraph_element_get_key(pstate, edge->ekey, rel, einfo->aliasname, edge->location);
+        einfo->srcvertexid = get_vertex_oid(pstate, pgrelid, edge->esrcvertex, edge->location);
+        einfo->destvertexid = get_vertex_oid(pstate, pgrelid, edge->edestvertex, edge->location);
+        einfo->srcrelid = get_element_relid(einfo->srcvertexid);
+        einfo->destrelid = get_element_relid(einfo->destvertexid);
+
+        srcrel = table_open(einfo->srcrelid, AccessShareLock);
+        destrel = table_open(einfo->destrelid, AccessShareLock);
+
+        propgraph_edge_get_ref_keys(pstate, edge->esrckey, edge->esrcvertexcols, rel, srcrel,
+                                    einfo->aliasname, edge->location, "SOURCE",
+                                    &einfo->srckey, &einfo->srcref, &einfo->srceqop);
+        propgraph_edge_get_ref_keys(pstate, edge->edestkey, edge->edestvertexcols, rel, destrel,
+                                    einfo->aliasname, edge->location, "DESTINATION",
+                                    &einfo->destkey, &einfo->destref, &einfo->desteqop);
+
+        einfo->labels = edge->labels;
+
+        table_close(destrel, NoLock);
+        table_close(srcrel, NoLock);
+        table_close(rel, NoLock);
+
+        if (SearchSysCacheExists2(PROPGRAPHELALIAS,
+                                  ObjectIdGetDatum(pgrelid),
+                                  CStringGetDatum(einfo->aliasname))) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+                     errmsg("alias \"%s\" already exists in property graph \"%s\"",
+                            einfo->aliasname, stmt->pgname->relname),
+                     parser_errposition(pstate, edge->etable->location)));
+        }
+
+        peoid = insert_element_record(pgaddress, einfo);
+
+        CommandCounterIncrement();
+        check_element_properties(peoid);
+        check_all_labels_properties(pgrelid);
+    }
+
+    foreach (lc, stmt->drop_vertex_tables) {
+        char *alias = strVal(lfirst(lc));
+        Oid peoid;
+        ObjectAddress obj;
+
+        peoid = get_vertex_oid(pstate, pgrelid, alias, -1);
+        ObjectAddressSet(obj, PropgraphElementRelationId, peoid);
+        performDeletion(&obj, stmt->drop_behavior, 0);
+    }
+
+    foreach (lc, stmt->drop_edge_tables) {
+        char *alias = strVal(lfirst(lc));
+        Oid peoid;
+        ObjectAddress obj;
+
+        peoid = get_edge_oid(pstate, pgrelid, alias, -1);
+        ObjectAddressSet(obj, PropgraphElementRelationId, peoid);
+        performDeletion(&obj, stmt->drop_behavior, 0);
+    }
+
+    /* Remove any orphaned pg_propgraph_label entries */
+    if (stmt->drop_vertex_tables || stmt->drop_edge_tables) {
+        foreach_oid(labeloid, get_graph_label_ids(pgrelid)) {
+            if (!get_label_element_label_ids(labeloid)) {
+                ObjectAddress obj;
+                ObjectAddressSet(obj, PropgraphLabelRelationId, labeloid);
+                performDeletion(&obj, stmt->drop_behavior, 0);
+            }
+        }
+    }
+
+    foreach (lc, stmt->add_labels) {
+        PropGraphLabelAndProperties *lp = lfirst_node(PropGraphLabelAndProperties, lc);
+        Oid peoid;
+        Oid pgerelid;
+        Oid ellabeloid;
+
+        Assert(lp->label);
+        if (stmt->element_kind == PROPGRAPH_ELEMENT_KIND_VERTEX) {
+            peoid = get_vertex_oid(pstate, pgrelid, stmt->element_alias, -1);
+        } else {
+            peoid = get_edge_oid(pstate, pgrelid, stmt->element_alias, -1);
+        }
+
+        pgerelid = get_element_relid(peoid);
+        ellabeloid = insert_label_record(pgrelid, peoid, lp->label);
+        insert_property_records(pgrelid, ellabeloid, pgerelid, lp->properties);
+
+        CommandCounterIncrement();
+        check_element_properties(peoid);
+        check_element_label_properties(ellabeloid);
+    }
+
+    if (stmt->drop_label) {
+        Oid peoid;
+        Oid labeloid;
+        Oid ellabeloid = InvalidOid;
+        ObjectAddress obj;
+        Relation ellabelrel;
+        SysScanDesc ellabelscan;
+        ScanKeyData ellabelkey[1];
+        int nlabels;
+        HeapTuple tuple;
+
+        if (stmt->element_kind == PROPGRAPH_ELEMENT_KIND_VERTEX) {
+            peoid = get_vertex_oid(pstate, pgrelid, stmt->element_alias, -1);
+        } else {
+            peoid = get_edge_oid(pstate, pgrelid, stmt->element_alias, -1);
+        }
+
+        labeloid = GetSysCacheOid2(PROPGRAPHLABELNAME,
+                                   ObjectIdGetDatum(pgrelid),
+                                   CStringGetDatum(stmt->drop_label));
+        if (!OidIsValid(labeloid)) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_UNDEFINED_OBJECT),
+                     errmsg("property graph \"%s\" element \"%s\" has no label \"%s\"",
+                            get_rel_name(pgrelid), stmt->element_alias, stmt->drop_label),
+                     parser_errposition(pstate, -1)));
+        }
+
+        ellabelrel = table_open(PropgraphElementLabelRelationId, AccessShareLock);
+        ScanKeyInit(&ellabelkey[0],
+                    Anum_pg_propgraph_element_label_pgelelid,
+                    BTEqualStrategyNumber, F_OIDEQ,
+                    ObjectIdGetDatum(peoid));
+        ellabelscan = systable_beginscan(ellabelrel, PropgraphElementLabelElementLabelIndexId,
+                                         true, NULL, 1, ellabelkey);
+        nlabels = 0;
+        while (HeapTupleIsValid(tuple = systable_getnext(ellabelscan))) {
+            Form_pg_propgraph_element_label ellabelform = (Form_pg_propgraph_element_label)GETSTRUCT(tuple);
+            nlabels++;
+            if (ellabelform->pgellabelid == labeloid) {
+                ellabeloid = HeapTupleGetOid(tuple);
+            }
+            if (nlabels > 1 && OidIsValid(ellabeloid)) {
+                break;
+            }
+        }
+        systable_endscan(ellabelscan);
+        table_close(ellabelrel, AccessShareLock);
+
+        if (!OidIsValid(ellabeloid)) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_UNDEFINED_OBJECT),
+                     errmsg("property graph \"%s\" element \"%s\" has no label \"%s\"",
+                            get_rel_name(pgrelid), stmt->element_alias, stmt->drop_label),
+                     parser_errposition(pstate, -1)));
+        }
+
+        if (nlabels == 1) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                     errmsg("cannot drop the last label from element \"%s\"",
+                            stmt->element_alias),
+                     errhint("Every element must have at least one label.")));
+        }
+
+        ObjectAddressSet(obj, PropgraphElementLabelRelationId, ellabeloid);
+        performDeletion(&obj, stmt->drop_behavior, 0);
+
+        if (!get_label_element_label_ids(labeloid)) {
+            ObjectAddressSet(obj, PropgraphLabelRelationId, labeloid);
+            performDeletion(&obj, stmt->drop_behavior, 0);
+        }
+    }
+
+    if (stmt->add_properties) {
+        Oid peoid;
+        Oid pgerelid;
+        Oid labeloid;
+        Oid ellabeloid = InvalidOid;
+
+        if (stmt->element_kind == PROPGRAPH_ELEMENT_KIND_VERTEX) {
+            peoid = get_vertex_oid(pstate, pgrelid, stmt->element_alias, -1);
+        } else {
+            peoid = get_edge_oid(pstate, pgrelid, stmt->element_alias, -1);
+        }
+
+        labeloid = GetSysCacheOid2(PROPGRAPHLABELNAME,
+                                   ObjectIdGetDatum(pgrelid),
+                                   CStringGetDatum(stmt->alter_label));
+        if (OidIsValid(labeloid)) {
+            ellabeloid = GetSysCacheOid2(PROPGRAPHELEMENTLABELELEMENTLABEL,
+                                         ObjectIdGetDatum(peoid),
+                                         ObjectIdGetDatum(labeloid));
+        }
+        if (!OidIsValid(ellabeloid)) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_UNDEFINED_OBJECT),
+                     errmsg("property graph \"%s\" element \"%s\" has no label \"%s\"",
+                            get_rel_name(pgrelid), stmt->element_alias, stmt->alter_label),
+                     parser_errposition(pstate, -1)));
+        }
+
+        pgerelid = get_element_relid(peoid);
+        insert_property_records(pgrelid, ellabeloid, pgerelid, stmt->add_properties);
+
+        CommandCounterIncrement();
+        check_element_properties(peoid);
+        check_element_label_properties(ellabeloid);
+    }
+
+    if (stmt->drop_properties) {
+        Oid peoid;
+        Oid labeloid;
+        Oid ellabeloid = InvalidOid;
+        ObjectAddress obj;
+
+        if (stmt->element_kind == PROPGRAPH_ELEMENT_KIND_VERTEX) {
+            peoid = get_vertex_oid(pstate, pgrelid, stmt->element_alias, -1);
+        } else {
+            peoid = get_edge_oid(pstate, pgrelid, stmt->element_alias, -1);
+        }
+
+        labeloid = GetSysCacheOid2(PROPGRAPHLABELNAME,
+                                   ObjectIdGetDatum(pgrelid),
+                                   CStringGetDatum(stmt->alter_label));
+        if (OidIsValid(labeloid)) {
+            ellabeloid = GetSysCacheOid2(PROPGRAPHELEMENTLABELELEMENTLABEL,
+                                         ObjectIdGetDatum(peoid),
+                                         ObjectIdGetDatum(labeloid));
+        }
+        if (!OidIsValid(ellabeloid)) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_UNDEFINED_OBJECT),
+                     errmsg("property graph \"%s\" element \"%s\" has no label \"%s\"",
+                            get_rel_name(pgrelid), stmt->element_alias, stmt->alter_label),
+                     parser_errposition(pstate, -1)));
+        }
+
+        foreach (lc, stmt->drop_properties) {
+            char *propname = strVal(lfirst(lc));
+            Oid propoid;
+            Oid plpoid = InvalidOid;
+
+            propoid = GetSysCacheOid2(PROPGRAPHPROPNAME,
+                                      ObjectIdGetDatum(pgrelid),
+                                      CStringGetDatum(propname));
+            if (OidIsValid(propoid)) {
+                plpoid = GetSysCacheOid2(PROPGRAPHLABELPROP,
+                                         ObjectIdGetDatum(ellabeloid),
+                                         ObjectIdGetDatum(propoid));
+            }
+            if (!OidIsValid(plpoid)) {
+                ereport(ERROR,
+                        (errcode(ERRCODE_UNDEFINED_OBJECT),
+                         errmsg("property graph \"%s\" element \"%s\" label \"%s\" has no property \"%s\"",
+                                get_rel_name(pgrelid), stmt->element_alias, stmt->alter_label, propname),
+                         parser_errposition(pstate, -1)));
+            }
+
+            ObjectAddressSet(obj, PropgraphLabelPropertyRelationId, plpoid);
+            performDeletion(&obj, stmt->drop_behavior, 0);
+        }
+
+        check_element_label_properties(ellabeloid);
+    }
+
+    /* Remove any orphaned pg_propgraph_property entries */
+    if (stmt->drop_properties || stmt->drop_vertex_tables || stmt->drop_edge_tables || stmt->drop_label) {
+        foreach_oid(propoid, get_graph_property_ids(pgrelid)) {
+            Relation rel;
+            SysScanDesc scan;
+            ScanKeyData key[1];
+
+            rel = table_open(PropgraphLabelPropertyRelationId, RowShareLock);
+            ScanKeyInit(&key[0],
+                        Anum_pg_propgraph_label_property_plppropid,
+                        BTEqualStrategyNumber, F_OIDEQ,
+                        ObjectIdGetDatum(propoid));
+            scan = systable_beginscan(rel, InvalidOid, false, NULL, 1, key);
+            if (!HeapTupleIsValid(systable_getnext(scan))) {
+                ObjectAddress obj;
+                ObjectAddressSet(obj, PropgraphPropertyRelationId, propoid);
+                performDeletion(&obj, stmt->drop_behavior, 0);
+            }
+            systable_endscan(scan);
+            table_close(rel, RowShareLock);
+        }
+    }
+
+    CacheInvalidateRelcacheByRelid(pgrelid);
+    return pgaddress;
+}
+
 /*
  * Generic helper for deleting one row by OID from one of the 5 PGQ catalogs.
  */

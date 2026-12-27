@@ -25,5 +25,6 @@ extern void GgcBatchEstimate(GgcTraverseRequest *r, GgcBatchCost *cost);
 extern GgcBatchRoute GgcBatchChoose(const GgcTraverseRequest *r,
 									const GgcBatchCost *cost, int starts, int targets,
 									bool allow_reverse);
+extern bool GgcEstimateGraphPathsRows(PlannerInfo *root, Node *funcexpr, double *rows);
 
 #endif

@@ -1,0 +1,5 @@
+CREATE DATABASE graph_regions_db DBCOMPATIBILITY 'PG';
+\c graph_regions_db
+SET enable_default_ustore_table = on;
+\set ECHO none
+graph regions and natural planning: ok
