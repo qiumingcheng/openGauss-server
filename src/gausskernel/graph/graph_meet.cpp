@@ -124,20 +124,62 @@ meet_build(GgcMeetState *state)
     uint32      r = state->right_hops;
     uint32      n = 0;
 
+    if (state->key_only)
+    {
+        int64       batch[512];
+
+        while (!state->right_done && n < state->capacity)
+        {
+            uint32      want = Min((uint32) lengthof(batch), state->capacity - n);
+            uint32      got;
+            MeetKey    *keys;
+
+            CHECK_FOR_INTERRUPTS();
+            got = GgcFixedNextMeetCandidates(state->right, batch, want);
+            if (got == 0)
+            {
+                state->right_done = true;
+                break;
+            }
+            if (n + got > state->allocated)
+            {
+                uint32      alloc = state->allocated ? state->allocated : Min(state->capacity, 256U);
+                Size        bytes;
+
+                while (alloc < n + got)
+                    alloc = alloc <= state->capacity / 2 ? alloc * 2 : state->capacity;
+                alloc = Min(alloc, state->capacity);
+                state->allocated = alloc;
+                bytes = (Size) state->allocated * state->row_bytes;
+                if (state->records)
+                    state->records = (int64 *) repalloc(state->records, bytes);
+                else
+                    state->records = (int64 *) MemoryContextAlloc(state->context, bytes);
+            }
+            keys = (MeetKey *) state->records;
+            for (uint32 i = 0; i < got; i++)
+            {
+                keys[n].id = batch[i];
+                keys[n].copies = 1;
+                keys[n].checked = false;
+                keys[n].visible = false;
+                n++;
+            }
+        }
+    }
+    else
     while (!state->right_done && n < state->capacity)
     {
         GgcFixedResult row;
         int64      *record;
-        int64       key;
 
         CHECK_FOR_INTERRUPTS();
-        if (!(state->key_only ? GgcFixedNextMeetCandidate(state->right, &key) :
-              GgcFixedNext(state->right, &row)))
+        if (!GgcFixedNext(state->right, &row))
         {
             state->right_done = true;
             break;
         }
-        if (!state->key_only && row.hop_count != r)
+        if (row.hop_count != r)
             elog(ERROR, "unexpected right graph meet path length");
 
         if (n == state->allocated)
@@ -150,17 +192,6 @@ meet_build(GgcMeetState *state)
                 state->records = (int64 *) repalloc(state->records, bytes);
             else
                 state->records = (int64 *) MemoryContextAlloc(state->context, bytes);
-        }
-        if (state->key_only)
-        {
-            MeetKey    *keys = (MeetKey *) state->records;
-            MeetKey     entry;
-
-            MemSet(&entry, 0, sizeof(entry));
-            entry.id = key;
-            entry.copies = 1;
-            keys[n++] = entry;
-            continue;
         }
         record = state->records + n * state->stride;
         record[0] = row.vertices[r];

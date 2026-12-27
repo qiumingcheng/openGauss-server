@@ -178,6 +178,7 @@ typedef struct GgcFixedBinding
 	uint64		ordinal;
 	const struct GgcFixedBinding *parent;
 	uint32		depth;
+	uint64		mult;
 	int64		endpoint;
 	int64		edge;
 	Datum		payload;
@@ -268,6 +269,50 @@ typedef struct GgcFixedArrayOutput
 	uint64 array_layout_updates;
 	uint64 array_layout_rebuilds;
 } GgcFixedArrayOutput;
+
+#define GGC_MEET_COVER_BATCH_MAX 128U
+#define GGC_MEET_COVER_OUT_BUF 512U
+#define GGC_MEET_COVER_PAGE_DRAIN 128U
+
+typedef struct GgcMeetKeyMult
+{
+	int64		key;
+	uint64		mult;
+} GgcMeetKeyMult;
+
+/* Covering UBTree/BTree index-only reader dedicated to meet_key_only arms. */
+typedef struct GgcMeetCoverScan
+{
+	MemoryContext context;
+	MemoryContext batch_ctx;
+	Oid			edge_relid;
+	Oid			index_relid;
+	Relation	edge_rel;
+	Relation	index_rel;
+	IndexScanDesc scan;
+	TupleTableSlot *heap_slot;
+	Buffer		vm_buf;
+	ScanKeyData eq_key;
+	bool		eq_key_ready;
+	Oid			key_type;
+	bool		key_int8;
+	/* Terminal stage streaming state */
+	GgcMeetKeyMult *parents;
+	uint32		parent_cap;
+	uint32		parent_count;
+	uint32		batch_start;
+	uint32		batch_count;
+	uint32		cur_pos;
+	bool		all_unit_mult;
+	bool		scan_active;
+	bool		multi_key;
+	bool		batch_eof;
+	int64		out_keys[GGC_MEET_COVER_OUT_BUF];
+	uint32		out_pos;
+	uint32		out_count;
+	int64		repeat_key;
+	uint64		repeat_left;
+} GgcMeetCoverScan;
 
 struct GgcFixedState
 {
@@ -360,6 +405,8 @@ struct GgcFixedState
 	uint32 endpoint_batch_limit;
 	uint32 vertex_batch_limit;
 	bool edge_index_only;
+	bool meet_fast;
+	GgcMeetCoverScan *meet_cover;
 	int64 endpoint_anchor;
 	GgcFixedArrayOutput *array_output;
 };
@@ -878,6 +925,9 @@ rescan_vertex(GgcFixedState *state, uint32 stage_index, ScanKey keys,
 		old = MemoryContextSwitchTo(state->context);
 		owned->vertex_scan = index_beginscan(owned->vertex_relation,
 			owned->vertex_index, state->startup_snapshot, nkeys, 0);
+		if (state->btree_batch_route || state->btree_int8_compare)
+			graph_bt_batch_opts(owned->vertex_scan, state->btree_batch_route,
+								state->btree_int8_compare);
 		instr->vertex_scan_starts++;
 		MemoryContextSwitchTo(old);
 	}
@@ -1251,6 +1301,7 @@ make_anchor_binding(GgcFixedState *state, int64 anchor)
 	GgcFixedBinding *binding = (GgcFixedBinding *) palloc0(sizeof(*binding));
 
 	binding->ordinal = allocate_binding_ordinal(state);
+	binding->mult = 1;
 	binding->endpoint = anchor;
 	binding->payload_isnull = true;
 	MemoryContextSwitchTo(old);
@@ -1347,6 +1398,7 @@ extend_binding(GgcFixedState *state, const GgcFixedBinding *parent,
 	child->ordinal = allocate_binding_ordinal(state);
 	child->parent = parent;
 	child->depth = stage_index + 1;
+	child->mult = 1;
 	child->endpoint = DatumGetInt64(row->candidate.opposite_key);
 	child->edge = GgcIntegerKeyValue(identity, stage->identity_type);
 	child->payload_isnull = isnull;
@@ -2356,8 +2408,682 @@ next_fixed_view(GgcFixedState *state)
 }
 
 static void
+finish_meet_cover_scan(GgcFixedState *state)
+{
+	GgcMeetCoverScan *mc = state ? state->meet_cover : NULL;
+
+	if (!mc)
+		return;
+	state->meet_cover = NULL;
+	if (BufferIsValid(mc->vm_buf))
+	{
+		ReleaseBuffer(mc->vm_buf);
+		mc->vm_buf = InvalidBuffer;
+	}
+	if (mc->heap_slot)
+	{
+		ExecClearTuple(mc->heap_slot);
+		ExecDropSingleTupleTableSlot(mc->heap_slot);
+		mc->heap_slot = NULL;
+	}
+	if (mc->scan)
+	{
+		index_endscan(mc->scan);
+		mc->scan = NULL;
+	}
+	if (mc->index_rel)
+	{
+		index_close(mc->index_rel, NoLock);
+		mc->index_rel = NULL;
+	}
+	if (mc->edge_rel)
+	{
+		table_close(mc->edge_rel, NoLock);
+		mc->edge_rel = NULL;
+	}
+	MemoryContextDelete(mc->context);
+}
+
+static inline bool
+stage_meet_cover_eligible(const GgcFixedState *state, uint32 stage_index)
+{
+	const GgcOwnedFixedStage *stage = &state->stages[stage_index];
+
+	return state->meet_fast && state->edge_index_only &&
+		stage->cover_index[0] && stage->cover_index[1] &&
+		stage->plan.payload_attnum == InvalidAttrNumber &&
+		!state->has_local_filters && !state->binding_filters &&
+		!state->input_positions && !state->reverse_stages &&
+		!state->options.batch_options.first_row &&
+		btree_value_provider(stage->provider) &&
+		GgcGetIndexLease(stage->provider) != NULL;
+}
+
+static int
+meet_key_mult_cmp(const void *a, const void *b)
+{
+	int64		ka = ((const GgcMeetKeyMult *) a)->key;
+	int64		kb = ((const GgcMeetKeyMult *) b)->key;
+
+	return ka < kb ? -1 : (ka > kb ? 1 : 0);
+}
+
+static uint32
+meet_sort_and_merge(GgcMeetKeyMult *items, uint32 count)
+{
+	uint32		out;
+
+	if (count <= 1)
+		return count;
+	if (count <= 64)
+	{
+		for (uint32 i = 1; i < count; i++)
+		{
+			GgcMeetKeyMult cur = items[i];
+			uint32		j = i;
+
+			while (j > 0 && items[j - 1].key > cur.key)
+			{
+				items[j] = items[j - 1];
+				j--;
+			}
+			items[j] = cur;
+		}
+	}
+	else
+		qsort(items, count, sizeof(*items), meet_key_mult_cmp);
+
+	out = 0;
+	for (uint32 i = 1; i < count; i++)
+	{
+		if (items[i].key == items[out].key)
+			items[out].mult += items[i].mult;
+		else
+			items[++out] = items[i];
+	}
+	return out + 1;
+}
+
+static GgcMeetCoverScan *
+meet_cover_prepare_scan(GgcFixedState *state, uint32 stage_index)
+{
+	const GgcOwnedFixedStage *stage = &state->stages[stage_index];
+	GgcMeetCoverScan *mc = state->meet_cover;
+	MemoryContext old;
+
+	if (!mc)
+	{
+		MemoryContext ctx = AllocSetContextCreate(state->context,
+			"fixed meet cover scan", ALLOCSET_SMALL_SIZES);
+
+		mc = (GgcMeetCoverScan *) MemoryContextAllocZero(ctx, sizeof(*mc));
+		mc->context = ctx;
+		mc->batch_ctx = AllocSetContextCreate(ctx, "fixed meet cover batch",
+			ALLOCSET_SMALL_SIZES);
+		mc->vm_buf = InvalidBuffer;
+		state->meet_cover = mc;
+	}
+	if (mc->scan && (mc->edge_relid != stage->plan.edge_relid ||
+					 mc->index_relid != stage->index_relid))
+	{
+		if (BufferIsValid(mc->vm_buf))
+		{
+			ReleaseBuffer(mc->vm_buf);
+			mc->vm_buf = InvalidBuffer;
+		}
+		if (mc->heap_slot)
+		{
+			ExecClearTuple(mc->heap_slot);
+			ExecDropSingleTupleTableSlot(mc->heap_slot);
+			mc->heap_slot = NULL;
+		}
+		index_endscan(mc->scan);
+		mc->scan = NULL;
+		index_close(mc->index_rel, NoLock);
+		mc->index_rel = NULL;
+		table_close(mc->edge_rel, NoLock);
+		mc->edge_rel = NULL;
+		mc->eq_key_ready = false;
+	}
+	if (!mc->scan)
+	{
+		old = MemoryContextSwitchTo(mc->context);
+		mc->edge_relid = stage->plan.edge_relid;
+		mc->index_relid = stage->index_relid;
+		mc->edge_rel = table_open(mc->edge_relid, AccessShareLock);
+		mc->index_rel = index_open(mc->index_relid, AccessShareLock);
+		mc->key_type = mc->index_rel->rd_opcintype[0];
+		mc->key_int8 = (mc->key_type == INT8OID);
+		GgcIntegerScanKey(&mc->eq_key, mc->key_type, BTEqualStrategyNumber, (Datum) 0);
+		mc->eq_key_ready = true;
+		mc->scan = index_beginscan(mc->edge_rel, mc->index_rel,
+			state->startup_snapshot, 1, 0);
+		if (state->btree_seek_hint)
+			graph_bt_seek_hint(mc->scan);
+		if (state->btree_batch_route || state->btree_int8_compare)
+			graph_bt_batch_opts(mc->scan, state->btree_batch_route,
+								state->btree_int8_compare);
+		MemoryContextSwitchTo(old);
+	}
+	return mc;
+}
+
+static void
+meet_cover_prime_batch(GgcFixedState *state, GgcMeetCoverScan *mc,
+					   const GgcOwnedFixedStage *stage,
+					   const GgcMeetKeyMult *keys, uint32 count,
+					   bool *multi_key_out)
+{
+	ScanKeyData scan_key;
+	bool		multi = (count >= 2 && stage->array_index_eligible);
+
+	MemoryContextReset(mc->batch_ctx);
+	*multi_key_out = multi;
+	scan_key = mc->eq_key;
+	if (multi)
+	{
+		MemoryContext old = MemoryContextSwitchTo(mc->batch_ctx);
+		Datum	   *arr_vals = (Datum *) palloc(sizeof(Datum) * count);
+		ArrayType  *array;
+
+		for (uint32 i = 0; i < count; i++)
+			arr_vals[i] = Int64GetDatum(keys[i].key);
+		array = construct_array(arr_vals, count, INT8OID,
+								sizeof(int64), FLOAT8PASSBYVAL, TYPALIGN_DOUBLE);
+		pfree(arr_vals);
+		MemoryContextSwitchTo(old);
+		scan_key.sk_argument = PointerGetDatum(array);
+		scan_key.sk_flags |= SK_SEARCHARRAY;
+	}
+	else
+		scan_key.sk_argument = Int64GetDatum(keys[0].key);
+
+	mc->scan->xs_want_itup = true;
+	index_rescan(mc->scan, &scan_key, 1, NULL, 0);
+}
+
+static inline uint32
+meet_cover_match_parent(GgcMeetCoverScan *mc, IndexTuple itup,
+						const GgcMeetKeyMult *batch_keys, uint32 batch_count,
+						uint32 *cur_pos)
+{
+	bool		isnull = false;
+	int64		pkey = graph_itup_get_int64_fast(itup, mc->scan->xs_itupdesc,
+							1, 0, mc->key_int8, mc->key_type, &isnull);
+	uint32		pos = *cur_pos;
+
+	if (unlikely(isnull))
+		elog(ERROR, "covering meet index scan returned null endpoint key");
+	while (pos < batch_count && batch_keys[pos].key < pkey)
+		pos++;
+	if (unlikely(pos >= batch_count || batch_keys[pos].key != pkey))
+		elog(ERROR, "covering meet array scan returned unexpected endpoint key");
+	*cur_pos = pos;
+	return pos;
+}
+
+static bool
+meet_cover_read_heap_fallback(GgcMeetCoverScan *mc,
+							  const GgcOwnedFixedStage *stage,
+							  bool multi_key,
+							  const GgcMeetKeyMult *batch_keys,
+							  uint32 batch_count, uint32 *cur_pos,
+							  int64 *opp_out, uint64 *mult_out)
+{
+	IndexScanDesc scan = mc->scan;
+	AttrNumber	opp_att = stage->plan.direction == GGC_OUT ?
+		stage->plan.destination_attnum : stage->plan.source_attnum;
+	AttrNumber	src_att = stage->plan.direction == GGC_OUT ?
+		stage->plan.source_attnum : stage->plan.destination_attnum;
+	bool		isnull = false;
+	Datum		val;
+
+	if (BufferIsValid(mc->vm_buf))
+	{
+		ReleaseBuffer(mc->vm_buf);
+		mc->vm_buf = InvalidBuffer;
+	}
+	if (unlikely(!mc->heap_slot))
+	{
+		MemoryContext old = MemoryContextSwitchTo(mc->context);
+		mc->heap_slot = graph_slot_create(mc->edge_rel, NULL);
+		MemoryContextSwitchTo(old);
+	}
+	if (!graph_index_fetch_heap(scan, mc->heap_slot))
+	{
+		ExecClearTuple(mc->heap_slot);
+		return false;
+	}
+	if (multi_key)
+	{
+		val = slot_getattr(mc->heap_slot, src_att, &isnull);
+		if (unlikely(isnull))
+		{
+			ExecClearTuple(mc->heap_slot);
+			return false;
+		}
+		int64		hkey = GgcIntegerKeyValue(val, mc->key_type);
+		uint32		pos = *cur_pos;
+
+		while (pos < batch_count && batch_keys[pos].key < hkey)
+			pos++;
+		if (pos >= batch_count || batch_keys[pos].key != hkey)
+		{
+			ExecClearTuple(mc->heap_slot);
+			return false;
+		}
+		*cur_pos = pos;
+		*mult_out = batch_keys[pos].mult;
+	}
+	else
+		*mult_out = batch_keys[0].mult;
+
+	val = slot_getattr(mc->heap_slot, opp_att, &isnull);
+	if (unlikely(isnull))
+	{
+		ExecClearTuple(mc->heap_slot);
+		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+						errmsg("visible graph edge has a null opposite endpoint")));
+	}
+	*opp_out = GgcIntegerKeyValue(val, stage->opposite_type);
+	(void) slot_getattr(mc->heap_slot, stage->plan.edge_identity_attnum, &isnull);
+	ExecClearTuple(mc->heap_slot);
+	if (unlikely(isnull))
+		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+						errmsg("visible graph edge has a null identity")));
+	return true;
+}
+
+static void
+meet_cover_check_vertices_batch(GgcFixedState *state, uint32 stage_index,
+								const GgcMeetKeyMult *cands, uint32 count,
+								bool *visible)
+{
+	GgcOwnedFixedStage *owned = state->stages[stage_index].vertex_owner;
+	GgcFixedLocalFilter *filter = &state->stages[stage_index].filter;
+	GgcFixedStageInstrumentation *instr = &state->stage_instrumentation[stage_index];
+
+	if (!owned)
+	{
+		memset(visible, true, count * sizeof(bool));
+		return;
+	}
+	if (count < 2 || !owned->vertex_index_only || filter->vertex != NULL ||
+		!GgcBtreeArrayIndexEligible(graph_index_nkeyatts(owned->vertex_index),
+			(owned->vertex_index->rd_indoption[0] & INDOPTION_DESC) != 0))
+	{
+		for (uint32 i = 0; i < count; i++)
+			visible[i] = vertex_visible(state, stage_index, Int64GetDatum(cands[i].key));
+		return;
+	}
+
+	memset(visible, 0, count * sizeof(bool));
+	instr->vertex_probes += count;
+	{
+		Oid			vtype = owned->vertex_index->rd_opcintype[0];
+		bool		vint8 = (vtype == INT8OID);
+		MemoryContext old = MemoryContextSwitchTo(state->context);
+
+		for (uint32 off = 0; off < count; off += GGC_MEET_COVER_BATCH_MAX)
+		{
+			uint32		n = Min(GGC_MEET_COVER_BATCH_MAX, count - off);
+			ScanKeyData scan_key = owned->vertex_eq_key;
+			Datum		arr_vals[GGC_MEET_COVER_BATCH_MAX];
+			ArrayType  *array;
+			uint32		pos = 0;
+			ItemPointer tid;
+
+			for (uint32 i = 0; i < n; i++)
+				arr_vals[i] = Int64GetDatum(cands[off + i].key);
+			array = construct_array(arr_vals, n, INT8OID,
+									sizeof(int64), FLOAT8PASSBYVAL, TYPALIGN_DOUBLE);
+			scan_key.sk_argument = PointerGetDatum(array);
+			scan_key.sk_flags |= SK_SEARCHARRAY;
+			rescan_vertex(state, stage_index, &scan_key, 1, true);
+			if (state->btree_seek_hint)
+				graph_bt_seek_hint(owned->vertex_scan);
+			instr->vertex_array_batches++;
+
+			while ((tid = index_getnext_tid(owned->vertex_scan, ForwardScanDirection)) != NULL)
+			{
+				CHECK_FOR_INTERRUPTS();
+				if (unlikely(owned->vertex_scan->xs_recheck))
+				{
+					pfree(array);
+					MemoryContextSwitchTo(old);
+					elog(ERROR, "lossy fixed graph vertex index probe");
+				}
+				if (graph_index_tuple_visible_index_only(owned->vertex_scan,
+						ItemPointerGetBlockNumber(tid), &owned->vertex_vm_buffer))
+				{
+					bool		isnull = false;
+					int64		vk = graph_itup_get_int64_fast(owned->vertex_scan->xs_itup,
+									owned->vertex_scan->xs_itupdesc, 1, 0, vint8, vtype, &isnull);
+
+					if (unlikely(IsolationIsSerializable()))
+						PredicateLockPage(owned->vertex_relation,
+							ItemPointerGetBlockNumber(tid), state->startup_snapshot);
+					while (pos < n && cands[off + pos].key < vk)
+						pos++;
+					if (pos < n && cands[off + pos].key == vk && !visible[off + pos])
+					{
+						visible[off + pos] = true;
+						instr->vertex_index_only++;
+					}
+					{
+						IndexTuple	extra[GGC_MEET_COVER_PAGE_DRAIN];
+						int			more = graph_bt_next_block(owned->vertex_scan,
+										ItemPointerGetBlockNumber(tid), extra,
+										GGC_MEET_COVER_PAGE_DRAIN);
+
+						for (int k = 0; k < more; k++)
+						{
+							int64		ek = graph_itup_get_int64_fast(extra[k],
+											owned->vertex_scan->xs_itupdesc, 1, 0,
+											vint8, vtype, &isnull);
+
+							while (pos < n && cands[off + pos].key < ek)
+								pos++;
+							if (pos < n && cands[off + pos].key == ek && !visible[off + pos])
+							{
+								visible[off + pos] = true;
+								instr->vertex_index_only++;
+							}
+						}
+					}
+				}
+				else
+				{
+					TupleTableSlot *vslot = ensure_vertex_slot(state, owned);
+
+					instr->vertex_heap_fetches++;
+					if (graph_index_fetch_heap(owned->vertex_scan, vslot))
+					{
+						bool		isnull = false;
+						Datum		vd = slot_getattr(vslot,
+											owned->plan.vertex_key_attnum, &isnull);
+
+						if (!isnull)
+						{
+							int64		vk = GgcIntegerKeyValue(vd, vtype);
+
+							while (pos < n && cands[off + pos].key < vk)
+								pos++;
+							if (pos < n && cands[off + pos].key == vk)
+								visible[off + pos] = true;
+						}
+						ExecClearTuple(vslot);
+					}
+				}
+			}
+			release_vertex_scan(owned);
+			pfree(array);
+		}
+		MemoryContextSwitchTo(old);
+	}
+	{
+		uint32		rej = 0;
+
+		for (uint32 i = 0; i < count; i++)
+			if (!visible[i])
+				rej++;
+		instr->vertex_rejections += rej;
+	}
+}
+
+static void
+expand_stage_meet_cover(GgcFixedState *state, uint32 stage_index)
+{
+	GgcFixedFrontier input = state->frontier;
+	GgcFixedFrontier output = {0};
+	MemoryContext output_context = state->arenas[1 - state->frontier_arena];
+	const GgcOwnedFixedStage *stage = &state->stages[stage_index];
+	GgcFixedStageInstrumentation *instr = &state->stage_instrumentation[stage_index];
+	GgcMeetCoverScan *mc;
+	GgcMeetKeyMult *parents;
+	uint32		pcount;
+	GgcMeetKeyMult *cands = NULL;
+	uint32		cand_cap = 0;
+	uint32		cand_count = 0;
+	instr_time	started;
+	MemoryContext old;
+
+	MemoryContextReset(output_context);
+	output.context = output_context;
+	if (input.count == 0)
+	{
+		state->frontier = output;
+		state->frontier_arena = 1 - state->frontier_arena;
+		return;
+	}
+	if (state->timing)
+		INSTR_TIME_SET_CURRENT_FAST(started);
+
+	mc = meet_cover_prepare_scan(state, stage_index);
+	old = MemoryContextSwitchTo(mc->context);
+	if (input.count > mc->parent_cap)
+	{
+		mc->parent_cap = Max(input.count, 64U);
+		mc->parents = mc->parents ?
+			(GgcMeetKeyMult *) repalloc(mc->parents, sizeof(*mc->parents) * mc->parent_cap) :
+			(GgcMeetKeyMult *) palloc(sizeof(*mc->parents) * mc->parent_cap);
+	}
+	parents = mc->parents;
+	for (uint32 i = 0; i < input.count; i++)
+	{
+		parents[i].key = input.items[i]->endpoint;
+		parents[i].mult = input.items[i]->mult ? input.items[i]->mult : 1;
+	}
+	pcount = meet_sort_and_merge(parents, input.count);
+
+	cand_cap = 128U;
+	cands = (GgcMeetKeyMult *) palloc(sizeof(*cands) * cand_cap);
+	MemoryContextSwitchTo(old);
+
+	instr->executions++;
+	instr->input_bindings += input.count;
+	instr->batch.parent_bindings += input.count;
+	instr->batch.endpoint_requests += pcount;
+
+	for (uint32 bstart = 0; bstart < pcount; )
+	{
+		uint32		bcount = stage->array_index_eligible ?
+			Min(GGC_MEET_COVER_BATCH_MAX, pcount - bstart) : 1U;
+		bool		multi_key = false;
+		uint32		cur_pos = 0;
+		ItemPointer tid;
+
+		meet_cover_prime_batch(state, mc, stage, parents + bstart, bcount, &multi_key);
+		instr->batch.endpoint_batches++;
+		if (multi_key)
+			instr->edge_array_batches++;
+
+		while ((tid = index_getnext_tid(mc->scan, ForwardScanDirection)) != NULL)
+		{
+			ItemPointerData root = *tid;
+			int64		opp_val;
+			uint64		pmult;
+
+			CHECK_FOR_INTERRUPTS();
+			if (unlikely(!ItemPointerIsValid(&root) || mc->scan->xs_recheck))
+				elog(ERROR, "covering meet reader requires exact heap TID");
+			if (graph_index_tuple_visible_index_only(mc->scan,
+					ItemPointerGetBlockNumber(&root), &mc->vm_buf))
+			{
+				bool		isnull = false;
+				IndexTuple	itup = mc->scan->xs_itup;
+
+				if (multi_key)
+					pmult = parents[bstart + meet_cover_match_parent(mc, itup,
+								parents + bstart, bcount, &cur_pos)].mult;
+				else
+					pmult = parents[bstart].mult;
+				opp_val = graph_itup_get_int64_fast(itup, mc->scan->xs_itupdesc,
+					stage->cover_index[0], stage->cover_offset[0], stage->cover_int8[0],
+					stage->opposite_type, &isnull);
+				if (unlikely(isnull))
+					ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+									errmsg("visible graph edge has a null opposite endpoint")));
+				if (unlikely(IndexTupleHasNulls(itup)))
+				{
+					(void) index_getattr(itup, stage->cover_index[1],
+										 mc->scan->xs_itupdesc, &isnull);
+					if (isnull)
+						ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+										errmsg("visible graph edge has a null identity")));
+				}
+				if (unlikely(IsolationIsSerializable()))
+					PredicateLockPage(mc->edge_rel, ItemPointerGetBlockNumber(&root),
+									  state->startup_snapshot);
+				instr->edge_index_only++;
+				instr->batch.candidates_received++;
+				if (cand_count == cand_cap)
+				{
+					cand_cap *= 2;
+					old = MemoryContextSwitchTo(mc->context);
+					cands = (GgcMeetKeyMult *) repalloc(cands, sizeof(*cands) * cand_cap);
+					MemoryContextSwitchTo(old);
+				}
+				cands[cand_count].key = opp_val;
+				cands[cand_count].mult = pmult;
+				cand_count++;
+
+				{
+					IndexTuple	extra[GGC_MEET_COVER_PAGE_DRAIN];
+					int			more = graph_bt_next_block(mc->scan,
+									ItemPointerGetBlockNumber(&root), extra,
+									GGC_MEET_COVER_PAGE_DRAIN);
+
+					if (more > 0)
+					{
+						if (cand_count + (uint32) more > cand_cap)
+						{
+							while (cand_count + (uint32) more > cand_cap)
+								cand_cap *= 2;
+							old = MemoryContextSwitchTo(mc->context);
+							cands = (GgcMeetKeyMult *) repalloc(cands, sizeof(*cands) * cand_cap);
+							MemoryContextSwitchTo(old);
+						}
+						for (int k = 0; k < more; k++)
+						{
+							IndexTuple	it = extra[k];
+							uint64		emult = multi_key ?
+								parents[bstart + meet_cover_match_parent(mc, it,
+									parents + bstart, bcount, &cur_pos)].mult :
+								parents[bstart].mult;
+							int64		eopp = graph_itup_get_int64_fast(it,
+											mc->scan->xs_itupdesc,
+											stage->cover_index[0], stage->cover_offset[0],
+											stage->cover_int8[0], stage->opposite_type, &isnull);
+
+							if (unlikely(isnull))
+								ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+												errmsg("visible graph edge has a null opposite endpoint")));
+							if (unlikely(IndexTupleHasNulls(it)))
+							{
+								(void) index_getattr(it, stage->cover_index[1],
+													 mc->scan->xs_itupdesc, &isnull);
+								if (isnull)
+									ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+													errmsg("visible graph edge has a null identity")));
+							}
+							cands[cand_count].key = eopp;
+							cands[cand_count].mult = emult;
+							cand_count++;
+						}
+						instr->edge_index_only += more;
+						instr->batch.candidates_received += more;
+						state->batched_edges += more;
+					}
+				}
+			}
+			else
+			{
+				instr->batch.tableam_fetches++;
+				instr->edge_heap_fetches++;
+				instr->batch.candidates_received++;
+				if (meet_cover_read_heap_fallback(mc, stage, multi_key,
+						parents + bstart, bcount, &cur_pos, &opp_val, &pmult))
+				{
+					if (cand_count == cand_cap)
+					{
+						cand_cap *= 2;
+						old = MemoryContextSwitchTo(mc->context);
+						cands = (GgcMeetKeyMult *) repalloc(cands, sizeof(*cands) * cand_cap);
+						MemoryContextSwitchTo(old);
+					}
+					cands[cand_count].key = opp_val;
+					cands[cand_count].mult = pmult;
+					cand_count++;
+				}
+				else
+					instr->batch.visibility_rejects++;
+			}
+		}
+		bstart += bcount;
+	}
+
+	/* Never retain an index/VM buffer pin across stages. */
+	if (BufferIsValid(mc->vm_buf))
+	{
+		ReleaseBuffer(mc->vm_buf);
+		mc->vm_buf = InvalidBuffer;
+	}
+	index_rescan(mc->scan, NULL, 1, NULL, 0);
+	MemoryContextReset(mc->batch_ctx);
+
+	if (cand_count > 0)
+	{
+		uint32		nc = meet_sort_and_merge(cands, cand_count);
+		bool	   *vis = (bool *) MemoryContextAlloc(mc->batch_ctx, sizeof(bool) * nc);
+
+		meet_cover_check_vertices_batch(state, stage_index, cands, nc, vis);
+		old = MemoryContextSwitchTo(state->binding_arena);
+		for (uint32 i = 0; i < nc; i++)
+		{
+			GgcFixedBinding *child;
+
+			if (!vis[i])
+				continue;
+			child = (GgcFixedBinding *) palloc0(sizeof(*child));
+			child->ordinal = allocate_binding_ordinal(state);
+			child->depth = stage_index + 1;
+			child->mult = cands[i].mult;
+			child->endpoint = cands[i].key;
+			child->payload_isnull = true;
+			frontier_append(&output, child);
+			state->instrumentation.expanded_edges += cands[i].mult;
+			state->instrumentation.created_bindings += cands[i].mult;
+			instr->output_bindings += cands[i].mult;
+		}
+		MemoryContextSwitchTo(old);
+		check_binding_memory(state);
+	}
+	pfree(cands);
+	MemoryContextReset(mc->batch_ctx);
+
+	if (state->timing)
+	{
+		instr_time	finished;
+
+		INSTR_TIME_SET_CURRENT_FAST(finished);
+		INSTR_TIME_SUBTRACT(finished, started);
+		instr->batch.heap_restore_us += INSTR_TIME_GET_MILLISEC(finished) * 1000.0;
+	}
+	state->frontier = output;
+	state->frontier_arena = 1 - state->frontier_arena;
+	state->instrumentation.peak_frontier_bindings = Max(
+		state->instrumentation.peak_frontier_bindings, output.count);
+}
+
+static void
 expand_stage(GgcFixedState *state, uint32 stage_index)
 {
+	if (stage_meet_cover_eligible(state, stage_index))
+	{
+		expand_stage_meet_cover(state, stage_index);
+		return;
+	}
 	GgcFixedFrontier input = state->frontier;
 	GgcFixedFrontier output = {0};
 	MemoryContext output_context = state->arenas[1 - state->frontier_arena];
@@ -4392,11 +5118,297 @@ GgcFixedCheckMeetScope(const GgcFixedState *state)
 				 errmsg("fixed graph execution scope changed during key lookup")));
 }
 
+void
+GgcFixedEnableMeetFast(GgcFixedState *state, bool edge_index_only,
+					   bool seek_hint, bool batch_route, bool int8_cmp)
+{
+	if (!state || state->instrumentation.anchor_batches ||
+		!meet_candidate_eligible(state))
+		return;
+	for (uint32 i = 0; i < state->stage_count; i++)
+	{
+		const GgcOwnedFixedStage *stage = &state->stages[i];
+
+		if (!stage->cover_index[0] || !stage->cover_index[1] ||
+			stage->plan.payload_attnum != InvalidAttrNumber ||
+			!btree_value_provider(stage->provider) ||
+			GgcGetIndexLease(stage->provider) == NULL)
+			return;
+	}
+	state->meet_fast = edge_index_only;
+	state->edge_index_only = edge_index_only;
+	state->btree_seek_hint = seek_hint;
+	state->btree_batch_route = batch_route;
+	state->btree_int8_compare = int8_cmp;
+	state->edge_probe_batch = true;
+}
+
 bool
 GgcFixedMeetVisible(GgcFixedState *state, int64 key)
 {
 	Assert(meet_candidate_eligible(state));
 	return vertex_visible(state, state->stage_count - 1, Int64GetDatum(key));
+}
+
+static uint32
+fill_meet_cover_buf(GgcFixedState *state)
+{
+	uint32		stage_index = state->stage_count - 1;
+	const GgcOwnedFixedStage *stage = &state->stages[stage_index];
+	GgcFixedStageInstrumentation *instr = &state->stage_instrumentation[stage_index];
+	GgcMeetCoverScan *mc = meet_cover_prepare_scan(state, stage_index);
+	instr_time	started;
+	uint32		emitted = 0;
+
+	if (state->timing)
+		INSTR_TIME_SET_CURRENT_FAST(started);
+
+	mc->out_pos = 0;
+	mc->out_count = 0;
+
+	if (mc->repeat_left > 0)
+	{
+		uint32		take = (uint32) Min(mc->repeat_left, (uint64) GGC_MEET_COVER_OUT_BUF);
+
+		for (uint32 i = 0; i < take; i++)
+			mc->out_keys[mc->out_count++] = mc->repeat_key;
+		mc->repeat_left -= take;
+		emitted += take;
+	}
+
+	while (mc->out_count < GGC_MEET_COVER_OUT_BUF)
+	{
+		ItemPointer tid;
+
+		CHECK_FOR_INTERRUPTS();
+		if (!mc->scan_active)
+		{
+			if (state->output_pos >= state->frontier.count)
+			{
+				if (state->finished || !load_anchor_batch(state))
+				{
+					state->finished = true;
+					break;
+				}
+				if (state->frontier.count == 0)
+					continue;
+			}
+			{
+				MemoryContext old = MemoryContextSwitchTo(mc->context);
+				uint32		fc = state->frontier.count - state->output_pos;
+
+				if (fc > mc->parent_cap)
+				{
+					mc->parent_cap = Max(fc, 64U);
+					mc->parents = mc->parents ?
+						(GgcMeetKeyMult *) repalloc(mc->parents, sizeof(*mc->parents) * mc->parent_cap) :
+						(GgcMeetKeyMult *) palloc(sizeof(*mc->parents) * mc->parent_cap);
+				}
+				for (uint32 i = 0; i < fc; i++)
+				{
+					GgcFixedBinding *b = state->frontier.items[state->output_pos + i];
+					mc->parents[i].key = b->endpoint;
+					mc->parents[i].mult = b->mult ? b->mult : 1;
+				}
+				MemoryContextSwitchTo(old);
+				mc->parent_count = meet_sort_and_merge(mc->parents, fc);
+				state->output_pos = state->frontier.count;
+				mc->batch_start = 0;
+				mc->batch_count = 0;
+				mc->cur_pos = 0;
+				mc->scan_active = true;
+				mc->batch_eof = true;
+				instr->executions++;
+				instr->input_bindings += fc;
+				instr->batch.parent_bindings += fc;
+				instr->batch.endpoint_requests += mc->parent_count;
+			}
+		}
+
+		if (mc->batch_eof)
+		{
+			mc->batch_start += mc->batch_count;
+			if (mc->batch_start >= mc->parent_count)
+			{
+				mc->scan_active = false;
+				mc->batch_count = 0;
+				index_rescan(mc->scan, NULL, 1, NULL, 0);
+				continue;
+			}
+			mc->batch_count = stage->array_index_eligible ?
+				Min(GGC_MEET_COVER_BATCH_MAX, mc->parent_count - mc->batch_start) : 1U;
+			mc->cur_pos = 0;
+			mc->all_unit_mult = true;
+			for (uint32 i = 0; i < mc->batch_count; i++)
+				if (mc->parents[mc->batch_start + i].mult != 1)
+				{
+					mc->all_unit_mult = false;
+					break;
+				}
+			meet_cover_prime_batch(state, mc, stage, mc->parents + mc->batch_start,
+								   mc->batch_count, &mc->multi_key);
+			mc->batch_eof = false;
+			instr->batch.endpoint_batches++;
+			if (mc->multi_key)
+				instr->edge_array_batches++;
+		}
+
+		tid = index_getnext_tid(mc->scan, ForwardScanDirection);
+		if (!tid)
+		{
+			mc->batch_eof = true;
+			continue;
+		}
+		{
+			ItemPointerData root = *tid;
+			int64		opp_val;
+			uint64		pmult;
+
+			if (unlikely(!ItemPointerIsValid(&root) || mc->scan->xs_recheck))
+				elog(ERROR, "covering meet reader requires exact heap TID");
+			if (graph_index_tuple_visible_index_only(mc->scan,
+					ItemPointerGetBlockNumber(&root), &mc->vm_buf))
+			{
+				bool		isnull = false;
+				IndexTuple	itup = mc->scan->xs_itup;
+
+				if (mc->multi_key)
+					pmult = mc->parents[mc->batch_start + meet_cover_match_parent(mc, itup,
+								mc->parents + mc->batch_start, mc->batch_count, &mc->cur_pos)].mult;
+				else
+					pmult = mc->parents[mc->batch_start].mult;
+				opp_val = graph_itup_get_int64_fast(itup, mc->scan->xs_itupdesc,
+					stage->cover_index[0], stage->cover_offset[0], stage->cover_int8[0],
+					stage->opposite_type, &isnull);
+				if (unlikely(isnull))
+					ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+									errmsg("visible graph edge has a null opposite endpoint")));
+				if (unlikely(IndexTupleHasNulls(itup)))
+				{
+					(void) index_getattr(itup, stage->cover_index[1],
+										 mc->scan->xs_itupdesc, &isnull);
+					if (isnull)
+						ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+										errmsg("visible graph edge has a null identity")));
+				}
+				if (unlikely(IsolationIsSerializable()))
+					PredicateLockPage(mc->edge_rel, ItemPointerGetBlockNumber(&root),
+									  state->startup_snapshot);
+				instr->edge_index_only++;
+				instr->batch.candidates_received++;
+				if (likely(pmult == 1))
+				{
+					mc->out_keys[mc->out_count++] = opp_val;
+					emitted++;
+					if (mc->all_unit_mult && mc->out_count < GGC_MEET_COVER_OUT_BUF)
+					{
+						IndexTuple	extra[GGC_MEET_COVER_PAGE_DRAIN];
+						int			room = (int) Min((uint32) GGC_MEET_COVER_PAGE_DRAIN,
+											GGC_MEET_COVER_OUT_BUF - mc->out_count);
+						int			more = graph_bt_next_block(mc->scan,
+											ItemPointerGetBlockNumber(&root), extra, room);
+						const int16 cov_off = stage->cover_offset[0];
+						const bool	cov_i8 = stage->cover_int8[0];
+
+						for (int k = 0; k < more; k++)
+						{
+							IndexTuple	it = extra[k];
+
+							if (mc->multi_key)
+								(void) meet_cover_match_parent(mc, it,
+									mc->parents + mc->batch_start, mc->batch_count, &mc->cur_pos);
+							opp_val = graph_itup_get_int64_fast(it, mc->scan->xs_itupdesc,
+								stage->cover_index[0], cov_off, cov_i8,
+								stage->opposite_type, &isnull);
+							if (unlikely(isnull))
+								ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+												errmsg("visible graph edge has a null opposite endpoint")));
+							if (unlikely(IndexTupleHasNulls(it)))
+							{
+								(void) index_getattr(it, stage->cover_index[1],
+													 mc->scan->xs_itupdesc, &isnull);
+								if (isnull)
+									ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+													errmsg("visible graph edge has a null identity")));
+							}
+							mc->out_keys[mc->out_count++] = opp_val;
+						}
+						if (more > 0)
+						{
+							emitted += more;
+							instr->edge_index_only += more;
+							instr->batch.candidates_received += more;
+							state->batched_edges += more;
+						}
+					}
+				}
+				else
+				{
+					uint32		space = GGC_MEET_COVER_OUT_BUF - mc->out_count;
+					uint32		take = (uint32) Min(pmult, (uint64) space);
+
+					for (uint32 i = 0; i < take; i++)
+						mc->out_keys[mc->out_count++] = opp_val;
+					emitted += take;
+					if (pmult > take)
+					{
+						mc->repeat_key = opp_val;
+						mc->repeat_left = pmult - take;
+						break;
+					}
+				}
+			}
+			else
+			{
+				instr->batch.tableam_fetches++;
+				instr->edge_heap_fetches++;
+				instr->batch.candidates_received++;
+				if (meet_cover_read_heap_fallback(mc, stage, mc->multi_key,
+						mc->parents + mc->batch_start, mc->batch_count,
+						&mc->cur_pos, &opp_val, &pmult))
+				{
+					uint32		space = GGC_MEET_COVER_OUT_BUF - mc->out_count;
+					uint32		take = (uint32) Min(pmult, (uint64) space);
+
+					for (uint32 i = 0; i < take; i++)
+						mc->out_keys[mc->out_count++] = opp_val;
+					emitted += take;
+					if (pmult > take)
+					{
+						mc->repeat_key = opp_val;
+						mc->repeat_left = pmult - take;
+						break;
+					}
+				}
+				else
+					instr->batch.visibility_rejects++;
+			}
+		}
+	}
+
+	if (BufferIsValid(mc->vm_buf))
+	{
+		ReleaseBuffer(mc->vm_buf);
+		mc->vm_buf = InvalidBuffer;
+	}
+	if (emitted > 0)
+	{
+		state->budget_expanded_edges += emitted;
+		state->budget_created_bindings += emitted;
+		state->instrumentation.expanded_edges += emitted;
+		state->instrumentation.created_bindings += emitted;
+		instr->output_bindings += emitted;
+		state->instrumentation.output_bindings += emitted;
+	}
+	if (state->timing)
+	{
+		instr_time	finished;
+
+		INSTR_TIME_SET_CURRENT_FAST(finished);
+		INSTR_TIME_SUBTRACT(finished, started);
+		instr->batch.heap_restore_us += INSTR_TIME_GET_MILLISEC(finished) * 1000.0;
+	}
+	return mc->out_count;
 }
 
 static bool
@@ -4545,6 +5557,7 @@ fixed_next(GgcFixedState *state, GgcFixedResult *result, int64 *meet_key)
 	{
 		MemoryContextSwitchTo(caller);
 		finish_direct_reader(state);
+		finish_meet_cover_scan(state);
 		if (in_batch_next)
 			state->active_batch = NULL;
 		if (state->active_batch)
@@ -4570,9 +5583,85 @@ GgcFixedNext(GgcFixedState *state, GgcFixedResult *result)
 	return fixed_next(state, result, NULL);
 }
 
+uint32
+GgcFixedNextMeetCandidates(GgcFixedState *state, int64 *keys, uint32 max_keys)
+{
+	GgcMeetCoverScan *mc;
+	MemoryContext caller;
+	uint32		total = 0;
+
+	if (unlikely(!state || !keys || max_keys == 0 || state->failed ||
+				 state->endpoint_set || !meet_candidate_eligible(state)))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid fixed graph execution state")));
+
+	mc = state->meet_cover;
+	if (likely(mc != NULL && mc->out_pos < mc->out_count))
+	{
+		uint32		avail = mc->out_count - mc->out_pos;
+		uint32		take = Min(max_keys, avail);
+
+		memcpy(keys, mc->out_keys + mc->out_pos, sizeof(int64) * take);
+		mc->out_pos += take;
+		return take;
+	}
+	if (!stage_meet_cover_eligible(state, state->stage_count - 1))
+	{
+		int64		k;
+
+		if (fixed_next(state, NULL, &k))
+		{
+			keys[0] = k;
+			return 1;
+		}
+		return 0;
+	}
+
+	caller = CurrentMemoryContext;
+	PG_TRY();
+	{
+		if (fill_meet_cover_buf(state) > 0)
+		{
+			mc = state->meet_cover;
+			total = Min(max_keys, mc->out_count - mc->out_pos);
+			memcpy(keys, mc->out_keys + mc->out_pos, sizeof(int64) * total);
+			mc->out_pos += total;
+		}
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(caller);
+		finish_direct_reader(state);
+		finish_meet_cover_scan(state);
+		if (state->active_batch)
+		{
+			GgcBatchEnd(state->active_batch);
+			state->active_batch = NULL;
+		}
+		state->failed = true;
+		MemoryContextReset(state->arenas[0]);
+		MemoryContextReset(state->arenas[1]);
+		MemoryContextReset(state->binding_arena);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	return total;
+}
+
 bool
 GgcFixedNextMeetCandidate(GgcFixedState *state, int64 *key)
 {
+	GgcMeetCoverScan *mc = state ? state->meet_cover : NULL;
+
+	if (likely(mc != NULL && mc->out_pos < mc->out_count &&
+			   !state->failed && !state->endpoint_set))
+	{
+		*key = mc->out_keys[mc->out_pos++];
+		return true;
+	}
+	if (state && stage_meet_cover_eligible(state, state->stage_count - 1))
+		return GgcFixedNextMeetCandidates(state, key, 1) != 0;
 	return fixed_next(state, NULL, key);
 }
 
@@ -4586,6 +5675,7 @@ GgcFixedRescan(GgcFixedState *state)
 	if (state->active_batch)
 		finish_active_batch(state);
 	finish_direct_reader(state);
+	finish_meet_cover_scan(state);
 	validate_execution_scope(state);
 	MemoryContextReset(state->arenas[0]);
 	MemoryContextReset(state->arenas[1]);
@@ -4655,6 +5745,7 @@ GgcFixedEnd(GgcFixedState *state)
 	if (!state)
 		return;
 	finish_direct_reader(state);
+	finish_meet_cover_scan(state);
 	if (state->active_batch)
 		GgcBatchEnd(state->active_batch);
 	close_vertex_checks(state);

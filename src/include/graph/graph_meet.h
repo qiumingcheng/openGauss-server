@@ -26,7 +26,12 @@ extern uint64 GgcMeetVertexChecks(const GgcMeetState *state);
 
 extern void GgcFixedCheckMeetScope(const GgcFixedState *state);
 extern bool GgcFixedCanDeferMeet(GgcFixedState *left, GgcFixedState *right);
+extern void GgcFixedEnableMeetFast(GgcFixedState *state, bool edge_index_only,
+                                   bool seek_hint, bool batch_route,
+                                   bool int8_cmp);
 extern bool GgcFixedNextMeetCandidate(GgcFixedState *state, int64 *key);
+extern uint32 GgcFixedNextMeetCandidates(GgcFixedState *state, int64 *keys,
+                                         uint32 max_keys);
 extern bool GgcFixedMeetVisible(GgcFixedState *state, int64 key);
 
 extern void GgcMeetRescan(GgcMeetState *state);

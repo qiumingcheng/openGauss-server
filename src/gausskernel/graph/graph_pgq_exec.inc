@@ -624,6 +624,15 @@ pgq_begin_fixed(GraphExpandState *node, EState *estate, int eflags)
 								   decoded->outputs[0].position == (int) split &&
 								   !node->ss.ps.qual);
 		state->meet_key_only = GgcMeetKeyOnly(state->meet);
+		if (state->meet_key_only)
+		{
+			GgcFixedEnableMeetFast(state->fixed, graph_edge_index_only,
+								   graph_btree_seek_hint, graph_btree_batch_route,
+								   graph_btree_int8_compare);
+			GgcFixedEnableMeetFast(state->right, graph_edge_index_only,
+								   graph_btree_seek_hint, graph_btree_batch_route,
+								   graph_btree_int8_compare);
+		}
 		return;
 	}
 	state->fixed = GgcFixedBegin(node->ss.ps.lefttree, estate, stages,
