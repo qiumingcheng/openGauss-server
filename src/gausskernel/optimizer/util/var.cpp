@@ -25,6 +25,7 @@
 #include "access/sysattr.h"
 #include "access/transam.h"
 #include "catalog/pg_proc.h"
+#include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/clauses.h"
 #include "optimizer/prep.h"
@@ -175,6 +176,20 @@ static bool pull_varnos_walker(Node* node, pull_varnos_context* context)
 {
     if (node == NULL)
         return false;
+    if (IsA(node, Const) || IsA(node, Param))
+        return false;
+    if (IsA(node, ArrayExpr)) {
+        ListCell* lc = NULL;
+        check_stack_depth();
+        foreach (lc, ((ArrayExpr*)node)->elements) {
+            Node* element = (Node*)lfirst(lc);
+            if (element == NULL || IsA(element, Const) || IsA(element, Param))
+                continue;
+            if (pull_varnos_walker(element, context))
+                return true;
+        }
+        return false;
+    }
     if (IsA(node, Var)) {
         Var* var = (Var*)node;
 

@@ -29,6 +29,7 @@
 #include "commands/defrem.h"
 #include "commands/prepare.h"
 #include "graph/nodeGraphExpand.h"
+#include "graph/graph_pgq.h"
 #include "executor/node/nodeModifyTable.h"
 #include "executor/exec/execStream.h"
 #include "executor/hashjoin.h"
@@ -1397,6 +1398,8 @@ void ExplainPrintPlan(ExplainState* es, QueryDesc* queryDesc)
         }
     } else
         ExplainNode<false>(queryDesc->planstate, NIL, NULL, NULL, es);
+
+    GgcRouteExplain(queryDesc->plannedstmt, es);
 }
 
 /*
@@ -3110,6 +3113,7 @@ static void ExplainNode(
             }
             break;
         case T_ExtensiblePlan:
+        case T_GraphExpand:
             show_pushdown_qual(planstate, ancestors, es, PUSHDOWN_PREDICATE_FLAG);
             break;
         case T_RecursiveUnion:

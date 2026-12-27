@@ -29,6 +29,7 @@
 #include "optimizer/optimizerdebug.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
+#include "graph/graph_pgq.h"
 #include "optimizer/restrictinfo.h"
 #include "optimizer/streampath.h"
 #include "parser/parse_hint.h"
@@ -433,6 +434,8 @@ void add_paths_to_joinrel(PlannerInfo* root, RelOptInfo* joinrel, RelOptInfo* ou
         set_join_pathlist_hook(root, joinrel, outerrel, innerrel,
                                jointype, sjinfo, param_source_rels, &extra.semifactors, restrictlist);
     }
+
+    GgcSetJoinPathlist(root, joinrel, outerrel, innerrel, jointype, &extra);
 }
 
 /*

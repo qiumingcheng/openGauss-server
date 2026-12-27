@@ -47,6 +47,7 @@
 #include "optimizer/clauses.h"
 #include "optimizer/cost.h"
 #include "optimizer/plancat.h"
+#include "graph/graph_pgq.h"
 #include "optimizer/predtest.h"
 #include "optimizer/prep.h"
 #include "optimizer/streamplan.h"
@@ -674,7 +675,8 @@ void get_relation_info(PlannerInfo* root, RangeTblEntry* rte, RelOptInfo* rel)
              * IndexIsReady.
              */
             if (!IndexIsValid(index) || !GetIndexVisibleStateByTuple(indexRelation->rd_indextuple)
-                || !GetIndexEnableStateByTuple(indexRelation->rd_indextuple)) {
+                || !GetIndexEnableStateByTuple(indexRelation->rd_indextuple)
+                || !GgcRouteIndexAllowed(relationObjectId, indexoid, indexRelation->rd_rel->relam)) {
                 index_close(indexRelation, NoLock);
                 continue;
             }

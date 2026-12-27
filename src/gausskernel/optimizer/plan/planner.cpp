@@ -47,6 +47,7 @@
 #include "optimizer/paths.h"
 #include "optimizer/plancat.h"
 #include "optimizer/planmain.h"
+#include "graph/graph_pgq.h"
 #include "optimizer/planmem_walker.h"
 #include "optimizer/planner.h"
 #include "optimizer/prep.h"
@@ -537,6 +538,11 @@ static void checkTsstoreQuery(Query* query)
 }
 
 PlannedStmt* standard_planner(Query* parse, int cursorOptions, ParamListInfo boundParams)
+{
+    return GgcRoutePlanner(parse, cursorOptions, boundParams);
+}
+
+PlannedStmt* standard_planner_core(Query* parse, int cursorOptions, ParamListInfo boundParams)
 {
     PlannedStmt* result = NULL;
     PlannerGlobal* glob = NULL;
@@ -3117,6 +3123,7 @@ static Plan* internal_grouping_planner(PlannerInfo* root, double tuple_fraction)
     double dNumGroups[2] = {1, 1}; /* dNumGroups[0] is local distinct, dNumGroups[1] is global distinct. */
     bool use_hashed_distinct = false;
     bool tested_hashed_distinct = false;
+    bool graph_distinct_satisfied = false;
     bool needs_stream = false;
     bool has_second_agg_sort = false;
     List* collectiveGroupExpr = NIL;
@@ -3693,6 +3700,19 @@ static Plan* internal_grouping_planner(PlannerInfo* root, double tuple_fraction)
 
             /* TOD for some cases, we need backup the original subtlist, e.g. we will add  */
             root->origin_tlist = sub_tlist;
+
+            if (parse->distinctClause && !parse->hasDistinctOn &&
+                !parse->groupClause && !parse->groupingSets &&
+                !parse->hasAggs && !parse->hasWindowFuncs &&
+                !root->hasHavingQual) {
+                Path* graph_distinct_path = NULL;
+                if (GgcGraphSelectDistinctPath(root, best_path, &graph_distinct_path)) {
+                    if (graph_distinct_path != NULL) {
+                        best_path = graph_distinct_path;
+                    }
+                    graph_distinct_satisfied = true;
+                }
+            }
 
             result_plan = create_plan(root, best_path);
 
@@ -4779,7 +4799,7 @@ static Plan* internal_grouping_planner(PlannerInfo* root, double tuple_fraction)
     bool next_is_second_level_distinct = false; /* flag for DISTINCT agg */
     bool contain_sets_expression = expression_returns_set((Node*)tlist);
 
-    if (parse->distinctClause) {
+    if (parse->distinctClause && !graph_distinct_satisfied) {
         double dNumDistinctRows[2];
         double numDistinctRows[2];
 

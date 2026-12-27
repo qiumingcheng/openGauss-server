@@ -80,6 +80,7 @@
 #include "optimizer/bucketpruning.h"
 #include "optimizer/clauses.h"
 #include "optimizer/cost.h"
+#include "graph/graph_pgq.h"
 #include "optimizer/optimizerdebug.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
@@ -5623,6 +5624,22 @@ static bool cost_qual_eval_walker(Node* node, cost_qual_eval_context* context)
     if (node == NULL)
         return false;
 
+    if (IsA(node, Var) || IsA(node, Const) || IsA(node, Param))
+        return false;
+
+    if (IsA(node, ArrayExpr)) {
+        ListCell* lc = NULL;
+        check_stack_depth();
+        foreach (lc, ((ArrayExpr*)node)->elements) {
+            Node* element = (Node*)lfirst(lc);
+            if (element == NULL || IsA(element, Var) || IsA(element, Const) || IsA(element, Param))
+                continue;
+            if (cost_qual_eval_walker(element, context))
+                return true;
+        }
+        return false;
+    }
+
     /*
      * RestrictInfo nodes contain an eval_cost field reserved for this
      * routine's use, so that it's not necessary to evaluate the qual clause's
@@ -6369,6 +6386,10 @@ void set_joinrel_size_estimates(PlannerInfo* root, RelOptInfo* rel, RelOptInfo* 
     SpecialJoinInfo* sjinfo, List* restrictlist)
 {
     rel->rows = calc_joinrel_size_estimate(root, outer_rel->rows, inner_rel->rows, sjinfo, restrictlist, true);
+
+    if (root->parse->graph_program != NULL && root->parse->commandType == CMD_SELECT) {
+        GgcGraphJoinRows(root, rel, sjinfo);
+    }
 
     /*
      * We should adjust joinrel's rows as max between outer_rel and inner_rel

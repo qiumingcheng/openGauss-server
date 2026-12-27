@@ -5658,6 +5658,8 @@ static void set_deparse_planstate(deparse_namespace* dpns, PlanState* ps)
         dpns->index_tlist = ((ForeignScan *)ps->plan)->fdw_scan_tlist;
     else if (IsA(ps->plan, ExtensiblePlan))
         dpns->index_tlist = ((ExtensiblePlan*)ps->plan)->extensible_plan_tlist;
+    else if (IsA(ps->plan, GraphExpand))
+        dpns->index_tlist = ((GraphExpand*)ps->plan)->graph_scan_tlist;
     else
         dpns->index_tlist = NIL;
 }
@@ -9646,6 +9648,18 @@ static Node* find_param_referent(
                         return (Node*)nlp->paramval;
                     }
                 }
+            } else if (IsA(ps, GraphExpandState) && in_same_plan_level) {
+                GraphExpand* gscan = (GraphExpand*)ps->plan;
+                ListCell* idcell = NULL;
+                ListCell* exprcell = NULL;
+
+                forboth(idcell, gscan->graph_param_ids, exprcell, gscan->graph_param_exprs) {
+                    if (lfirst_int(idcell) == param->paramid) {
+                        *dpns_p = dpns;
+                        *ancestor_cell_p = lc;
+                        return (Node*)lfirst(exprcell);
+                    }
+                }
             }
 
             /*
@@ -11037,6 +11051,13 @@ static void get_rule_expr(Node* node, deparse_context* context, bool showimplici
             appendStringInfo(buf, "DMLAction");
             break;
 #endif
+        case T_GraphPropertyRef: {
+            GraphPropertyRef* gpr = (GraphPropertyRef*)node;
+            appendStringInfo(buf, "%s.%s",
+                quote_identifier(gpr->elvarname),
+                quote_identifier(get_propgraph_property_name(gpr->propid)));
+            break;
+        }
         default:
             if (context->qrw_phase)
                 appendStringInfo(buf, "<unknown %d>", (int)nodeTag(node));
@@ -11045,6 +11066,124 @@ static void get_rule_expr(Node* node, deparse_context* context, bool showimplici
                     (errcode(ERRCODE_UNRECOGNIZED_NODE_TYPE),
                         errmsg("unrecognized node type: %d", (int)nodeTag(node))));
             break;
+    }
+}
+
+static void get_graph_label_expr(Node* label_expr, deparse_context* context)
+{
+    StringInfo buf = context->buf;
+
+    switch (nodeTag(label_expr)) {
+        case T_GraphLabelRef: {
+            GraphLabelRef* lref = (GraphLabelRef*)label_expr;
+            appendStringInfoString(buf, quote_identifier(get_propgraph_label_name(lref->labelid)));
+            break;
+        }
+        case T_BoolExpr: {
+            BoolExpr* be = (BoolExpr*)label_expr;
+            ListCell* lc = NULL;
+            bool first = true;
+
+            foreach (lc, be->args) {
+                if (!first) {
+                    if (be->boolop == OR_EXPR)
+                        appendStringInfoChar(buf, '|');
+                } else {
+                    first = false;
+                }
+                get_graph_label_expr((Node*)lfirst(lc), context);
+            }
+            break;
+        }
+        default:
+            ereport(ERROR, (errcode(ERRCODE_UNRECOGNIZED_NODE_TYPE),
+                            errmsg("unrecognized node type: %d", (int)nodeTag(label_expr))));
+            break;
+    }
+}
+
+static void get_path_pattern_expr_def(List* path_pattern_expr, deparse_context* context)
+{
+    StringInfo buf = context->buf;
+    ListCell* lc = NULL;
+
+    foreach (lc, path_pattern_expr) {
+        GraphElementPattern* gep = (GraphElementPattern*)lfirst(lc);
+        const char* sep = "";
+
+        switch (gep->kind) {
+            case VERTEX_PATTERN:
+                appendStringInfoChar(buf, '(');
+                break;
+            case EDGE_PATTERN_LEFT:
+                appendStringInfoString(buf, "<-[");
+                break;
+            case EDGE_PATTERN_RIGHT:
+            case EDGE_PATTERN_ANY:
+                appendStringInfoString(buf, "-[");
+                break;
+            case PAREN_EXPR:
+                appendStringInfoChar(buf, '(');
+                break;
+        }
+        if (gep->variable) {
+            appendStringInfoString(buf, quote_identifier(gep->variable));
+            sep = " ";
+        }
+        if (gep->labelexpr) {
+            appendStringInfoString(buf, sep);
+            appendStringInfoString(buf, "IS ");
+            get_graph_label_expr(gep->labelexpr, context);
+            sep = " ";
+        }
+        if (gep->subexpr) {
+            appendStringInfoString(buf, sep);
+            get_path_pattern_expr_def(gep->subexpr, context);
+            sep = " ";
+        }
+        if (gep->whereClause) {
+            appendStringInfoString(buf, sep);
+            appendStringInfoString(buf, "WHERE ");
+            get_rule_expr(gep->whereClause, context, false);
+        }
+        switch (gep->kind) {
+            case VERTEX_PATTERN:
+                appendStringInfoChar(buf, ')');
+                break;
+            case EDGE_PATTERN_LEFT:
+            case EDGE_PATTERN_ANY:
+                appendStringInfoString(buf, "]-");
+                break;
+            case EDGE_PATTERN_RIGHT:
+                appendStringInfoString(buf, "]->");
+                break;
+            case PAREN_EXPR:
+                appendStringInfoChar(buf, ')');
+                break;
+        }
+        if (gep->quantifier) {
+            appendStringInfo(buf, "{%d,%d}", linitial_int(gep->quantifier), lsecond_int(gep->quantifier));
+        }
+    }
+}
+
+static void get_graph_pattern_def(GraphPattern* graph_pattern, deparse_context* context)
+{
+    StringInfo buf = context->buf;
+    ListCell* lc = NULL;
+    bool first = true;
+
+    foreach (lc, graph_pattern->path_pattern_list) {
+        List* path_pattern_expr = (List*)lfirst(lc);
+        if (!first)
+            appendStringInfoString(buf, ", ");
+        else
+            first = false;
+        get_path_pattern_expr_def(path_pattern_expr, context);
+    }
+    if (graph_pattern->whereClause) {
+        appendStringInfoString(buf, " WHERE ");
+        get_rule_expr(graph_pattern->whereClause, context, false);
     }
 }
 
@@ -12449,6 +12588,27 @@ static void get_from_clause_item(Node* jtnode, Query* query, deparse_context* co
             case RTE_CTE:
                 appendStringInfoString(buf, quote_identifier(rte->ctename));
                 break;
+            case RTE_GRAPH_TABLE: {
+                ListCell* glc = NULL;
+                bool gfirst = true;
+                appendStringInfoString(buf, "GRAPH_TABLE (");
+                appendStringInfoString(buf, generate_relation_name(rte->relid, context->namespaces));
+                appendStringInfoString(buf, " MATCH ");
+                get_graph_pattern_def(rte->graph_pattern, context);
+                appendStringInfoString(buf, " COLUMNS (");
+                foreach (glc, rte->graph_table_columns) {
+                    TargetEntry* te = (TargetEntry*)lfirst(glc);
+                    if (!gfirst)
+                        appendStringInfoString(buf, ", ");
+                    else
+                        gfirst = false;
+                    get_rule_expr((Node*)te->expr, context, false);
+                    appendStringInfoString(buf, " AS ");
+                    appendStringInfoString(buf, quote_identifier(te->resname));
+                }
+                appendStringInfoString(buf, "))");
+                break;
+            }
             default:
                 ereport(ERROR,
                     (errcode(ERRCODE_UNRECOGNIZED_NODE_TYPE), errmsg("unrecognized RTE kind: %d", (int)rte->rtekind)));

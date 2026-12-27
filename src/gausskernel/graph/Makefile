@@ -16,6 +16,18 @@ ifneq "$(MAKECMDGOALS)" "clean"
   endif
 endif
 
-OBJS = nodeGraphExpand.o graph_builtin_stubs.o
+OBJS = nodeGraphExpand.o \
+       graph_builtin_stubs.o \
+       graph_provider.o \
+       graph_btree_provider.o \
+       graph_batch.o \
+       graph_fixed.o \
+       graph_meet.o \
+       graphidp.o \
+       costgraph.o \
+       graphpath.o \
+       graph_pgq_plan.o \
+       graph_pgq.o \
+       graphstats_p3.o
 
 include $(top_srcdir)/src/gausskernel/common.mk

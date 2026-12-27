@@ -36,6 +36,7 @@
 #include "optimizer/geqo.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
+#include "graph/graph_pgq.h"
 #include "optimizer/plancat.h"
 #include "optimizer/planner.h"
 #include "optimizer/planmain.h"
@@ -2903,7 +2904,8 @@ static void set_subquery_pathlist(PlannerInfo* root, RelOptInfo* rel, Index rti,
     unsafeColumns = (bool*)palloc0((list_length(subquery->targetList) + 1) * sizeof(bool));
 
     if (rel->baserestrictinfo != NIL || ENABLE_PRED_PUSH_ALL(root))
-        safe_pushdown = subquery_is_pushdown_safe(subquery, subquery, unsafeColumns);
+        safe_pushdown = !GgcRouteKeepSubqueryBoundary(root, subquery) &&
+            subquery_is_pushdown_safe(subquery, subquery, unsafeColumns);
 
     /*
      * Create the param-path for subquery
@@ -3406,6 +3408,13 @@ static RelOptInfo* make_rel_from_joinlist(PlannerInfo* root, List* joinlist)
          * has_legal_joinclause() needs to look at it (ugly :-().
          */
         root->initial_rels = initial_rels;
+
+        {
+            RelOptInfo* graph_rel = GgcRouteGraphJoinSearch(root, levels_needed, initial_rels);
+            if (graph_rel != NULL) {
+                return graph_rel;
+            }
+        }
 
         if (u_sess->attr.attr_sql.enable_geqo && levels_needed >= u_sess->attr.attr_sql.geqo_threshold)
             return geqo(root, levels_needed, initial_rels);

@@ -38,6 +38,7 @@
 #include "optimizer/nodegroups.h"
 #include "optimizer/placeholder.h"
 #include "optimizer/prep.h"
+#include "graph/graph_pgq.h"
 #include "optimizer/subselect.h"
 #include "optimizer/tlist.h"
 #include "parser/parse_relation.h"
@@ -952,7 +953,9 @@ Node* pull_up_subqueries_recurse(
          * If we are looking at an append-relation member, we can't pull it up
          * unless is_safe_append_member says so.
          */
-        if (rte->rtekind == RTE_SUBQUERY && is_simple_subquery(rte->subquery, rte, lowest_outer_join) &&
+        if (rte->rtekind == RTE_SUBQUERY &&
+            !GgcRouteKeepSubqueryBoundary(root, rte->subquery) &&
+            is_simple_subquery(rte->subquery, rte, lowest_outer_join) &&
             (containing_appendrel == NULL || is_safe_append_member(rte->subquery)))
             return pull_up_simple_subquery(root, jtnode, rte, lowest_outer_join, lowest_nulling_outer_join, containing_appendrel);
 
@@ -1345,7 +1348,8 @@ static Node* pull_up_simple_subquery(PlannerInfo* root, Node* jtnode, RangeTblEn
                 errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
                 errmsg("jointree in subquery could not be NULL")));
     }
-    if (is_simple_subquery(subquery, rte, lowest_outer_join) &&
+    if (!GgcRouteKeepSubqueryBoundary(root, subquery) &&
+        is_simple_subquery(subquery, rte, lowest_outer_join) &&
         (containing_appendrel == NULL || is_safe_append_member(subquery)) &&
         !has_no_expand_hint(subquery)) {
         /* good to go */

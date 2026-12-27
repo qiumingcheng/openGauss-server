@@ -81,6 +81,7 @@
 #endif
 #include "executor/node/nodeExtensible.h"
 #include "graph/nodeGraphExpand.h"
+#include "graph/graph_pgq.h"
 #include "access/ubtreepcr.h"
 
 #define EQUALJOINVARRATIO ((2.0) / (3.0))
@@ -1037,12 +1038,31 @@ static Plan* create_scan_plan(PlannerInfo* root, Path* best_path)
 
         case T_GraphExpand: {
             GraphExpandPath* gpath = (GraphExpandPath*)best_path;
+            GraphExpand* gplan = NULL;
             List* subplans = NIL;
             ListCell* lc = NULL;
             foreach (lc, gpath->graph_paths) {
                 subplans = lappend(subplans, create_plan_recurse(root, (Path*)lfirst(lc)));
             }
-            plan = (Plan*)create_graphexpand_plan(root, gpath, tlist, scan_clauses, subplans);
+            scan_clauses = order_qual_clauses(root, scan_clauses);
+            gplan = create_graphexpand_plan(root, gpath, tlist, scan_clauses, subplans);
+            if (best_path->param_info) {
+                gplan->scan.plan.qual = (List*)replace_nestloop_params(root, (Node*)gplan->scan.plan.qual);
+                gplan->graph_exprs = (List*)replace_nestloop_params(root, (Node*)gplan->graph_exprs);
+                gplan->graph_param_exprs = (List*)replace_nestloop_params(root, (Node*)gplan->graph_param_exprs);
+            }
+#ifdef STREAMPLAN
+            if (gplan->scan.plan.exec_nodes == NULL) {
+                ExecNodes* child_en = (gplan->graph_plans != NIL) ?
+                    ng_get_dest_execnodes((Plan*)linitial(gplan->graph_plans)) : NULL;
+                if (child_en != NULL) {
+                    gplan->scan.plan.exec_nodes = (ExecNodes*)copyObject(child_en);
+                } else {
+                    gplan->scan.plan.exec_nodes = ng_get_default_computing_group_exec_node();
+                }
+            }
+#endif
+            plan = (Plan*)gplan;
         } break;
 
         case T_ForeignScan:
@@ -4748,6 +4768,53 @@ static ExtensiblePlan* create_extensible_plan(
  *
  *	JOIN METHODS
  *****************************************************************************/
+/*
+ * create_graph_stage_plans
+ *    Build ordered stage plans for GraphExpandNative, exposing each earlier
+ *    stage's relations as outer rels and collecting per-stage NestLoopParams.
+ */
+List *
+create_graph_stage_plans(PlannerInfo *root, List *paths, List **stage_params)
+{
+    Relids saved_outer = root->curOuterRels;
+    Relids bound = NULL;
+    List *plans = NIL;
+    ListCell *lc = NULL;
+
+    *stage_params = NIL;
+    foreach (lc, paths) {
+        Path *path = (Path *) lfirst(lc);
+        Plan *plan = NULL;
+        List *params = NIL;
+        ListCell *cell = NULL;
+        ListCell *prev = NULL;
+        ListCell *next = NULL;
+
+        root->curOuterRels = bms_union(saved_outer, bound);
+        plan = create_plan_recurse(root, path);
+        bms_free(root->curOuterRels);
+        root->curOuterRels = saved_outer;
+
+        for (cell = list_head(root->curOuterParams); cell != NULL; cell = next) {
+            NestLoopParam *nlp = (NestLoopParam *) lfirst(cell);
+            next = lnext(cell);
+            if (IsA(nlp->paramval, Var) &&
+                bms_is_member(nlp->paramval->varno, bound) &&
+                !bms_is_member(nlp->paramval->varno, saved_outer)) {
+                root->curOuterParams = list_delete_cell(root->curOuterParams, cell, prev);
+                params = lappend(params, nlp);
+            } else {
+                prev = cell;
+            }
+        }
+        plans = lappend(plans, plan);
+        *stage_params = lappend(*stage_params, params);
+        bound = bms_add_members(bound, path->parent->relids);
+    }
+    bms_free(bound);
+    return plans;
+}
+
 static NestLoop* create_nestloop_plan(PlannerInfo* root, NestPath* best_path, Plan* outer_plan, Plan* inner_plan)
 {
     NestLoop* join_plan = NULL;
