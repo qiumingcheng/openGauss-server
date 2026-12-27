@@ -260,6 +260,7 @@ void _bt_init_inskey(BTScanInsertData* inskey, Relation bt_rel, bool nextkey, in
     inskey->anynullkeys = false;
     inskey->nextkey = nextkey;
     inskey->pivotsearch = false;
+    inskey->graphint8 = false;
     inskey->scantid = NULL;
     inskey->keysz = keys_count;
     return;

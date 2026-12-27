@@ -384,6 +384,16 @@ Datum ubtgetbitmap(PG_FUNCTION_ARGS)
 }
 
 /*
+ * Reuse raw private storage of UBTree scans that ended normally, per worker
+ * thread (THR_LOCAL). An active workspace is parented under CurrentMemoryContext
+ * so ERROR/reset frees it automatically; ubtendscan reparents an idle workspace
+ * to t_thrd.top_mem_cxt only after all pins, keys and graph hints are released.
+ */
+#define UBT_SCAN_WORKSPACE_CACHE_SIZE 4
+static THR_LOCAL BTScanOpaque ubt_scan_workspaces[UBT_SCAN_WORKSPACE_CACHE_SIZE];
+static THR_LOCAL int ubt_num_scan_workspaces = 0;
+
+/*
  *	btbeginscan() -- start a scan on a btree index
  */
 Datum ubtbeginscan(PG_FUNCTION_ARGS)
@@ -402,8 +412,18 @@ Datum ubtbeginscan(PG_FUNCTION_ARGS)
     /* get the scan */
     scan = RelationGetIndexScan(rel, nkeys, norderbys);
 
-    /* allocate private workspace */
-    so = (BTScanOpaque)palloc(sizeof(BTScanOpaqueData));
+    /* acquire private workspace (reuse thread-local idle workspace when available) */
+    if (ubt_num_scan_workspaces > 0) {
+        so = ubt_scan_workspaces[--ubt_num_scan_workspaces];
+        ubt_scan_workspaces[ubt_num_scan_workspaces] = NULL;
+        MemoryContextSetParent(GetMemoryChunkContext(so), CurrentMemoryContext);
+    } else {
+        MemoryContext ws_ctx = AllocSetContextCreate(CurrentMemoryContext,
+                                                     "UBTree scan workspace",
+                                                     ALLOCSET_SMALL_SIZES);
+        so = (BTScanOpaque)MemoryContextAlloc(ws_ctx, sizeof(BTScanOpaqueData));
+        so->tupleWorkspace = NULL;
+    }
     so->currPos.buf = so->markPos.buf = InvalidBuffer;
     if (scan->numberOfKeys > 0) {
         so->keyData = (ScanKey)palloc(scan->numberOfKeys * sizeof(ScanKeyData));
@@ -418,6 +438,10 @@ Datum ubtbeginscan(PG_FUNCTION_ARGS)
     so->arrayContext = NULL;
     so->killedItems = NULL; /* until needed */
     so->numKilled = 0;
+    so->graph_seek_hints = NULL;
+    so->graph_routes = NULL;
+    so->graph_route_enabled = false;
+    so->graph_int8_enabled = false;
 
     /*
      * We don't know yet whether the scan will be index-only, so we do not
@@ -494,11 +518,29 @@ Datum ubtrescan(PG_FUNCTION_ARGS)
          * get them by index scan, we need to be extended to full TransactionId,
          * which may need more space. So we need extra buffer in this case.
          */
-        Size extraBufsz = scan->xs_want_xid ? BLCKSZ : 0;
-
-        so->currTuples = (char *)palloc(BLCKSZ * 2 + extraBufsz);
-        so->markTuples = so->currTuples + BLCKSZ + extraBufsz;
+        if (!scan->xs_want_xid) {
+            if (so->tupleWorkspace == NULL) {
+                so->tupleWorkspace = (char *)MemoryContextAlloc(GetMemoryChunkContext(so), BLCKSZ * 2);
+            }
+            so->currTuples = so->tupleWorkspace;
+            so->markTuples = so->currTuples + BLCKSZ;
+        } else {
+            Size extraBufsz = BLCKSZ;
+            so->currTuples = (char *)palloc(BLCKSZ * 2 + extraBufsz);
+            so->markTuples = so->currTuples + BLCKSZ + extraBufsz;
+        }
     }
+
+    if (so->graph_seek_hints != NULL) {
+        errno_t rc_h = memset_s(so->graph_seek_hints, sizeof(*so->graph_seek_hints), 0, sizeof(*so->graph_seek_hints));
+        securec_check(rc_h, "", "");
+    }
+    if (so->graph_routes != NULL) {
+        so->graph_routes->count = 0;
+        so->graph_routes->cursor = 0;
+    }
+    so->graph_route_enabled = false;
+    so->graph_int8_enabled = false;
 
     if (so->lastSelfModifiedItup) {
         IndexTupleSetSize(((IndexTuple)(so->lastSelfModifiedItup)), 0); /* clear */
@@ -548,24 +590,84 @@ Datum ubtendscan(PG_FUNCTION_ARGS)
     so->markItemIndex = -1;
 
     /* Release storage */
+    MemoryContext ws_ctx = GetMemoryChunkContext(so);
     FREE_POINTER(so->keyData);
     /* so->arrayKeyData and so->arrayKeys are in arrayContext */
     if (so->arrayContext != NULL) {
         MemoryContextDelete(so->arrayContext);
     }
     FREE_POINTER(so->killedItems);
-    FREE_POINTER(so->currTuples);
+    if (so->currTuples != NULL && so->currTuples != so->tupleWorkspace) {
+        pfree(so->currTuples);
+    }
+    so->currTuples = NULL;
+    so->markTuples = NULL;
+    FREE_POINTER(so->graph_seek_hints);
+    FREE_POINTER(so->graph_routes);
+    so->graph_route_enabled = false;
+    so->graph_int8_enabled = false;
 
     FREE_POINTER(so->lastSelfModifiedItup);
     if (so->fakeEstate != NULL) {
         /* this will delete memory context es_query_cxt also */
         FreeExecutorState(so->fakeEstate);
+        so->fakeEstate = NULL;
     }
 
-    /* so->markTuples should not be pfree'd, see btrescan */
-    pfree(so);
+    so->keyData = NULL;
+    so->arrayContext = NULL;
+    so->arrayKeys = NULL;
+    so->arrayKeyData = NULL;
+    so->killedItems = NULL;
+    so->numKilled = 0;
+    so->lastSelfModifiedItup = NULL;
+    so->lastSelfModifiedItupBufferSize = 0;
+    so->indexInfo = NULL;
+    scan->opaque = NULL;
+
+    if (ubt_num_scan_workspaces < UBT_SCAN_WORKSPACE_CACHE_SIZE &&
+        t_thrd.top_mem_cxt != NULL) {
+        MemoryContextSetParent(ws_ctx, t_thrd.top_mem_cxt);
+        ubt_scan_workspaces[ubt_num_scan_workspaces++] = so;
+    } else {
+        MemoryContextDelete(ws_ctx);
+    }
 
     PG_RETURN_VOID();
+}
+
+/* Explicit opt-in by graph readers; ordinary SQL never allocates hints. */
+void ubtgraphseekhint(IndexScanDesc scan)
+{
+    BTScanOpaque so;
+
+    if (scan == NULL || scan->opaque == NULL || !RelationIsUBTree(scan->indexRelation)) {
+        return;
+    }
+    if (scan->numberOfKeys != 1 || !(scan->keyData[0].sk_flags & SK_SEARCHARRAY)) {
+        return;
+    }
+    so = (BTScanOpaque)scan->opaque;
+    if (so->graph_seek_hints == NULL) {
+        so->graph_seek_hints = (BTGraphSeekHints *)palloc0(sizeof(BTGraphSeekHints));
+    }
+}
+
+/* Only graph readers opt in, after index_rescan initializes the keys. */
+void ubtgraphbatchopts(IndexScanDesc scan, bool routes, bool int8cmp)
+{
+    BTScanOpaque so;
+
+    if (scan == NULL || scan->opaque == NULL || !RelationIsUBTree(scan->indexRelation)) {
+        return;
+    }
+    so = (BTScanOpaque)scan->opaque;
+    so->graph_int8_enabled = int8cmp;
+    so->graph_route_enabled = routes && scan->numberOfKeys == 1 &&
+        (scan->keyData[0].sk_flags & SK_SEARCHARRAY) != 0;
+    if (so->graph_route_enabled && so->graph_routes == NULL) {
+        so->graph_routes = (BTGraphRoutes *)palloc0(sizeof(BTGraphRoutes));
+    }
 }
 
 /*

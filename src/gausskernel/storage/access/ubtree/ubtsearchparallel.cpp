@@ -361,6 +361,7 @@ void UBTReeInitInskey(BTScanInsertData* inskey, bool nextkey, int keys_count)
     inskey->anynullkeys = false;
     inskey->nextkey = nextkey;
     inskey->pivotsearch = false;
+    inskey->graphint8 = false;
     inskey->scantid = NULL;
     inskey->keysz = keys_count;
     return;

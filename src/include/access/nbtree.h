@@ -986,6 +986,32 @@ typedef struct BTArrayKeyInfo {
     Datum* elem_values; /* array of num_elems Datums */
 } BTArrayKeyInfo;
 
+/* Optional graph scan-local positioning hints. No tuple data, pins or
+ * visibility results are cached. Every use compares the freshly locked page. */
+#define BT_GRAPH_HINT_LEVELS 16
+typedef struct BTGraphSeekHint {
+    BlockNumber block;
+    OffsetNumber offset;
+    bool valid;
+} BTGraphSeekHint;
+
+typedef struct BTGraphSeekHints {
+    BTGraphSeekHint levels[BT_GRAPH_HINT_LEVELS];
+} BTGraphSeekHints;
+
+/* Routes belong to one rescan/snapshot. No page image or visibility cache. */
+#define BT_GRAPH_ROUTE_KEYS 128
+typedef struct BTGraphRoute {
+    int64 key;
+    BlockNumber child;
+} BTGraphRoute;
+
+typedef struct BTGraphRoutes {
+    int count;
+    int cursor;
+    BTGraphRoute routes[BT_GRAPH_ROUTE_KEYS];
+} BTGraphRoutes;
+
 typedef struct BTScanOpaqueData {
     /* these fields are set by _bt_preprocess_keys(): */
     bool qual_ok;     /* false if qual can never be satisfied */
@@ -1051,6 +1077,13 @@ typedef struct BTScanOpaqueData {
     /* keep these last in struct for efficiency */
     BTScanPosData currPos; /* current position data */
     BTScanPosData markPos; /* marked position, if any */
+
+    /* Preserve offsets of ordinary scan fields when graph hints are unused. */
+    char* tupleWorkspace;               /* reusable BLCKSZ*2 allocation across rescans */
+    BTGraphSeekHints* graph_seek_hints; /* NULL for ordinary/range scans */
+    BTGraphRoutes* graph_routes;
+    bool graph_route_enabled;
+    bool graph_int8_enabled;
 } BTScanOpaqueData;
 
 typedef BTScanOpaqueData* BTScanOpaque;
@@ -1117,6 +1150,7 @@ typedef struct BTScanInsertData {
     bool anynullkeys;
     bool nextkey;
     bool pivotsearch;                     /* seems not used yet (always false) */
+    bool graphint8;                       /* proven graph-only single bigint comparator */
     ItemPointer scantid;                  /* tiebreaker for scankeys */
     int keysz;                            /* Size of scankeys array */
     ScanKeyData scankeys[INDEX_MAX_KEYS]; /* Must appear last */
@@ -1546,5 +1580,9 @@ extern bool _bt_parallel_next(IndexScanDesc bt_scan, ScanDirection dir);
 #define PLAN_NODEID_MASK (uint32)0xFFFF0000
 #define HASHBUCKETID_MASK (uint32)0xFFFF
 #define PLANNODEID_MASK_OFFSET 16
+
+extern void ubtgraphseekhint(IndexScanDesc scan);
+extern void ubtgraphbatchopts(IndexScanDesc scan, bool routes, bool int8cmp);
+extern int ubtgraphnextblock(IndexScanDesc scan, BlockNumber heapblk, IndexTuple* items, int capacity);
 
 #endif /* NBTREE_H */

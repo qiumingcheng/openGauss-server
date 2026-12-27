@@ -558,6 +558,11 @@ IndexScanDesc btbeginscan_internal(Relation rel, int nkeys, int norderbys)
     so->killedItems = NULL; /* until needed */
     so->numKilled = 0;
     so->arrayKeyCount = 0;
+    so->tupleWorkspace = NULL;
+    so->graph_seek_hints = NULL;
+    so->graph_routes = NULL;
+    so->graph_route_enabled = false;
+    so->graph_int8_enabled = false;
 
     /*
      * We don't know yet whether the scan will be index-only, so we do not

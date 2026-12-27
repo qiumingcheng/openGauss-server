@@ -24,6 +24,7 @@
 #include "storage/procarray.h"
 #include "utils/array.h"
 #include "utils/datum.h"
+#include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -100,6 +101,7 @@ BTScanInsert UBTreeMakeScanKey(Relation rel, IndexTuple itup)
     key->anynullkeys = false; /* initial assumption */
     key->nextkey = false;
     key->pivotsearch = false;
+    key->graphint8 = false;
     key->keysz = Min(indnkeyatts, tupnatts);
     key->scantid = (key->heapkeyspace && itup) ?
                    UBTreeTupleGetHeapTID(itup) : NULL;
@@ -307,7 +309,11 @@ IndexTuple UBTreeCheckKeys(IndexScanDesc scan, Page page, OffsetNumber offnum, S
             return NULL;
         }
 
-        test = FunctionCall2Coll(&key->sk_func, key->sk_collation, datum, key->sk_argument);
+        if (likely(key->sk_func.fn_oid == F_INT8EQ)) {
+            test = BoolGetDatum(DatumGetInt64(datum) == DatumGetInt64(key->sk_argument));
+        } else {
+            test = FunctionCall2Coll(&key->sk_func, key->sk_collation, datum, key->sk_argument);
+        }
         if (!DatumGetBool(test)) {
             /*
              * Tuple fails this qual.  If it's a required qual for the current

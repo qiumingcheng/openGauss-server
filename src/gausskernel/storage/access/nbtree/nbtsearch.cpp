@@ -1267,6 +1267,7 @@ bool _bt_first(IndexScanDesc scan, ScanDirection dir)
 	inskey.anynullkeys = false; /* unused */
 	inskey.nextkey = nextkey;
 	inskey.pivotsearch = false;
+	inskey.graphint8 = false;
 	inskey.scantid = NULL;
 	inskey.keysz = keysCount;
 

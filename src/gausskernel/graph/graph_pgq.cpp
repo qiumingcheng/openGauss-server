@@ -251,6 +251,9 @@ get_graph_opt_state(void)
         s->graph_vertex_probe_batch = true;
         s->graph_endpoint_pipeline = true;
         s->graph_edge_index_only = true;
+        s->graph_btree_seek_hint = true;
+        s->graph_btree_batch_route = true;
+        s->graph_btree_int8_compare = true;
         s->graph_endpoint_batch_size = 8;
         s->graph_vertex_batch_size = 32;
         u_sess->opt_cxt.graph_opt_cxt = s;

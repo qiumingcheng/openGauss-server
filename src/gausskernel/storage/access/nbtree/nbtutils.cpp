@@ -83,6 +83,7 @@ BTScanInsert _bt_mkscankey(Relation rel, IndexTuple itup)
 	key->anynullkeys = false;	/* initial assumption */
 	key->nextkey = false;
 	key->pivotsearch = false;
+	key->graphint8 = false;
 	key->keysz = Min(indnkeyatts, num_tuple_attrs);
     key->scantid = key->heapkeyspace && itup ? btree_tuple_get_heap_tid(itup) : NULL;
 

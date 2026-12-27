@@ -30,11 +30,179 @@
 #include "gstrace/gstrace_infra.h"
 #include "gstrace/access_gstrace.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_type.h"
+#include "utils/fmgroids.h"
+#include "utils/snapmgr.h"
+#include "access/xact.h"
 
 static bool UBTreeEndPoint(IndexScanDesc scan, ScanDirection dir);
 static void UBTreeSaveItem(BTScanOpaque so, int itemIndex, OffsetNumber offnum, const IndexTuple itup,
     Oid partOid, bool wantItup, bool needRecheck);
 static bool UBTreeStepPage(IndexScanDesc scan, ScanDirection dir);
+static OffsetNumber ubt_binsrch_hint(Relation rel, BTScanInsert key, Buffer buf, BTGraphSeekHints *hints);
+static void ubt_graph_routes(IndexScanDesc scan, BTScanInsert key, Buffer buf, OffsetNumber off);
+static BTStack UBTreeSearchHint(Relation rel, BTScanInsert key, Buffer *bufP, int access, bool needStack,
+    BTGraphSeekHints *hints, IndexScanDesc graphscan, BlockNumber parallel_end);
+
+/* Non-NULL first int8 key attribute layout after graph admission. */
+static inline int32 ubt_compare_int8_tuple(int64 value, IndexTuple itup)
+{
+    int64 attribute;
+
+    Assert(!IndexTupleHasNulls(itup));
+    memcpy(&attribute, (char *)itup + MAXALIGN(sizeof(IndexTupleData)), sizeof(attribute));
+    return value > attribute ? 1 : (value < attribute ? -1 : 0);
+}
+
+static OffsetNumber ubt_binsrch_int8_leaf(Relation rel, BTScanInsert key, Page page,
+    OffsetNumber low, OffsetNumber high)
+{
+    int64 value = DatumGetInt64(key->scankeys[0].sk_argument);
+
+    Assert(P_ISLEAF((UBTPageOpaqueInternal)PageGetSpecialPointer(page)));
+    Assert(key->graphint8 && key->keysz == 1);
+    Assert(!key->nextkey && key->scantid == NULL);
+    while (low < high) {
+        OffsetNumber mid = (uint16)((low + high) >> 1);
+        IndexTuple itup = (IndexTuple)PageGetItem(page, PageGetItemId(page, mid));
+        int32 result;
+
+        Assert(UBTreeCheckNatts(rel, key->heapkeyspace, page, mid));
+        result = IndexTupleHasNulls(itup) ? UBTreeCompare(rel, key, page, mid, InvalidBuffer)
+                                          : ubt_compare_int8_tuple(value, itup);
+        if (result >= 1) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return low;
+}
+
+static OffsetNumber ubt_binsrch_hint(Relation rel, BTScanInsert key, Buffer buf, BTGraphSeekHints *hints)
+{
+    Page page = BufferGetPage(buf);
+    UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+    OffsetNumber low = P_FIRSTDATAKEY(opaque);
+    OffsetNumber high = PageGetMaxOffsetNumber(page) + 1;
+    OffsetNumber result;
+    BTGraphSeekHint *hint;
+    int32 cmpval = key->nextkey ? 0 : 1;
+    BlockNumber block = BufferGetBlockNumber(buf);
+
+    Assert(!P_ISLEAF(opaque));
+    if (opaque->btpo.level >= BT_GRAPH_HINT_LEVELS) {
+        return UBTreeBinarySearch(rel, key, buf, false);
+    }
+    hint = &hints->levels[opaque->btpo.level];
+    if (!hint->valid || hint->block != block || hint->offset < low || hint->offset >= high) {
+        result = UBTreeBinarySearch(rel, key, buf, false);
+    } else {
+        OffsetNumber probe = hint->offset;
+        if (UBTreeCompare(rel, key, page, probe, InvalidBuffer) < cmpval) {
+            high = probe;
+        } else {
+            uint32 step = 1;
+            low = probe + 1;
+            while (low < high) {
+                probe = (OffsetNumber)Min((uint32)hint->offset + step, (uint32)high - 1);
+                if (UBTreeCompare(rel, key, page, probe, InvalidBuffer) < cmpval) {
+                    high = probe;
+                    break;
+                }
+                low = probe + 1;
+                step *= 2;
+            }
+        }
+        while (low < high) {
+            OffsetNumber mid = (uint16)((low + high) >> 1);
+            if (UBTreeCompare(rel, key, page, mid, InvalidBuffer) >= cmpval) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        Assert(low > P_FIRSTDATAKEY(opaque));
+        result = OffsetNumberPrev(low);
+    }
+    Assert(result == UBTreeBinarySearch(rel, key, buf, false));
+    hint->block = block;
+    hint->offset = result;
+    hint->valid = true;
+    return result;
+}
+
+/*
+ * Route a bounded suffix of an ascending SAOP batch while its level-1 parent
+ * is read-locked once. Saved leaf downlinks still pass normal right-link
+ * correction (UBTreeMoveRight) and MVCC leaf checks on use.
+ */
+static void ubt_graph_routes(IndexScanDesc scan, BTScanInsert key, Buffer buf, OffsetNumber off)
+{
+    BTScanOpaque so = (BTScanOpaque)scan->opaque;
+    BTGraphRoutes *routes = so->graph_routes;
+    BTArrayKeyInfo *array = &so->arrayKeys[0];
+    Relation rel = scan->indexRelation;
+    Page page = BufferGetPage(buf);
+    UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+    Datum saved = key->scankeys[0].sk_argument;
+    int64 current = DatumGetInt64(saved);
+    int64 previous = current;
+    OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+
+    Assert(!P_ISLEAF(opaque) && opaque->btpo.level == 1);
+    Assert(!key->nextkey);
+    Assert(off >= P_FIRSTDATAKEY(opaque) && off <= maxoff);
+
+    routes->count = 0;
+    routes->cursor = 0;
+    for (int i = array->cur_elem; i < array->num_elems && routes->count < BT_GRAPH_ROUTE_KEYS; i++) {
+        IndexTuple itup;
+        int64 value = DatumGetInt64(array->elem_values[i]);
+
+        if (value < current) {
+            continue;
+        }
+        key->scankeys[0].sk_argument = array->elem_values[i];
+        if (!P_RIGHTMOST(opaque) && UBTreeCompare(rel, key, page, P_HIKEY, InvalidBuffer) >= 1) {
+            break;
+        }
+        if (value < previous) {
+            /* Non-monotonic array key: bail out safely. */
+            break;
+        }
+        if (value != previous) {
+            OffsetNumber low = off + 1;
+            OffsetNumber high = maxoff + 1;
+            uint32 step = 1;
+
+            while (low < high) {
+                OffsetNumber probe = (OffsetNumber)Min((uint32)off + step, (uint32)high - 1);
+                if (UBTreeCompare(rel, key, page, probe, InvalidBuffer) < 1) {
+                    high = probe;
+                    break;
+                }
+                low = probe + 1;
+                step *= 2;
+            }
+            while (low < high) {
+                OffsetNumber mid = (uint16)((low + high) >> 1);
+                if (UBTreeCompare(rel, key, page, mid, InvalidBuffer) >= 1) {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            off = OffsetNumberPrev(low);
+        }
+        Assert(off == UBTreeBinarySearch(rel, key, buf, false));
+        previous = value;
+        itup = (IndexTuple)PageGetItem(page, PageGetItemId(page, off));
+        routes->routes[routes->count].key = value;
+        routes->routes[routes->count++].child = UBTreeTupleGetDownLink(itup);
+    }
+    key->scankeys[0].sk_argument = saved;
+}
 /*
  *	UBTreeSearch() -- Search the tree for a particular scankey,
  *		or more precisely for the first leaf page it could be on.
@@ -59,8 +227,31 @@ static bool UBTreeStepPage(IndexScanDesc scan, ScanDirection dir);
 BTStack UBTreeSearch(Relation rel, BTScanInsert key, Buffer *bufP, int access, bool needStack,
     BlockNumber parallel_end)
 {
+    return UBTreeSearchHint(rel, key, bufP, access, needStack, NULL, NULL, parallel_end);
+}
+
+static BTStack UBTreeSearchHint(Relation rel, BTScanInsert key, Buffer *bufP, int access, bool needStack,
+    BTGraphSeekHints *hints, IndexScanDesc graphscan, BlockNumber parallel_end)
+{
     BTStack stack_in = NULL;
     int pageAccess = BT_READ;
+
+    if (graphscan != NULL) {
+        BTScanOpaque so = (BTScanOpaque)graphscan->opaque;
+        BTGraphRoutes *routes = so->graph_routes;
+        int64 value = DatumGetInt64(key->scankeys[0].sk_argument);
+
+        Assert(access == BT_READ && !needStack);
+        while (routes->cursor < routes->count && routes->routes[routes->cursor].key < value) {
+            routes->cursor++;
+        }
+        if (routes->cursor < routes->count && routes->routes[routes->cursor].key == value) {
+            *bufP = _bt_getbuf(rel, routes->routes[routes->cursor].child, BT_READ);
+            *bufP = UBTreeMoveRight(rel, key, *bufP, false, NULL, BT_READ, parallel_end);
+            Assert(P_ISLEAF((UBTPageOpaqueInternal)PageGetSpecialPointer(BufferGetPage(*bufP))));
+            return NULL;
+        }
+    }
 
     /* Get the root page to start with */
     *bufP = UBTreeGetRoot(rel, access);
@@ -103,12 +294,16 @@ BTStack UBTreeSearch(Relation rel, BTScanInsert key, Buffer *bufP, int access, b
          * Find the appropriate item on the internal page, and get the child
          * page that it points to.
          */
-        offnum = UBTreeBinarySearch(rel, key, *bufP, false);
+        offnum = (hints != NULL) ? ubt_binsrch_hint(rel, key, *bufP, hints)
+                                 : UBTreeBinarySearch(rel, key, *bufP, false);
         itemid = PageGetItemId(page, offnum);
         itup = (IndexTuple) PageGetItem(page, itemid);
         Assert(UBTreeTupleIsPivot(itup) || !key->heapkeyspace);
         blkno = UBTreeTupleGetDownLink(itup);
         par_blkno = BufferGetBlockNumber(*bufP);
+        if (graphscan != NULL && opaque->btpo.level == 1) {
+            ubt_graph_routes(graphscan, key, *bufP, offnum);
+        }
 
         /*
          * We need to save the location of the index entry we chose in the
@@ -340,6 +535,19 @@ OffsetNumber UBTreeBinarySearch(Relation rel, BTScanInsert key, Buffer buf, bool
      */
     high++; /* establish the loop invariant for high */
 
+    if (key->graphint8 && P_ISLEAF(opaque) && !fixActiveCount) {
+        OffsetNumber result_off = ubt_binsrch_int8_leaf(rel, key, page, low, high);
+#ifdef USE_ASSERT_CHECKING
+        BTScanInsertData reference;
+        errno_t rc_ref = memcpy_s(&reference, offsetof(BTScanInsertData, scankeys[1]),
+                                  key, offsetof(BTScanInsertData, scankeys[1]));
+        securec_check(rc_ref, "", "");
+        reference.graphint8 = false;
+        Assert(result_off == UBTreeBinarySearch(rel, &reference, buf, false));
+#endif
+        return result_off;
+    }
+
     cmpval = key->nextkey ? 0 : 1; /* select comparison value */
 
     /* if we want to fix active tuple count, must pass current buffer to UBTreeCompare */
@@ -478,10 +686,18 @@ int32 UBTreeCompare(Relation rel, BTScanInsert key, Page page, OffsetNumber offn
         datum = index_getattr(itup, scankey->sk_attno, itupdesc, &isNull);
 
         if (likely((!(scankey->sk_flags & SK_ISNULL)) && !isNull)) {
-            /* btint4cmp */
+            /* btint4cmp / btint8cmp */
             if (scankey->sk_func.fn_oid == BTINT4CMP_OID) {
                 if ((int32)datum != (int32)scankey->sk_argument) {
                     result = ((int32)datum > (int32)scankey->sk_argument) ? 1 : -1;
+                } else {
+                    continue;
+                }
+            } else if (scankey->sk_func.fn_oid == F_BTINT8CMP) {
+                int64 dval = DatumGetInt64(datum);
+                int64 kval = DatumGetInt64(scankey->sk_argument);
+                if (dval != kval) {
+                    result = (dval > kval) ? 1 : -1;
                 } else {
                     continue;
                 }
@@ -1016,6 +1232,7 @@ bool UBTreeFirst(IndexScanDesc scan, ScanDirection dir)
     inskey.anynullkeys = false; /* unused */
     inskey.nextkey = nextkey;
     inskey.pivotsearch = false;
+    inskey.graphint8 = false;
     inskey.scantid = NULL;
     inskey.keysz = keysCount;
 
@@ -1023,7 +1240,33 @@ bool UBTreeFirst(IndexScanDesc scan, ScanDirection dir)
      * Use the manufactured insertion scan key to descend the tree and
      * position ourselves on the target leaf page.
      */
-    (void)UBTreeSearch(rel, &inskey, &buf, BT_READ, false);
+    if ((so->graph_int8_enabled || so->graph_route_enabled) &&
+        keysCount == 1 && IndexRelationGetNumberOfKeyAttributes(rel) == 1 &&
+        TupleDescAttr(RelationGetDescr(rel), 0)->atttypid == INT8OID &&
+        inskey.heapkeyspace && !inskey.nextkey && !goback &&
+        inskey.scantid == NULL && inskey.scankeys[0].sk_attno == 1 &&
+        !(inskey.scankeys[0].sk_flags & (SK_ISNULL | SK_BT_DESC)) &&
+        inskey.scankeys[0].sk_func.fn_oid == F_BTINT8CMP &&
+        scan->parallelScan == NULL && scan->dop <= 1 && ScanDirectionIsForward(dir)) {
+        inskey.graphint8 = so->graph_int8_enabled;
+        if (so->graph_route_enabled && so->numArrayKeys == 1 &&
+            so->arrayKeys[0].scan_key == 0 &&
+            scan->xs_snapshot != NULL && IsMVCCSnapshot(scan->xs_snapshot) &&
+            (scan->xs_snapshot->active_count > 0 || scan->xs_snapshot->regd_count > 0)) {
+            (void)UBTreeSearchHint(rel, &inskey, &buf, BT_READ, false,
+                                   so->graph_seek_hints, scan, InvalidBlockNumber);
+            goto graph_search_done;
+        }
+    }
+    if (so->graph_seek_hints != NULL && so->numArrayKeys > 0 &&
+        scan->parallelScan == NULL && scan->dop <= 1 && ScanDirectionIsForward(dir)) {
+        (void)UBTreeSearchHint(rel, &inskey, &buf, BT_READ, false,
+                               so->graph_seek_hints, NULL, InvalidBlockNumber);
+    } else {
+        (void)UBTreeSearch(rel, &inskey, &buf, BT_READ, false);
+    }
+
+graph_search_done:
 
     /*
      * remember which buffer we have pinned, if any
@@ -1348,29 +1591,133 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
         /* try to log front tuples */
         UBTreeTraceTupleInRange(scan, dir, minoff, OffsetNumberPrev(offnum));
 
-        while (offnum <= maxoff) {
-            bool needRecheck = false;
-            itup = UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
-            if (itup != NULL) {
-                /* Get partition oid for global partition index */
-                isnull = false;
-                partOid = scan->xs_want_ext_oid
-                          ? DatumGetUInt32(index_getattr(itup, PartitionOidAttr, tupdesc, &isnull))
-                          : heapOid;
-                Assert(!isnull);
-                /* tuple passes all scan key conditions, so remember it */
-                UBTreeSaveItem(so, itemIndex, offnum, itup, partOid, scan->xs_want_itup, needRecheck);
-                itemIndex++;
+        /*
+         * Same-leaf-page multi-key SAOP fast path for sorted graph frontier batches:
+         * When multiple ascending int8 array keys fall on this already read-locked
+         * leaf page (<= P_HIKEY, or any remaining key on the rightmost leaf), advance
+         * right across the page via inline int8 gallop/binary-search instead of
+         * unpinning and re-descending from the B-tree root for every single key.
+         */
+        bool same_page_saop = so->graph_int8_enabled &&
+            so->numArrayKeys == 1 && so->numberOfKeys == 1 &&
+            !so->xs_want_xid && !scan->xs_want_ext_oid &&
+            scan->parallelScan == NULL && scan->dop <= 1 &&
+            IndexRelationGetNumberOfKeyAttributes(scan->indexRelation) == 1 &&
+            TupleDescAttr(tupdesc, 0)->atttypid == INT8OID &&
+            so->keyData[0].sk_attno == 1 &&
+            so->keyData[0].sk_strategy == BTEqualStrategyNumber &&
+            !(so->keyData[0].sk_flags & (SK_ISNULL | SK_BT_DESC)) &&
+            so->arrayKeys[0].scan_key == 0 &&
+            so->arrayKeys[0].num_elems > 1 &&
+            u_sess->attr.attr_storage.index_trace_level < TRACE_ALL;
+        bool has_hikey = !P_RIGHTMOST(opaque);
+        int64 hikey_val = 0;
+        if (same_page_saop && has_hikey) {
+            IndexTuple hikey = (IndexTuple)PageGetItem(page, PageGetItemId(page, P_HIKEY));
+            if (UBTreeTupleGetNAtts(hikey, scan->indexRelation) < 1 || IndexTupleHasNulls(hikey)) {
+                same_page_saop = false;
+            } else {
+                memcpy(&hikey_val, (char *)hikey + MAXALIGN(sizeof(IndexTupleData)), sizeof(hikey_val));
             }
-            if (!continuescan) {
-                /* try to log remain tuples */
-                UBTreeTraceTupleInRange(scan, dir, OffsetNumberNext(offnum), maxoff);
-                /* there can't be any more matches, so stop */
+        }
+
+        if (same_page_saop) {
+            BTArrayKeyInfo *array = &so->arrayKeys[0];
+            int64 cur_val = DatumGetInt64(so->keyData[0].sk_argument);
+
+            for (;;) {
+                continuescan = true;
+                while (offnum <= maxoff) {
+                    bool needRecheck = false;
+                    itup = UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
+                    if (itup != NULL) {
+                        UBTreeSaveItem(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup, needRecheck);
+                        itemIndex++;
+                    }
+                    if (!continuescan) {
+                        break;
+                    }
+                    offnum = OffsetNumberNext(offnum);
+                }
+
+                /*
+                 * Check if cur_val itself may continue onto btpo_next:
+                 * Only possible when offnum ran past maxoff AND !rightmost AND cur_val == hikey_val.
+                 */
+                if (offnum > maxoff && has_hikey && cur_val >= hikey_val) {
+                    /* Leave cur_elem unchanged and moreRight = true so UBTreeStepPage continues cur_val. */
+                    break;
+                }
+
+                /* cur_val is completely finished on this leaf page. Try next ascending array key on same page. */
+                if (array->cur_elem + 1 < array->num_elems &&
+                    itemIndex < MaxIndexTuplesPerPage &&
+                    (!scan->xs_want_itup || so->currPos.nextTupleOffset + 256 < BLCKSZ)) {
+                    int64 next_val = DatumGetInt64(array->elem_values[array->cur_elem + 1]);
+                    if (next_val > cur_val && (!has_hikey || next_val <= hikey_val)) {
+                        array->cur_elem++;
+                        so->arrayKeyData[0].sk_argument = array->elem_values[array->cur_elem];
+                        so->keyData[0].sk_argument = array->elem_values[array->cur_elem];
+                        cur_val = next_val;
+
+                        /* If offnum is still within the page, gallop + binary-search forward to first tuple >= cur_val. */
+                        if (offnum <= maxoff) {
+                            OffsetNumber lo = offnum;
+                            OffsetNumber hi = maxoff + 1;
+                            uint32 step = 1;
+                            while (lo < hi) {
+                                OffsetNumber probe = (OffsetNumber)Min((uint32)offnum + step, (uint32)hi - 1);
+                                IndexTuple pitup = (IndexTuple)PageGetItem(page, PageGetItemId(page, probe));
+                                if (IndexTupleHasNulls(pitup) || ubt_compare_int8_tuple(cur_val, pitup) <= 0) {
+                                    hi = probe;
+                                    break;
+                                }
+                                lo = probe + 1;
+                                step *= 2;
+                            }
+                            while (lo < hi) {
+                                OffsetNumber mid = (uint16)((lo + hi) >> 1);
+                                IndexTuple mitup = (IndexTuple)PageGetItem(page, PageGetItemId(page, mid));
+                                if (!IndexTupleHasNulls(mitup) && ubt_compare_int8_tuple(cur_val, mitup) >= 1) {
+                                    lo = mid + 1;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            offnum = lo;
+                        }
+                        continue;
+                    }
+                }
+                /* No more array keys on this page (or tuple buffer nearly full). */
                 so->currPos.moreRight = false;
                 break;
             }
+        } else {
+            while (offnum <= maxoff) {
+                bool needRecheck = false;
+                itup = UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
+                if (itup != NULL) {
+                    /* Get partition oid for global partition index */
+                    isnull = false;
+                    partOid = scan->xs_want_ext_oid
+                              ? DatumGetUInt32(index_getattr(itup, PartitionOidAttr, tupdesc, &isnull))
+                              : heapOid;
+                    Assert(!isnull);
+                    /* tuple passes all scan key conditions, so remember it */
+                    UBTreeSaveItem(so, itemIndex, offnum, itup, partOid, scan->xs_want_itup, needRecheck);
+                    itemIndex++;
+                }
+                if (!continuescan) {
+                    /* try to log remain tuples */
+                    UBTreeTraceTupleInRange(scan, dir, OffsetNumberNext(offnum), maxoff);
+                    /* there can't be any more matches, so stop */
+                    so->currPos.moreRight = false;
+                    break;
+                }
 
-            offnum = OffsetNumberNext(offnum);
+                offnum = OffsetNumberNext(offnum);
+            }
         }
 
         Assert(itemIndex <= MaxIndexTuplesPerPage);
@@ -1845,4 +2192,70 @@ bool UBTreeGetTupleInternal(IndexScanDesc scan, ScanDirection dir)
     } while (so->numArrayKeys && _bt_advance_array_keys(scan, dir));
 
     return res;
+}
+
+/*
+ * Return additional already-visible matches from the current pinned UBTree
+ * leaf page (both RCR and PCR) for a graph covering index-only scan.
+ *
+ * Unlike Astore+nbtree, UBTree leaf pages carry per-tuple/TD MVCC visibility
+ * checked during UBTreeReadPage / UBTreePCRReadPage. Any entry with
+ * !needRecheck requires zero heap fetches and zero Visibility Map probes.
+ * Under non-SERIALIZABLE isolation we drain all consecutive !needRecheck
+ * entries across the entire leaf page regardless of heap block boundaries;
+ * under SERIALIZABLE we respect heapblk boundaries so SSI PredicateLockPage
+ * remains exact.
+ */
+int ubtgraphnextblock(IndexScanDesc scan, BlockNumber heapblk, IndexTuple *items, int capacity)
+{
+    BTScanOpaque so;
+    BTScanPos pos;
+    int count = 0;
+    bool check_heapblk;
+
+    if (capacity <= 0 || items == NULL || !BlockNumberIsValid(heapblk) ||
+        scan == NULL || scan->opaque == NULL || scan->heapRelation == NULL ||
+        scan->indexRelation == NULL || !RelationIsUBTree(scan->indexRelation) ||
+        scan->xs_snapshot == NULL || !IsMVCCSnapshot(scan->xs_snapshot) ||
+        !scan->xs_want_itup || scan->xs_itup == NULL || scan->xs_itupdesc == NULL ||
+        scan->parallelScan != NULL || scan->dop > 1 || scan->kill_prior_tuple ||
+        scan->xs_recheck || scan->xs_recheck_itup || scan->xs_want_ext_oid ||
+        !ItemPointerIsValid(&scan->xs_ctup.t_self)) {
+        return 0;
+    }
+
+    so = (BTScanOpaque)scan->opaque;
+    pos = &so->currPos;
+    if (so->currTuples == NULL || !BTScanPosIsValid(*pos) ||
+        pos->itemIndex < pos->firstItem || pos->itemIndex >= pos->lastItem ||
+        pos->items[pos->itemIndex].tupleOffset == INVALID_TUPLE_OFFSET ||
+        scan->xs_itup != (IndexTuple)(so->currTuples + pos->items[pos->itemIndex].tupleOffset)) {
+        return 0;
+    }
+
+    check_heapblk = IsolationIsSerializable();
+    while (count < capacity && pos->itemIndex + count < pos->lastItem) {
+        BTScanPosItem *next = &pos->items[pos->itemIndex + count + 1];
+
+        if (next->needRecheck || next->tupleOffset == INVALID_TUPLE_OFFSET) {
+            break;
+        }
+        if (check_heapblk &&
+            (!ItemPointerIsValid(&next->heapTid) ||
+             ItemPointerGetBlockNumber(&next->heapTid) != heapblk)) {
+            break;
+        }
+        items[count++] = (IndexTuple)(so->currTuples + next->tupleOffset);
+    }
+
+    if (count > 0) {
+        BTScanPosItem *last;
+        pos->itemIndex += count;
+        last = &pos->items[pos->itemIndex];
+        scan->xs_ctup.t_self = last->heapTid;
+        scan->xs_itup = (IndexTuple)(so->currTuples + last->tupleOffset);
+        scan->xs_recheck_itup = false;
+        pgstat_count_index_tuples(scan->indexRelation, count);
+    }
+    return count;
 }

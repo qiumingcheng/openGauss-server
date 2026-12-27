@@ -53,28 +53,26 @@ struct GgcAdjScanV2
     uint32      lease_capacity;
 };
 
-/* P6 UBTree/BTree hot-path batch hooks (no-op stubs in P3-P5, wired in P6) */
+/* P6 UBTree (RCR & PCR) hot-path batch hooks */
 void
 graph_bt_seek_hint(IndexScanDesc scan)
 {
-    (void) scan;
+    if (scan != NULL && scan->indexRelation != NULL && RelationIsUBTree(scan->indexRelation))
+        ubtgraphseekhint(scan);
 }
 
 void
 graph_bt_batch_opts(IndexScanDesc scan, bool routes, bool int8_cmp)
 {
-    (void) scan;
-    (void) routes;
-    (void) int8_cmp;
+    if (scan != NULL && scan->indexRelation != NULL && RelationIsUBTree(scan->indexRelation))
+        ubtgraphbatchopts(scan, routes, int8_cmp);
 }
 
 int
 graph_bt_next_block(IndexScanDesc scan, BlockNumber blk, IndexTuple *items, int max_items)
 {
-    (void) scan;
-    (void) blk;
-    (void) items;
-    (void) max_items;
+    if (scan != NULL && scan->indexRelation != NULL && RelationIsUBTree(scan->indexRelation))
+        return ubtgraphnextblock(scan, blk, items, max_items);
     return 0;
 }
 

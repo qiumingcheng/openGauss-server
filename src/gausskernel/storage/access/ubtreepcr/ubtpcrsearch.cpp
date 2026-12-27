@@ -33,6 +33,8 @@
 #include "pgstat.h"
 #include "storage/predicate.h"
 #include "storage/procarray.h"
+#include "catalog/pg_type.h"
+#include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/rel_gs.h"
@@ -348,6 +350,30 @@ OffsetNumber UBTreePCRBinarySearch(Relation rel, BTScanInsert key, Page page)
      */
     high++; /* establish the loop invariant for high */
 
+    if (key->graphint8 && P_ISLEAF(opaque)) {
+        int64 value = DatumGetInt64(key->scankeys[0].sk_argument);
+        OffsetNumber lo = low;
+        OffsetNumber hi = high;
+        while (lo < hi) {
+            OffsetNumber mid = (uint16)((lo + hi) >> 1);
+            IndexTuple itup = UBTreePCRGetIndexTuple(page, mid);
+            int32 r;
+            if (IndexTupleHasNulls(itup)) {
+                r = UBTreePCRCompare(rel, key, page, mid);
+            } else {
+                int64 attr;
+                memcpy(&attr, (char *)itup + MAXALIGN(sizeof(IndexTupleData)), sizeof(attr));
+                r = value > attr ? 1 : (value < attr ? -1 : 0);
+            }
+            if (r >= 1) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
     cmpval = key->nextkey ? 0 : 1; /* select comparison value */
 
     while (high > low) {
@@ -450,10 +476,18 @@ int32 UBTreePCRCompare(Relation rel, BTScanInsert key, Page page, OffsetNumber o
         datum = index_getattr(itup, scankey->sk_attno, itupdesc, &isNull);
 
         if (likely((!(scankey->sk_flags & SK_ISNULL)) && !isNull)) {
-            /* btint4cmp */
+            /* btint4cmp / btint8cmp */
             if (scankey->sk_func.fn_oid == BTINT4CMP_OID) {
                 if ((int32)datum != (int32)scankey->sk_argument) {
                     result = ((int32)datum > (int32)scankey->sk_argument) ? 1 : -1;
+                } else {
+                    continue;
+                }
+            } else if (scankey->sk_func.fn_oid == F_BTINT8CMP) {
+                int64 dval = DatumGetInt64(datum);
+                int64 kval = DatumGetInt64(scankey->sk_argument);
+                if (dval != kval) {
+                    result = (dval > kval) ? 1 : -1;
                 } else {
                     continue;
                 }
@@ -986,8 +1020,19 @@ bool UBTreePCRFirst(IndexScanDesc scan, ScanDirection dir)
     inskey.anynullkeys = false; /* unused */
     inskey.nextkey = nextkey;
     inskey.pivotsearch = false;
+    inskey.graphint8 = false;
     inskey.scantid = NULL;
     inskey.keysz = keysCount;
+    if (so->graph_int8_enabled &&
+        keysCount == 1 && IndexRelationGetNumberOfKeyAttributes(rel) == 1 &&
+        TupleDescAttr(RelationGetDescr(rel), 0)->atttypid == INT8OID &&
+        inskey.heapkeyspace && !inskey.nextkey && !goback &&
+        inskey.scantid == NULL && inskey.scankeys[0].sk_attno == 1 &&
+        !(inskey.scankeys[0].sk_flags & (SK_ISNULL | SK_BT_DESC)) &&
+        inskey.scankeys[0].sk_func.fn_oid == F_BTINT8CMP &&
+        scan->parallelScan == NULL && scan->dop <= 1 && ScanDirectionIsForward(dir)) {
+        inskey.graphint8 = true;
+    }
 
     /*
      * Use the manufactured insertion scan key to descend the tree and
@@ -1268,7 +1313,11 @@ IndexTuple UBTreePCRCheckKeys(IndexScanDesc scan, Page page, OffsetNumber offnum
             return NULL;
         }
 
-        test = FunctionCall2Coll(&key->sk_func, key->sk_collation, datum, key->sk_argument);
+        if (likely(key->sk_func.fn_oid == F_INT8EQ)) {
+            test = BoolGetDatum(DatumGetInt64(datum) == DatumGetInt64(key->sk_argument));
+        } else {
+            test = FunctionCall2Coll(&key->sk_func, key->sk_collation, datum, key->sk_argument);
+        }
         if (!DatumGetBool(test)) {
             /*
              * Tuple fails this qual.  If it's a required qual for the current
