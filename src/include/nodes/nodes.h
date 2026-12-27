@@ -954,7 +954,29 @@ typedef enum NodeTag {
     T_DolphinStrictTag,
     /* Tags for insert on conflict clause */
     T_InferClause,
-    T_InferenceElem
+    T_InferenceElem,
+
+    /* Tags for native graph multi-hop (PGQ + Ustore/UBTree GraphExpand) */
+    T_GraphExpand = 7200,
+    T_GraphExpandPath,
+    T_GraphExpandState,
+    T_RangeGraphTable,
+    T_GraphPattern,
+    T_GraphElementPattern,
+    T_CreatePropGraphStmt,
+    T_PropGraphVertex,
+    T_PropGraphEdge,
+    T_PropGraphLabelAndProperties,
+    T_PropGraphProperties,
+    T_GraphLabelRef,
+    T_GraphPropertyRef,
+    T_GgcProviderIdentity,
+    T_GgcVariable,
+    T_GgcQual,
+    T_GgcPathConstraint,
+    T_GgcFixedHop,
+    T_GgcOutput,
+    T_GgcFixedProgram
 } NodeTag;
 
 /* if you add to NodeTag also need to add nodeTagToString */

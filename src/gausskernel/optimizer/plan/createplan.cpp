@@ -80,6 +80,7 @@
 #include "catalog/pg_proc.h"
 #endif
 #include "executor/node/nodeExtensible.h"
+#include "graph/nodeGraphExpand.h"
 #include "access/ubtreepcr.h"
 
 #define EQUALJOINVARRATIO ((2.0) / (3.0))
@@ -632,6 +633,7 @@ static Plan* create_plan_recurse(PlannerInfo* root, Path* best_path, bool *may_c
         case T_WorkTableScan:
         case T_ForeignScan:
         case T_ExtensiblePlan:
+        case T_GraphExpand:
             plan = create_scan_plan(root, best_path);
             break;
         case T_HashJoin:
@@ -1032,6 +1034,16 @@ static Plan* create_scan_plan(PlannerInfo* root, Path* best_path)
         case T_ExtensiblePlan:
             plan = (Plan*)create_extensible_plan(root, (ExtensiblePath*)best_path, tlist, scan_clauses);
             break;
+
+        case T_GraphExpand: {
+            GraphExpandPath* gpath = (GraphExpandPath*)best_path;
+            List* subplans = NIL;
+            ListCell* lc = NULL;
+            foreach (lc, gpath->graph_paths) {
+                subplans = lappend(subplans, create_plan_recurse(root, (Path*)lfirst(lc)));
+            }
+            plan = (Plan*)create_graphexpand_plan(root, gpath, tlist, scan_clauses, subplans);
+        } break;
 
         case T_ForeignScan:
             plan = (Plan*)create_foreignscan_plan(root, (ForeignPath*)best_path, tlist, scan_clauses);
@@ -3953,6 +3965,7 @@ static void ModifyWorktableWtParam(Node* planNode, int oldWtParam, int newWtPara
         case T_SeqScan:
         case T_ForeignScan:
         case T_ExtensiblePlan:
+        case T_GraphExpand:
         case T_BitmapHeapScan:
         case T_BitmapIndexScan:
         case T_TidScan:

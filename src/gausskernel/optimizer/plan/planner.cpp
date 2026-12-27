@@ -9356,6 +9356,16 @@ static bool has_column_store_relation(Plan* top_plan)
                     return true;
             }
         } break;
+        case T_GraphExpand: {
+            GraphExpand* gplan = (GraphExpand*)top_plan;
+            ListCell* lc = NULL;
+
+            foreach (lc, gplan->graph_plans) {
+                Plan* plan = (Plan*)lfirst(lc);
+                if (has_column_store_relation(plan))
+                    return true;
+            }
+        } break;
 
         case T_MergeAppend: {
             MergeAppend* ma = (MergeAppend*)top_plan;
@@ -10441,6 +10451,8 @@ static bool vector_engine_walker_internal(Plan* result_plan, bool check_rescan, 
                     return true;
             }
         } break;
+        case T_GraphExpand:
+            return true;
 
         default:
             break;
@@ -10545,6 +10557,19 @@ static Plan* fallback_plan(Plan* result_plan)
             ListCell* lc = NULL;
             ExtensiblePlan* ext_plans = (ExtensiblePlan*) result_plan;
             foreach (lc, ext_plans->extensible_plans) {
+                Plan* plan = (Plan*)lfirst(lc);
+                plan = (Plan*)fallback_plan(plan);
+                if (IsVecOutput(plan)) {
+                    plan = (Plan*)make_vectorow(plan);
+                }
+                lfirst(lc) = plan;
+            }
+        } break;
+        case T_GraphExpand: {
+            ListCell* lc = NULL;
+            GraphExpand* gplan = (GraphExpand*)result_plan;
+            result_plan->vec_output = false;
+            foreach (lc, gplan->graph_plans) {
                 Plan* plan = (Plan*)lfirst(lc);
                 plan = (Plan*)fallback_plan(plan);
                 if (IsVecOutput(plan)) {

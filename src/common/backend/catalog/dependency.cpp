@@ -94,6 +94,13 @@
 #include "commands/extension.h"
 #include "commands/matview.h"
 #include "commands/proclang.h"
+#include "commands/propgraphcmds.h"
+#include "catalog/pg_propgraph_element.h"
+#include "catalog/pg_propgraph_element_label.h"
+#include "catalog/pg_propgraph_label.h"
+#include "catalog/pg_propgraph_label_property.h"
+#include "catalog/pg_propgraph_property.h"
+#include "catalog/pg_graph_statistic.h"
 #include "commands/publicationcmds.h"
 #include "commands/schemacmds.h"
 #include "commands/seclabel.h"
@@ -1705,6 +1712,30 @@ static void doDeletion(const ObjectAddress* object, int flags)
             RemoveEventTriggerById(object->objectId);
             break;
 
+        case OCLASS_PROPGRAPH_ELEMENT:
+            RemovePropGraphElementById(object->objectId);
+            break;
+
+        case OCLASS_PROPGRAPH_ELEMENT_LABEL:
+            RemovePropGraphElementLabelById(object->objectId);
+            break;
+
+        case OCLASS_PROPGRAPH_LABEL:
+            RemovePropGraphLabelById(object->objectId);
+            break;
+
+        case OCLASS_PROPGRAPH_LABEL_PROPERTY:
+            RemovePropGraphLabelPropertyById(object->objectId);
+            break;
+
+        case OCLASS_PROPGRAPH_PROPERTY:
+            RemovePropGraphPropertyById(object->objectId);
+            break;
+
+        case OCLASS_GRAPH_STATISTIC:
+            RemoveGraphStatisticById(object->objectId);
+            break;
+
         case OCLASS_DB4AI_MODEL:
             remove_model_by_oid(object->objectId);
             break;
@@ -2052,6 +2083,18 @@ static bool find_expr_references_walker(Node* node, find_expr_references_context
 
         add_object_address(OCLASS_OPERATOR, nullifexpr->opno, 0, context->addrs);
         /* fall through to examine arguments */
+    } else if (IsA(node, GraphLabelRef)) {
+        GraphLabelRef* glr = (GraphLabelRef*)node;
+        ObjectAddress addr;
+
+        ObjectAddressSet(addr, PropgraphLabelRelationId, glr->labelid);
+        add_exact_object_address(&addr, context->addrs);
+    } else if (IsA(node, GraphPropertyRef)) {
+        GraphPropertyRef* gpr = (GraphPropertyRef*)node;
+        ObjectAddress addr;
+
+        ObjectAddressSet(addr, PropgraphPropertyRelationId, gpr->propid);
+        add_exact_object_address(&addr, context->addrs);
     } else if (IsA(node, ScalarArrayOpExpr)) {
         ScalarArrayOpExpr* opexpr = (ScalarArrayOpExpr*)node;
 
@@ -2721,6 +2764,24 @@ ObjectClass getObjectClass(const ObjectAddress* object)
             return OCLASS_DB_PRIVILEGE;
         case EventTriggerRelationId:
             return OCLASS_EVENT_TRIGGER;
+
+        case PropgraphElementRelationId:
+            return OCLASS_PROPGRAPH_ELEMENT;
+
+        case PropgraphElementLabelRelationId:
+            return OCLASS_PROPGRAPH_ELEMENT_LABEL;
+
+        case PropgraphLabelRelationId:
+            return OCLASS_PROPGRAPH_LABEL;
+
+        case PropgraphLabelPropertyRelationId:
+            return OCLASS_PROPGRAPH_LABEL_PROPERTY;
+
+        case PropgraphPropertyRelationId:
+            return OCLASS_PROPGRAPH_PROPERTY;
+
+        case GraphStatisticRelationId:
+            return OCLASS_GRAPH_STATISTIC;
 
         case ExtensionRelationId:
             return OCLASS_EXTENSION;
@@ -3525,6 +3586,30 @@ char* getObjectDescription(const ObjectAddress* object)
             break;
         }
 
+        case OCLASS_PROPGRAPH_ELEMENT:
+            appendStringInfo(&buffer, _("property graph element %u"), object->objectId);
+            break;
+
+        case OCLASS_PROPGRAPH_ELEMENT_LABEL:
+            appendStringInfo(&buffer, _("property graph element label %u"), object->objectId);
+            break;
+
+        case OCLASS_PROPGRAPH_LABEL:
+            appendStringInfo(&buffer, _("property graph label %u"), object->objectId);
+            break;
+
+        case OCLASS_PROPGRAPH_LABEL_PROPERTY:
+            appendStringInfo(&buffer, _("property graph label property %u"), object->objectId);
+            break;
+
+        case OCLASS_PROPGRAPH_PROPERTY:
+            appendStringInfo(&buffer, _("property graph property %u"), object->objectId);
+            break;
+
+        case OCLASS_GRAPH_STATISTIC:
+            appendStringInfo(&buffer, _("graph statistic %u"), object->objectId);
+            break;
+
         default:
             appendStringInfo(
                 &buffer, "unrecognized object %u %u %d", object->classId, object->objectId, object->objectSubId);
@@ -3592,6 +3677,9 @@ static void getRelationDescription(StringInfo buffer, Oid relid)
             break;
         case RELKIND_VIEW:
             appendStringInfo(buffer, _("view %s"), relname);
+            break;
+        case RELKIND_PROPGRAPH:
+            appendStringInfo(buffer, _("property graph %s"), relname);
             break;
         case RELKIND_CONTQUERY:
             appendStringInfo(buffer, _("contview %s"), relname);

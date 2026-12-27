@@ -38,6 +38,8 @@
 #include "catalog/pg_range.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_statistic_ext.h"
+#include "catalog/pg_propgraph_label.h"
+#include "catalog/pg_propgraph_property.h"
 #include "catalog/pg_synonym.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_ts_config.h"
@@ -6608,4 +6610,32 @@ Oid get_array_internal_depend_type_oid(Oid arrTypOid)
         return elemOid;
     }
     return InvalidOid;
+}
+
+char *get_propgraph_label_name(Oid labeloid)
+{
+    HeapTuple tp;
+
+    tp = SearchSysCache1(PROPGRAPHLABELOID, ObjectIdGetDatum(labeloid));
+    if (HeapTupleIsValid(tp)) {
+        Form_pg_propgraph_label labeltup = (Form_pg_propgraph_label) GETSTRUCT(tp);
+        char *result = pstrdup(NameStr(labeltup->pgllabel));
+        ReleaseSysCache(tp);
+        return result;
+    }
+    return NULL;
+}
+
+char *get_propgraph_property_name(Oid propoid)
+{
+    HeapTuple tp;
+
+    tp = SearchSysCache1(PROPGRAPHPROPOID, ObjectIdGetDatum(propoid));
+    if (HeapTupleIsValid(tp)) {
+        Form_pg_propgraph_property proptup = (Form_pg_propgraph_property) GETSTRUCT(tp);
+        char *result = pstrdup(NameStr(proptup->pgpname));
+        ReleaseSysCache(tp);
+        return result;
+    }
+    return NULL;
 }

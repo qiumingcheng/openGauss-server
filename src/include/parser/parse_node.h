@@ -295,7 +295,14 @@ struct ParseState {
     int p_expr_transform_level;   /* indicast the expr transform level in the target list */
     int p_having_func_arg_level;  /* suppress B/D HAVING alias lookup inside function args */
     bool has_rotate;
+    struct GraphTableParseState* p_graph_table_pstate; /* active GRAPH_TABLE parse context */
 };
+
+typedef struct GraphTableParseState {
+    Oid graphid;
+    List* variables;
+    GraphElementPattern* cur_gep;
+} GraphTableParseState;
 
 /* An element of p_relnamespace or p_varnamespace */
 typedef struct ParseNamespaceItem

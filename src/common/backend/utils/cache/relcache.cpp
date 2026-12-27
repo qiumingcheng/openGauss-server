@@ -117,6 +117,13 @@
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_statistic_history.h"
 #include "catalog/pg_statistic_lock.h"
+#include "catalog/pg_propgraph_element.h"
+#include "catalog/pg_propgraph_label.h"
+#include "catalog/pg_propgraph_element_label.h"
+#include "catalog/pg_propgraph_property.h"
+#include "catalog/pg_propgraph_label_property.h"
+#include "catalog/pg_graph_statistic.h"
+#include "catalog/pg_graph_statistic_data.h"
 #include "catalog/pg_subscription.h"
 #include "catalog/pg_synonym.h"
 #include "catalog/pg_tablespace.h"
@@ -370,6 +377,14 @@ static const FormData_pg_attribute Desc_pg_statistic_history[Natts_pg_statistic_
 static const FormData_pg_attribute Desc_pg_statistic_lock[Natts_pg_statistic_lock] = {Schema_pg_statistic_lock};
 
 static const FormData_pg_attribute Desc_gs_sql_limit[Natts_gs_sql_limit] = {Schema_gs_sql_limit};
+
+static const FormData_pg_attribute Desc_pg_propgraph_element[Natts_pg_propgraph_element] = {Schema_pg_propgraph_element};
+static const FormData_pg_attribute Desc_pg_propgraph_label[Natts_pg_propgraph_label] = {Schema_pg_propgraph_label};
+static const FormData_pg_attribute Desc_pg_propgraph_element_label[Natts_pg_propgraph_element_label] = {Schema_pg_propgraph_element_label};
+static const FormData_pg_attribute Desc_pg_propgraph_property[Natts_pg_propgraph_property] = {Schema_pg_propgraph_property};
+static const FormData_pg_attribute Desc_pg_propgraph_label_property[Natts_pg_propgraph_label_property] = {Schema_pg_propgraph_label_property};
+static const FormData_pg_attribute Desc_pg_graph_statistic[Natts_pg_graph_statistic] = {Schema_pg_graph_statistic};
+static const FormData_pg_attribute Desc_pg_graph_statistic_data[Natts_pg_graph_statistic_data] = {Schema_pg_graph_statistic_data};
 
 /* Please add to the array in ascending order of oid value */
 static struct CatalogRelationBuildParam catalogBuildParam[CATALOG_NUM] = {{DefaultAclRelationId,
@@ -1190,6 +1205,69 @@ static struct CatalogRelationBuildParam catalogBuildParam[CATALOG_NUM] = {{Defau
         Desc_gs_global_config,
         false,
         true},
+    {PropgraphElementRelationId,
+        "pg_propgraph_element",
+        PropgraphElementRelation_Rowtype_Id,
+        false,
+        true,
+        Natts_pg_propgraph_element,
+        Desc_pg_propgraph_element,
+        false,
+        true},
+    {PropgraphLabelRelationId,
+        "pg_propgraph_label",
+        PropgraphLabelRelation_Rowtype_Id,
+        false,
+        true,
+        Natts_pg_propgraph_label,
+        Desc_pg_propgraph_label,
+        false,
+        true},
+    {PropgraphElementLabelRelationId,
+        "pg_propgraph_element_label",
+        PropgraphElementLabelRelation_Rowtype_Id,
+        false,
+        true,
+        Natts_pg_propgraph_element_label,
+        Desc_pg_propgraph_element_label,
+        false,
+        true},
+    {PropgraphPropertyRelationId,
+        "pg_propgraph_property",
+        PropgraphPropertyRelation_Rowtype_Id,
+        false,
+        true,
+        Natts_pg_propgraph_property,
+        Desc_pg_propgraph_property,
+        false,
+        true},
+    {PropgraphLabelPropertyRelationId,
+        "pg_propgraph_label_property",
+        PropgraphLabelPropertyRelation_Rowtype_Id,
+        false,
+        true,
+        Natts_pg_propgraph_label_property,
+        Desc_pg_propgraph_label_property,
+        false,
+        true},
+    {GraphStatisticRelationId,
+        "pg_graph_statistic",
+        GraphStatisticRelation_Rowtype_Id,
+        false,
+        true,
+        Natts_pg_graph_statistic,
+        Desc_pg_graph_statistic,
+        false,
+        true},
+    {GraphStatisticDataRelationId,
+        "pg_graph_statistic_data",
+        GraphStatisticDataRelation_Rowtype_Id,
+        false,
+        false,
+        Natts_pg_graph_statistic_data,
+        Desc_pg_graph_statistic_data,
+        false,
+        true},
     {GsPolicyLabelRelationId,
         "gs_policy_label",
         GsPolicyLabelRelationId_Rowtype_Id,
@@ -1620,6 +1698,7 @@ static void RelationParseRelOptions(Relation relation, HeapTuple tuple)
         case RELKIND_VIEW:
         case RELKIND_CONTQUERY:
         case RELKIND_MATVIEW:
+        case RELKIND_PROPGRAPH:
             break;
         default:
             return;

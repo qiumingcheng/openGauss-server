@@ -85,6 +85,8 @@ SpanType plan_to_span_type(const Plan *plan)
             return SPAN_NODE_TID_SCAN;
         case T_TidRangeScan:
             return SPAN_NODE_TID_RANGE_SCAN;
+        case T_GraphExpand:
+            return SPAN_NODE_CUSTOM_SCAN;
         case T_SubqueryScan:
             return SPAN_NODE_SUBQUERY_SCAN;
         case T_FunctionScan:

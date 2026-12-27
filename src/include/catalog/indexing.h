@@ -716,6 +716,38 @@ DECLARE_INDEX(pg_statistic_history_current_analyzetime_relid_index, 4888, on pg_
 DECLARE_INDEX(pg_statistic_lock_index, 4899, on pg_statistic_lock using btree(namespaceid oid_ops, stalocktype char_ops, relid oid_ops, partid oid_ops));
 #define StatisticLockIndexId 4899
 
+/* Property graph system catalog indexes */
+DECLARE_UNIQUE_INDEX(pg_propgraph_element_oid_index, 9214, on pg_propgraph_element using btree(oid oid_ops));
+#define PropgraphElementObjectIndexId 9214
+DECLARE_UNIQUE_INDEX(pg_propgraph_element_alias_index, 9215, on pg_propgraph_element using btree(pgepgid oid_ops, pgealias name_ops));
+#define PropgraphElementAliasIndexId 9215
+DECLARE_UNIQUE_INDEX(pg_propgraph_label_oid_index, 9216, on pg_propgraph_label using btree(oid oid_ops));
+#define PropgraphLabelObjectIndexId 9216
+DECLARE_UNIQUE_INDEX(pg_propgraph_label_graph_name_index, 9217, on pg_propgraph_label using btree(pglpgid oid_ops, pgllabel name_ops));
+#define PropgraphLabelGraphNameIndexId 9217
+DECLARE_UNIQUE_INDEX(pg_propgraph_element_label_oid_index, 9218, on pg_propgraph_element_label using btree(oid oid_ops));
+#define PropgraphElementLabelObjectIndexId 9218
+DECLARE_UNIQUE_INDEX(pg_propgraph_element_label_element_label_index, 9219, on pg_propgraph_element_label using btree(pgelelid oid_ops, pgellabelid oid_ops));
+#define PropgraphElementLabelElementLabelIndexId 9219
+DECLARE_INDEX(pg_propgraph_element_label_label_index, 9220, on pg_propgraph_element_label using btree(pgellabelid oid_ops));
+#define PropgraphElementLabelLabelIndexId 9220
+DECLARE_UNIQUE_INDEX(pg_propgraph_property_oid_index, 9221, on pg_propgraph_property using btree(oid oid_ops));
+#define PropgraphPropertyObjectIndexId 9221
+DECLARE_UNIQUE_INDEX(pg_propgraph_property_name_index, 9222, on pg_propgraph_property using btree(pgppgid oid_ops, pgpname name_ops));
+#define PropgraphPropertyNameIndexId 9222
+DECLARE_UNIQUE_INDEX(pg_propgraph_label_property_oid_index, 9223, on pg_propgraph_label_property using btree(oid oid_ops));
+#define PropgraphLabelPropertyObjectIndexId 9223
+DECLARE_UNIQUE_INDEX(pg_propgraph_label_property_label_prop_index, 9224, on pg_propgraph_label_property using btree(plpellabelid oid_ops, plppropid oid_ops));
+#define PropgraphLabelPropertyLabelPropIndexId 9224
+
+/* Graph statistics system catalog indexes */
+DECLARE_UNIQUE_INDEX(pg_graph_statistic_oid_index, 9242, on pg_graph_statistic using btree(oid oid_ops));
+#define GraphStatisticOidIndexId 9242
+DECLARE_UNIQUE_INDEX(pg_graph_statistic_scope_index, 9243, on pg_graph_statistic using btree(gstscope bytea_ops));
+#define GraphStatisticScopeIndexId 9243
+DECLARE_UNIQUE_INDEX(pg_graph_statistic_data_profile_index, 9244, on pg_graph_statistic_data using btree(gstdstatid oid_ops, gstdgeneration int8_ops, gstdmetric int2_ops, gstdkey jsonb_ops));
+#define GraphStatisticDataProfileIndexId 9244
+
 /* last step of initialization script: build the indexes declared above */
 BUILD_INDICES
 

@@ -28,7 +28,7 @@ OBJS = aggregatecmds.o alter.o amcmds.o analyze.o async.o cluster.o comment.o  \
 	portalcmds.o prepare.o proclang.o packagecmds.o publicationcmds.o\
 	schemacmds.o seclabel.o sec_rls_cmds.o subscriptioncmds.o tablecmds.o tablespace.o trigger.o \
 	tsearchcmds.o typecmds.o user.o vacuum.o vacuumlazy.o \
-	variable.o verifyrepair.o verify.o view.o gds_stream.o formatter.o datasourcecmds.o \
+	variable.o verifyrepair.o verify.o view.o propgraphcmds.o gds_stream.o formatter.o datasourcecmds.o \
 	directory.o auto_explain.o shutdown.o \
 	eventcmds.o ddldeparse.o ddljson.o auto_parameterization.o
 

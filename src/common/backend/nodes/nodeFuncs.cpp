@@ -235,6 +235,9 @@ Oid exprType(const Node* expr)
         case T_PlaceHolderVar:
             type = exprType((Node*)((const PlaceHolderVar*)expr)->phexpr);
             break;
+        case T_GraphPropertyRef:
+            type = ((const GraphPropertyRef*)expr)->typeId;
+            break;
         case T_Rownum:
             if (ROWNUM_TYPE_COMPAT) {
                 type = NUMERICOID;
@@ -513,6 +516,8 @@ int32 exprTypmod(const Node* expr)
             return ((const SetToDefault*)expr)->typeMod;
         case T_PlaceHolderVar:
             return exprTypmod((Node*)((const PlaceHolderVar*)expr)->phexpr);
+        case T_GraphPropertyRef:
+            return ((const GraphPropertyRef*)expr)->typmod;
         case T_PrefixKey:
             return exprTypmod((Node*)((const PrefixKey*)expr)->arg);
         case T_SetVariableExpr:
@@ -1009,6 +1014,9 @@ Oid exprCollation(const Node* expr)
         case T_PlaceHolderVar:
             coll = exprCollation((Node*)((const PlaceHolderVar*)expr)->phexpr);
             break;
+        case T_GraphPropertyRef:
+            coll = ((const GraphPropertyRef*)expr)->collation;
+            break;
         case T_PrefixKey:
             coll = exprCollation((Node*)((const PrefixKey*)expr)->arg);
             break;
@@ -1248,6 +1256,9 @@ void exprSetCollation(Node* expr, Oid collation)
         case T_SetToDefault:
             ((SetToDefault*)expr)->collation = collation;
             break;
+        case T_GraphPropertyRef:
+            ((GraphPropertyRef*)expr)->collation = collation;
+            break;
         case T_CurrentOfExpr:
             Assert(!OidIsValid(collation)); /* result is always boolean */
             break;
@@ -1352,6 +1363,18 @@ int exprLocation(const Node* expr)
             break;
         case T_TableFunc:
             loc = ((const TableFunc *) expr)->location;
+            break;
+        case T_GraphLabelRef:
+            loc = ((const GraphLabelRef *) expr)->location;
+            break;
+        case T_GraphPropertyRef:
+            loc = ((const GraphPropertyRef *) expr)->location;
+            break;
+        case T_GraphElementPattern:
+            loc = ((const GraphElementPattern *) expr)->location;
+            break;
+        case T_RangeGraphTable:
+            loc = ((const RangeGraphTable *) expr)->location;
             break;
         case T_Var:
             loc = ((const Var*)expr)->location;
@@ -1792,6 +1815,8 @@ bool expression_tree_walker(Node* node, bool (*walker)(), void* context)
         case T_RangeTblRef:
         case T_SortGroupClause:
         case T_GroupingId:
+        case T_GraphLabelRef:
+        case T_GraphPropertyRef:
         case T_Value:
         case T_Integer:
         case T_Float:
@@ -2200,6 +2225,31 @@ bool expression_tree_walker(Node* node, bool (*walker)(), void* context)
             }
         } break;
 
+        case T_GraphElementPattern: {
+            GraphElementPattern* gep = (GraphElementPattern*)node;
+
+            if (p2walker(gep->labelexpr, context)) {
+                return true;
+            }
+            if (p2walker(gep->subexpr, context)) {
+                return true;
+            }
+            if (p2walker(gep->whereClause, context)) {
+                return true;
+            }
+        } break;
+
+        case T_GraphPattern: {
+            GraphPattern* gp = (GraphPattern*)node;
+
+            if (p2walker(gp->path_pattern_list, context)) {
+                return true;
+            }
+            if (p2walker(gp->whereClause, context)) {
+                return true;
+            }
+        } break;
+
         default:
             ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH),
                             errmsg("expression_tree_walker:unrecognized node type: %d", (int)nodeTag(node))));
@@ -2327,6 +2377,12 @@ bool range_table_walker(List* rtable, bool (*walker)(), void* context, int flags
                 break;
             case RTE_TABLEFUNC:
                 if (p2walker((Node*)rte->tablefunc, context))
+                    return true;
+                break;
+            case RTE_GRAPH_TABLE:
+                if (p2walker((Node*)rte->graph_pattern, context))
+                    return true;
+                if (p2walker((Node*)rte->graph_table_columns, context))
                     return true;
                 break;
             case RTE_VALUES:
@@ -2482,6 +2538,8 @@ Node* expression_tree_mutator(Node* node, Node* (*mutator)(Node*, void*), void* 
         case T_RangeTblRef:
         case T_SortGroupClause:
         case T_GroupingId:
+        case T_GraphLabelRef:
+        case T_GraphPropertyRef:
             if (isCopy) {
                 return (Node*)copyObject(node);
             } else {
@@ -2836,6 +2894,26 @@ Node* expression_tree_mutator(Node* node, Node* (*mutator)(Node*, void*), void* 
             MUTATE(newnode->coldefexprs, tf->coldefexprs, List *);
             return (Node *) newnode;
         } break;
+        case T_GraphElementPattern: {
+            GraphElementPattern* gep = (GraphElementPattern*)node;
+            GraphElementPattern* newnode;
+
+            FLATCOPY(newnode, gep, GraphElementPattern, isCopy);
+            MUTATE(newnode->labelexpr, gep->labelexpr, Node*);
+            MUTATE(newnode->subexpr, gep->subexpr, List*);
+            MUTATE(newnode->whereClause, gep->whereClause, Node*);
+            newnode->quantifier = list_copy(gep->quantifier);
+            return (Node*)newnode;
+        } break;
+        case T_GraphPattern: {
+            GraphPattern* gp = (GraphPattern*)node;
+            GraphPattern* newnode;
+
+            FLATCOPY(newnode, gp, GraphPattern, isCopy);
+            MUTATE(newnode->path_pattern_list, gp->path_pattern_list, List*);
+            MUTATE(newnode->whereClause, gp->whereClause, Node*);
+            return (Node*)newnode;
+        } break;
         case T_Query:
             /* Do nothing with a sub-Query, per discussion above */
             return node;
@@ -3181,6 +3259,10 @@ List* range_table_mutator(List* rtable, Node* (*mutator)(Node*, void*), void* co
                 break;
             case RTE_TABLEFUNC:
                 MUTATE(newrte->tablefunc, rte->tablefunc, TableFunc *);
+                break;
+            case RTE_GRAPH_TABLE:
+                MUTATE(newrte->graph_pattern, rte->graph_pattern, GraphPattern *);
+                MUTATE(newrte->graph_table_columns, rte->graph_table_columns, List *);
                 break;
             default:
                 break;
@@ -3706,6 +3788,34 @@ bool raw_expression_tree_walker(Node* node, bool (*walker)(), void* context)
                 if (p2walker(rtfc->colexpr, context))
                     return true;
                 if (p2walker(rtfc->coldefexpr, context))
+                    return true;
+            } break;
+        case T_RangeGraphTable: {
+                RangeGraphTable *rgt = (RangeGraphTable *) node;
+
+                if (p2walker(rgt->graph_pattern, context))
+                    return true;
+                if (p2walker(rgt->columns, context))
+                    return true;
+                if (p2walker(rgt->alias, context))
+                    return true;
+            } break;
+        case T_GraphElementPattern: {
+                GraphElementPattern *gep = (GraphElementPattern *) node;
+
+                if (p2walker(gep->labelexpr, context))
+                    return true;
+                if (p2walker(gep->subexpr, context))
+                    return true;
+                if (p2walker(gep->whereClause, context))
+                    return true;
+            } break;
+        case T_GraphPattern: {
+                GraphPattern *gp = (GraphPattern *) node;
+
+                if (p2walker(gp->path_pattern_list, context))
+                    return true;
+                if (p2walker(gp->whereClause, context))
                     return true;
             } break;
         case T_TypeName: {

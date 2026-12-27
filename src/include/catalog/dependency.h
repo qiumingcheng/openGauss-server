@@ -217,6 +217,12 @@ typedef enum ObjectClass {
     OCLASS_PUBLICATION_REL,  /* pg_publication_rel */
     OCLASS_SUBSCRIPTION,     /* pg_subscription */
     OCLASS_EVENT_TRIGGER,       /* pg_event_trigger */
+    OCLASS_PROPGRAPH_ELEMENT,   /* pg_propgraph_element */
+    OCLASS_PROPGRAPH_ELEMENT_LABEL, /* pg_propgraph_element_label */
+    OCLASS_PROPGRAPH_LABEL,     /* pg_propgraph_label */
+    OCLASS_PROPGRAPH_LABEL_PROPERTY, /* pg_propgraph_label_property */
+    OCLASS_PROPGRAPH_PROPERTY,  /* pg_propgraph_property */
+    OCLASS_GRAPH_STATISTIC,     /* pg_graph_statistic */
 	MAX_OCLASS               /* MUST BE LAST */
 } ObjectClass;
 

@@ -110,6 +110,12 @@
 #include "lite/memory_lite.h"
 #include "catalog/pg_object_type.h"
 #include "catalog/pg_publication.h"
+#include "catalog/pg_propgraph_element.h"
+#include "catalog/pg_propgraph_label.h"
+#include "catalog/pg_propgraph_element_label.h"
+#include "catalog/pg_propgraph_property.h"
+#include "catalog/pg_propgraph_label_property.h"
+#include "catalog/pg_graph_statistic.h"
 #include "catalog/pg_publication_rel.h"
 #include "catalog/pg_replication_origin.h"
 #include "catalog/pg_subscription_rel.h"
@@ -879,7 +885,52 @@ const cachedesc cacheinfo[] = {
         DbPrivilegeRoleidPrivilegeTypeIndexId,
         2,
         {Anum_gs_db_privilege_roleid, Anum_gs_db_privilege_privilege_type, 0, 0},
-        DB_PRIVILEGE_ROLE_ID_PRIVILEGE_TYPE_INDEX_ID_NBUCKETS}
+        DB_PRIVILEGE_ROLE_ID_PRIVILEGE_TYPE_INDEX_ID_NBUCKETS},
+    {PropgraphElementRelationId, /* PROPGRAPHELOID */
+        PropgraphElementObjectIndexId,
+        1,
+        {ObjectIdAttributeNumber, 0, 0, 0},
+        128},
+    {PropgraphElementRelationId, /* PROPGRAPHELALIAS */
+        PropgraphElementAliasIndexId,
+        2,
+        {Anum_pg_propgraph_element_pgepgid, Anum_pg_propgraph_element_pgealias, 0, 0},
+        128},
+    {PropgraphLabelRelationId, /* PROPGRAPHLABELOID */
+        PropgraphLabelObjectIndexId,
+        1,
+        {ObjectIdAttributeNumber, 0, 0, 0},
+        128},
+    {PropgraphLabelRelationId, /* PROPGRAPHLABELNAME */
+        PropgraphLabelGraphNameIndexId,
+        2,
+        {Anum_pg_propgraph_label_pglpgid, Anum_pg_propgraph_label_pgllabel, 0, 0},
+        128},
+    {PropgraphElementLabelRelationId, /* PROPGRAPHELEMENTLABELELEMENTLABEL */
+        PropgraphElementLabelElementLabelIndexId,
+        2,
+        {Anum_pg_propgraph_element_label_pgelelid, Anum_pg_propgraph_element_label_pgellabelid, 0, 0},
+        128},
+    {PropgraphPropertyRelationId, /* PROPGRAPHPROPOID */
+        PropgraphPropertyObjectIndexId,
+        1,
+        {ObjectIdAttributeNumber, 0, 0, 0},
+        128},
+    {PropgraphPropertyRelationId, /* PROPGRAPHPROPNAME */
+        PropgraphPropertyNameIndexId,
+        2,
+        {Anum_pg_propgraph_property_pgppgid, Anum_pg_propgraph_property_pgpname, 0, 0},
+        128},
+    {PropgraphLabelPropertyRelationId, /* PROPGRAPHLABELPROP */
+        PropgraphLabelPropertyLabelPropIndexId,
+        2,
+        {Anum_pg_propgraph_label_property_plpellabelid, Anum_pg_propgraph_label_property_plppropid, 0, 0},
+        128},
+    {GraphStatisticRelationId, /* GRAPHSTATISTICOID */
+        GraphStatisticOidIndexId,
+        1,
+        {ObjectIdAttributeNumber, 0, 0, 0},
+        64}
 };
 
 int SysCacheSize = lengthof(cacheinfo);

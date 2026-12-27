@@ -63,6 +63,7 @@
 #include "commands/portalcmds.h"
 #include "commands/prepare.h"
 #include "commands/proclang.h"
+#include "commands/propgraphcmds.h"
 #include "commands/publicationcmds.h"
 #include "commands/schemacmds.h"
 #include "commands/seclabel.h"
@@ -526,6 +527,7 @@ static void check_xact_readonly(Node* parse_tree)
         case T_CreateRangeStmt:
         case T_AlterEnumStmt:
         case T_ViewStmt:
+        case T_CreatePropGraphStmt:
         case T_DropStmt:
         case T_DropdbStmt:
         case T_DropTableSpaceStmt:
@@ -679,6 +681,7 @@ void PreventCommandDuringSSOndemandRedo(Node* parseTree)
         case T_RenameStmt:
         case T_TransactionStmt:
         case T_ViewStmt: /* no need to adapt */
+        case T_CreatePropGraphStmt: /* no need to adapt */
         case T_CreateTableAsStmt:
         case T_VariableSetStmt:
         case T_VariableShowStmt:
@@ -5762,6 +5765,14 @@ ProcessUtilitySlow(Node *parse_tree,
                 }
             } break;
 
+            case T_CreatePropGraphStmt: /* CREATE PROPERTY GRAPH */
+            {
+                ParseState *pstate = make_parsestate(NULL);
+                pstate->p_sourcetext = query_string;
+                address = CreatePropGraph(pstate, (const CreatePropGraphStmt *) parse_tree);
+                free_parsestate(pstate);
+            } break;
+
             case T_ViewStmt: /* CREATE VIEW */
             {
                 EventTriggerAlterTableStart(parse_tree);
@@ -7101,6 +7112,7 @@ ExecDropStmt(DropStmt *parse_tree, const char *query_string,
                 PreventTransactionChain(is_top_level, "DROP INDEX CONCURRENTLY");
             /* fall through */
         case OBJECT_FOREIGN_TABLE:
+        case OBJECT_PROPGRAPH:
         case OBJECT_STREAM:
         case OBJECT_MATVIEW:
         case OBJECT_TABLE: {
@@ -9027,6 +9039,9 @@ const char* CreateCommandTag(Node* parse_tree)
 #endif   /* ENABLE_MULTIPLE_NODES */
                         tag = "DROP FOREIGN TABLE";
                     break;
+                case OBJECT_PROPGRAPH:
+                    tag = "DROP PROPERTY GRAPH";
+                    break;
                 case OBJECT_STREAM:
                     tag = "DROP STREAM";
                     if (!is_multiple_nodes) {
@@ -9257,6 +9272,10 @@ const char* CreateCommandTag(Node* parse_tree)
 
         case T_AlterEnumStmt:
             tag = "ALTER TYPE";
+            break;
+
+        case T_CreatePropGraphStmt:
+            tag = "CREATE PROPERTY GRAPH";
             break;
 
         case T_ViewStmt:
@@ -10374,6 +10393,7 @@ LogStmtLevel GetCommandLogLevel(Node* parse_tree)
             break;
 
         case T_ViewStmt:
+        case T_CreatePropGraphStmt:
             lev = LOGSTMT_DDL;
             break;
 

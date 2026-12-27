@@ -1348,6 +1348,26 @@ typedef struct TidRangePath
 } TidRangePath;
 
 /*
+ * GraphExpandPath - native planner path for multi-hop graph B-tree / UBTree execution
+ */
+typedef struct GraphExpandPath
+{
+    Path        path;
+    uint32      flags;
+    int         kind;               /* GraphExpandKind */
+    Oid         graph_oid;
+    Index       scanrelid;
+    int         hop_count;
+    int         meet_position;
+    bool        key_only_meet;
+    bool        distinct_endpoints;
+    bool        fixed_point_stop;
+    List       *graph_paths;        /* child Path nodes (1 or 2) */
+    List       *graph_restrictinfo; /* parameterized quals */
+    List       *graph_private;      /* serialized path options & specs */
+} GraphExpandPath;
+
+/*
  * SubqueryScanPath represents a scan of an unflattened subquery-in-FROM
  *
  * Note that the subpath comes from a different planning domain; for example

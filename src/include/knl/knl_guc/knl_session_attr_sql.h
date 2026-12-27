@@ -299,6 +299,10 @@ typedef struct knl_session_attr_sql {
     bool enable_force_smp;
     bool enable_smp_dml;
 #endif
+    bool enable_graph_btree;
+    bool enable_graph_idp;
+    int graph_btree_max_candidates;
+    int graph_idp_max_states;
 } knl_session_attr_sql;
 
 #endif /* SRC_INCLUDE_KNL_KNL_SESSION_ATTR_SQL */

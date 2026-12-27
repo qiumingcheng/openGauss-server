@@ -2872,6 +2872,7 @@ typedef struct knl_t_storage_context {
     union CRBufferDescPadded* CRBufferDescriptors;
     char *CRBufferBlocks;
     struct HTAB* ShmemMmap;
+    void* ubtree_graph_workspaces;
 } knl_t_storage_context;
 
 typedef struct knl_t_port_context {

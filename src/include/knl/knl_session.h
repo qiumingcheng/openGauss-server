@@ -200,6 +200,7 @@ typedef struct knl_u_executor_context {
     bool isFlashBack;
     List **portal_data_list;
     bool has_equal_uservar;
+    void *graph_exec_cxt;
 } knl_u_executor_context;
 
 typedef struct knl_u_sig_context {
@@ -418,6 +419,7 @@ typedef struct knl_u_optimizer_context {
     bool out_plan_stat;
 
     int nextval_default_expr_type;
+    void *graph_opt_cxt;
 } knl_u_optimizer_context;
 
 typedef struct knl_u_parser_context {

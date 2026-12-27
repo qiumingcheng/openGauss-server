@@ -669,7 +669,27 @@ static const TagStr g_tagStrArr[] = {{T_Invalid, "Invalid"},
     {T_DolphinCallStmt, "DolphinCallStmt"},
     {T_CallContext, "CallContext"},
     {T_CreateMatViewLogStmt, "CreateMatViewLogStmt"},
-    {T_DropMatViewLogStmt, "DropMatViewLogStmt"}
+    {T_DropMatViewLogStmt, "DropMatViewLogStmt"},
+    {T_GraphExpand, "GraphExpand"},
+    {T_GraphExpandPath, "GraphExpandPath"},
+    {T_GraphExpandState, "GraphExpandState"},
+    {T_RangeGraphTable, "RangeGraphTable"},
+    {T_GraphPattern, "GraphPattern"},
+    {T_GraphElementPattern, "GraphElementPattern"},
+    {T_CreatePropGraphStmt, "CreatePropGraphStmt"},
+    {T_PropGraphVertex, "PropGraphVertex"},
+    {T_PropGraphEdge, "PropGraphEdge"},
+    {T_PropGraphLabelAndProperties, "PropGraphLabelAndProperties"},
+    {T_PropGraphProperties, "PropGraphProperties"},
+    {T_GraphLabelRef, "GraphLabelRef"},
+    {T_GraphPropertyRef, "GraphPropertyRef"},
+    {T_GgcProviderIdentity, "GgcProviderIdentity"},
+    {T_GgcVariable, "GgcVariable"},
+    {T_GgcQual, "GgcQual"},
+    {T_GgcPathConstraint, "GgcPathConstraint"},
+    {T_GgcFixedHop, "GgcFixedHop"},
+    {T_GgcOutput, "GgcOutput"},
+    {T_GgcFixedProgram, "GgcFixedProgram"}
 };
 
 char* nodeTagToString(NodeTag tag)

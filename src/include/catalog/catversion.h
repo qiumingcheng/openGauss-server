@@ -55,13 +55,13 @@
  * yyyymmddN
  * */
 #ifdef PGXC
-#define CATALOG_VERSION_NO	201611171
+#define CATALOG_VERSION_NO	202612271
 #else
-#define CATALOG_VERSION_NO	201611171
+#define CATALOG_VERSION_NO	202612271
 #endif
 
 #define NAILED_IN_CATALOG_NUM 8
 
-#define CATALOG_NUM	118
+#define CATALOG_NUM	125
 
 #endif

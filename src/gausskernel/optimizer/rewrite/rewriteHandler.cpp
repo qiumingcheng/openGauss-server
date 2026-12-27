@@ -40,6 +40,7 @@
 #include "parser/parse_hint.h"
 #include "parser/parse_type.h"
 #include "rewrite/rewriteDefine.h"
+#include "rewrite/rewriteGraphTable.h"
 #include "rewrite/rewriteHandler.h"
 #include "rewrite/rewriteManip.h"
 #include "rewrite/rewriteRlsPolicy.h"
@@ -207,6 +208,12 @@ void AcquireRewriteLocks(Query* parsetree, bool forUpdatePushedDown)
                  */
                 rte->relkind = rel->rd_rel->relkind;
 
+                heap_close(rel, NoLock);
+                break;
+
+            case RTE_GRAPH_TABLE:
+                rel = heap_open(rte->relid, AccessShareLock);
+                rte->relkind = rel->rd_rel->relkind;
                 heap_close(rel, NoLock);
                 break;
 
@@ -2305,6 +2312,15 @@ static Query* fireRIRrules(Query* parsetree, List* activeRIRs, bool forUpdatePus
         if (rte->rtekind == RTE_SUBQUERY) {
             rte->subquery = fireRIRrules(
                 rte->subquery, activeRIRs, (forUpdatePushedDown || get_parse_rowmark(parsetree, rt_index) != NULL));
+            continue;
+        }
+
+        if (rte->rtekind == RTE_GRAPH_TABLE) {
+            parsetree = rewriteGraphTable(parsetree, rt_index);
+            if (rte->rtekind == RTE_SUBQUERY) {
+                rte->subquery = fireRIRrules(
+                    rte->subquery, activeRIRs, (forUpdatePushedDown || get_parse_rowmark(parsetree, rt_index) != NULL));
+            }
             continue;
         }
 

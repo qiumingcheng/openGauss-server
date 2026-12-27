@@ -242,6 +242,7 @@ void knl_u_executor_init(knl_u_executor_context* exec_cxt)
 
     exec_cxt->HashScans = NULL;
     exec_cxt->executorStopFlag = false;
+    exec_cxt->graph_exec_cxt = NULL;
 
     exec_cxt->CurrentOpFusionObj = NULL;
     exec_cxt->nesting_level = 0;
@@ -338,6 +339,7 @@ static void knl_u_optimizer_init(knl_u_optimizer_context* opt_cxt)
 
     opt_cxt->skew_strategy_opt = SKEW_OPT_OFF;
     opt_cxt->op_work_mem = 1024;
+    opt_cxt->graph_opt_cxt = NULL;
     opt_cxt->ft_context = NULL;
     opt_cxt->is_under_append_plan = false;
     opt_cxt->xact_modify_sql_patch = false;

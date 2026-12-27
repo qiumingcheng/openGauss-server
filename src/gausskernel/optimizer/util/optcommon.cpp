@@ -341,6 +341,9 @@ void GetPlanNodePlainText(
         case T_TidRangeScan:
             *pname = *sname = *pt_options = "Tid Range Scan";
             break;
+        case T_GraphExpand:
+            *pname = *sname = *pt_operation = "Graph Expand";
+            break;
         case T_SubqueryScan:
             *pname = *sname = *pt_operation = "Subquery Scan";
             break;

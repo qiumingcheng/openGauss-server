@@ -255,7 +255,8 @@ typedef enum RTEKind {
     RTE_VOID, /* CDB: deleted RTE */
     RTE_TABLEFUNCTION, /* CDB: Functions over multiset input */
 #endif
-    RTE_TABLEFUNC /* TableFunc(.., column list) */
+    RTE_TABLEFUNC, /* TableFunc(.., column list) */
+    RTE_GRAPH_TABLE /* GRAPH_TABLE clause prior to rewrite */
 } RTEKind;
 
 typedef struct RangeTblEntry {
@@ -439,6 +440,8 @@ typedef struct RangeTblEntry {
     TableFunc  *tablefunc;          /*
                                      * Fields valid for a TableFunc RTE (else NULL):
                                      */
+    struct GraphPattern *graph_pattern; /* Fields valid for RTE_GRAPH_TABLE (else NULL) */
+    List *graph_table_columns;
 } RangeTblEntry;
 
 /*
@@ -2555,6 +2558,90 @@ typedef struct RangeTblFunction {
     Bitmapset *funcparams; /* PARAM_EXEC Param IDs affecting this func */
 } RangeTblFunction;
 #endif
+
+/* ----------------------
+ * SQL/PGQ Property Graph raw parse nodes
+ * ----------------------
+ */
+typedef struct GraphPattern {
+    NodeTag type;
+    List *path_pattern_list;
+    Node *whereClause;
+} GraphPattern;
+
+typedef enum GraphElementPatternKind {
+    VERTEX_PATTERN,
+    EDGE_PATTERN_LEFT,
+    EDGE_PATTERN_RIGHT,
+    EDGE_PATTERN_ANY,
+    PAREN_EXPR
+} GraphElementPatternKind;
+
+#define IS_EDGE_PATTERN(kind) \
+    ((kind) == EDGE_PATTERN_ANY || (kind) == EDGE_PATTERN_RIGHT || (kind) == EDGE_PATTERN_LEFT)
+
+typedef struct GraphElementPattern {
+    NodeTag type;
+    GraphElementPatternKind kind;
+    const char *variable;
+    Node *labelexpr;
+    List *subexpr;
+    Node *whereClause;
+    List *quantifier;
+    int location;
+} GraphElementPattern;
+
+typedef struct RangeGraphTable {
+    NodeTag type;
+    RangeVar *graph_name;
+    GraphPattern *graph_pattern;
+    List *columns;
+    Alias *alias;
+    int location;
+} RangeGraphTable;
+
+typedef struct CreatePropGraphStmt {
+    NodeTag type;
+    RangeVar *pgname;
+    List *vertex_tables;
+    List *edge_tables;
+} CreatePropGraphStmt;
+
+typedef struct PropGraphVertex {
+    NodeTag type;
+    RangeVar *vtable;
+    List *vkey;
+    List *labels;
+    int location;
+} PropGraphVertex;
+
+typedef struct PropGraphEdge {
+    NodeTag type;
+    RangeVar *etable;
+    List *ekey;
+    List *esrckey;
+    char *esrcvertex;
+    List *esrcvertexcols;
+    List *edestkey;
+    char *edestvertex;
+    List *edestvertexcols;
+    List *labels;
+    int location;
+} PropGraphEdge;
+
+typedef struct PropGraphProperties {
+    NodeTag type;
+    List *properties;
+    bool all;
+    int location;
+} PropGraphProperties;
+
+typedef struct PropGraphLabelAndProperties {
+    NodeTag type;
+    const char *label;
+    PropGraphProperties *properties;
+    int location;
+} PropGraphLabelAndProperties;
 
 extern inline NodeTag transform_node_tag(Node* raw_parse_tree)
 {

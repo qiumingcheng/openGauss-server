@@ -405,6 +405,12 @@ void UniqueSql::JumbleRangeTable(pgssJumbleState* jstate, List* rtable)
                 break;
             case RTE_RESULT:
                 break;
+            case RTE_GRAPH_TABLE: {
+                int ncols = list_length(rte->graph_table_columns);
+                APP_JUMB(rte->relid);
+                APP_JUMB(ncols);
+                break;
+            }
             default:
                 elog(ERROR, "unrecognized RTE kind: %d", (int)rte->rtekind);
                 break;

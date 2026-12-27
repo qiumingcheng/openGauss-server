@@ -16,7 +16,7 @@ ifneq "$(MAKECMDGOALS)" "clean"
     endif
   endif
 endif
-OBJS = rewriteRemove.o rewriteDefine.o rewriteHandler.o \
+OBJS = rewriteRemove.o rewriteDefine.o rewriteHandler.o rewriteGraphTable.o \
        rewriteManip.o rewriteSupport.o rewriteRlsPolicy.o
 
 include $(top_srcdir)/src/gausskernel/common.mk

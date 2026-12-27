@@ -41,6 +41,7 @@
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
 #include "parser/parse_expr.h"
+#include "parser/parse_graphtable.h"
 #include "parser/parse_func.h"
 #include "parser/parse_oper.h"
 #include "parser/parse_relation.h"
@@ -895,6 +896,13 @@ Node* transformColumnRef(ParseState* pstate, ColumnRef* cref)
      */
     if (pstate->p_pre_columnref_hook != NULL) {
         node = (*pstate->p_pre_columnref_hook)(pstate, cref);
+        if (node != NULL) {
+            return node;
+        }
+    }
+
+    if (pstate->p_graph_table_pstate != NULL) {
+        node = transformGraphTablePropertyRef(pstate, cref);
         if (node != NULL) {
             return node;
         }

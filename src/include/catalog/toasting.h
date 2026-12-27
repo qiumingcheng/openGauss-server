@@ -63,6 +63,10 @@ DECLARE_TOAST(pg_object_type, 8633, 8636);
 DECLARE_TOAST(gs_global_chain, 5816, 5817);
 DECLARE_TOAST(gs_model_warehouse, 3995, 3996);
 DECLARE_TOAST(pg_statistic_history, 4895, 4896);
+DECLARE_TOAST(pg_propgraph_element, 9210, 9211);
+DECLARE_TOAST(pg_propgraph_label_property, 9212, 9213);
+DECLARE_TOAST(pg_graph_statistic, 9238, 9239);
+DECLARE_TOAST(pg_graph_statistic_data, 9240, 9241);
 
 /* shared catalogs */
 DECLARE_TOAST(pg_shdescription, 2846, 2847);

@@ -111,6 +111,7 @@
 #include "executor/node/nodeTableFuncscan.h"
 #include "executor/node/nodeTidscan.h"
 #include "executor/node/nodeTidrangescan.h"
+#include "graph/nodeGraphExpand.h"
 #include "executor/node/nodeUnique.h"
 #include "executor/node/nodeValuesscan.h"
 #include "executor/node/nodeWindowAgg.h"
@@ -353,6 +354,8 @@ PlanState* ExecInitNodeByType(Plan* node, EState* estate, int eflags)
             return (PlanState*)ExecInitTidScan((TidScan*)node, estate, eflags);
         case T_TidRangeScan:
             return (PlanState*)ExecInitTidRangeScan((TidRangeScan*)node, estate, eflags);
+        case T_GraphExpand:
+            return (PlanState*)ExecInitGraphExpand((GraphExpand*)node, estate, eflags);
         case T_SubqueryScan:
             return (PlanState*)ExecInitSubqueryScan((SubqueryScan*)node, estate, eflags);
         case T_FunctionScan:
@@ -1222,6 +1225,10 @@ static void ExecEndNodeByType(PlanState* node)
         
         case T_TidRangeScanState:
             ExecEndTidRangeScan((TidRangeScanState*)node);
+            break;
+
+        case T_GraphExpandState:
+            ExecEndGraphExpand((GraphExpandState*)node);
             break;
 
         case T_SubqueryScanState:

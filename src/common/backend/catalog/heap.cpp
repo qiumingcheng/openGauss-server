@@ -586,6 +586,7 @@ Relation heap_create(const char* relname, Oid relnamespace, Oid reltablespace, O
         case RELKIND_COMPOSITE_TYPE:
         case RELKIND_STREAM:
         case RELKIND_FOREIGN_TABLE:
+        case RELKIND_PROPGRAPH:
             create_storage = false;
 
             /*
@@ -781,7 +782,8 @@ void CheckAttributeNamesTypes(TupleDesc tupdesc, char relkind, bool allow_system
      * Skip this for a view or type relation, since those don't have system
      * attributes.
      */
-    if (relkind != RELKIND_VIEW && relkind != RELKIND_COMPOSITE_TYPE && relkind != RELKIND_CONTQUERY) {
+    if (relkind != RELKIND_VIEW && relkind != RELKIND_COMPOSITE_TYPE && relkind != RELKIND_CONTQUERY &&
+        relkind != RELKIND_PROPGRAPH) {
         for (i = 0; i < natts; i++) {
             if (SystemAttributeByName(NameStr(tupdesc->attrs[i].attname), tupdesc->tdhasoid) != NULL)
                 ereport(ERROR,
@@ -1148,7 +1150,8 @@ static void AddNewAttributeTuples(Oid new_rel_oid, TupleDesc tupdesc, char relki
      * all for a view or type relation.  We don't bother with making datatype
      * dependencies here, since presumably all these types are pinned.
      */
-    if (relkind != RELKIND_VIEW && relkind != RELKIND_COMPOSITE_TYPE && relkind != RELKIND_CONTQUERY) {
+    if (relkind != RELKIND_VIEW && relkind != RELKIND_COMPOSITE_TYPE && relkind != RELKIND_CONTQUERY &&
+        relkind != RELKIND_PROPGRAPH) {
         for (i = 0; i < (int)lengthof(SysAtt); i++) {
             FormData_pg_attribute attStruct;
             errno_t rc;
@@ -2858,6 +2861,7 @@ Oid heap_create_with_catalog(const char *relname, Oid relnamespace, Oid reltable
             case RELKIND_MATVIEW:
             case RELKIND_FOREIGN_TABLE:
             case RELKIND_STREAM:
+            case RELKIND_PROPGRAPH:
                 relacl = get_user_default_acl(ACL_OBJECT_RELATION, ownerid, relnamespace);
                 break;
             case RELKIND_SEQUENCE:
@@ -3823,7 +3827,7 @@ void heap_drop_with_catalog(Oid relid)
      */
     if (rel->rd_rel->relkind != RELKIND_VIEW && rel->rd_rel->relkind != RELKIND_COMPOSITE_TYPE &&
         rel->rd_rel->relkind != RELKIND_FOREIGN_TABLE && rel->rd_rel->relkind != RELKIND_STREAM &&
-        rel->rd_rel->relkind != RELKIND_CONTQUERY) {
+        rel->rd_rel->relkind != RELKIND_CONTQUERY && rel->rd_rel->relkind != RELKIND_PROPGRAPH) {
         RelationDropStorage(rel);
     }
 

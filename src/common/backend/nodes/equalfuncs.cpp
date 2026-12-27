@@ -37,6 +37,7 @@
 #include "storage/proc.h"
 #include "storage/tcap.h"
 #include "executor/node/nodeExtensible.h"
+#include "nodes/graphnodes.h"
 
 /*
  * Macros to simplify comparison of different kinds of fields.	Use these
@@ -1096,6 +1097,8 @@ static bool _equalQuery(const Query* a, const Query* b)
     if (t_thrd.proc->workingVersionNum >= SELECT_STMT_HAS_ROTATE) {
         COMPARE_SCALAR_FIELD(has_rotate);
     }
+    COMPARE_NODE_FIELD(graph_program);
+    COMPARE_SCALAR_FIELD(graph_program_disabled);
 
     return true;
 }
@@ -3220,7 +3223,200 @@ static bool _equalRangeTblEntry(const RangeTblEntry* a, const RangeTblEntry* b)
     COMPARE_SCALAR_FIELD(pulled_from_subquery);
     COMPARE_NODE_FIELD(partitionOidList);
     COMPARE_NODE_FIELD(subpartitionOidList);
+    COMPARE_NODE_FIELD(graph_pattern);
+    COMPARE_NODE_FIELD(graph_table_columns);
 
+    return true;
+}
+
+static bool _equalGraphLabelRef(const GraphLabelRef *a, const GraphLabelRef *b)
+{
+    COMPARE_SCALAR_FIELD(labelid);
+    COMPARE_LOCATION_FIELD(location);
+    return true;
+}
+
+static bool _equalGraphPropertyRef(const GraphPropertyRef *a, const GraphPropertyRef *b)
+{
+    COMPARE_STRING_FIELD(elvarname);
+    COMPARE_SCALAR_FIELD(propid);
+    COMPARE_SCALAR_FIELD(typeId);
+    COMPARE_SCALAR_FIELD(typmod);
+    COMPARE_SCALAR_FIELD(collation);
+    COMPARE_LOCATION_FIELD(location);
+    return true;
+}
+
+static bool _equalGraphPattern(const GraphPattern *a, const GraphPattern *b)
+{
+    COMPARE_NODE_FIELD(path_pattern_list);
+    COMPARE_NODE_FIELD(whereClause);
+    return true;
+}
+
+static bool _equalGraphElementPattern(const GraphElementPattern *a, const GraphElementPattern *b)
+{
+    COMPARE_SCALAR_FIELD(kind);
+    COMPARE_STRING_FIELD(variable);
+    COMPARE_NODE_FIELD(labelexpr);
+    COMPARE_NODE_FIELD(subexpr);
+    COMPARE_NODE_FIELD(whereClause);
+    COMPARE_NODE_FIELD(quantifier);
+    COMPARE_LOCATION_FIELD(location);
+    return true;
+}
+
+static bool _equalRangeGraphTable(const RangeGraphTable *a, const RangeGraphTable *b)
+{
+    COMPARE_NODE_FIELD(graph_name);
+    COMPARE_NODE_FIELD(graph_pattern);
+    COMPARE_NODE_FIELD(columns);
+    COMPARE_NODE_FIELD(alias);
+    COMPARE_LOCATION_FIELD(location);
+    return true;
+}
+
+static bool _equalCreatePropGraphStmt(const CreatePropGraphStmt *a, const CreatePropGraphStmt *b)
+{
+    COMPARE_NODE_FIELD(pgname);
+    COMPARE_NODE_FIELD(vertex_tables);
+    COMPARE_NODE_FIELD(edge_tables);
+    return true;
+}
+
+static bool _equalPropGraphVertex(const PropGraphVertex *a, const PropGraphVertex *b)
+{
+    COMPARE_NODE_FIELD(vtable);
+    COMPARE_NODE_FIELD(vkey);
+    COMPARE_NODE_FIELD(labels);
+    COMPARE_LOCATION_FIELD(location);
+    return true;
+}
+
+static bool _equalPropGraphEdge(const PropGraphEdge *a, const PropGraphEdge *b)
+{
+    COMPARE_NODE_FIELD(etable);
+    COMPARE_NODE_FIELD(ekey);
+    COMPARE_NODE_FIELD(esrckey);
+    COMPARE_STRING_FIELD(esrcvertex);
+    COMPARE_NODE_FIELD(esrcvertexcols);
+    COMPARE_NODE_FIELD(edestkey);
+    COMPARE_STRING_FIELD(edestvertex);
+    COMPARE_NODE_FIELD(edestvertexcols);
+    COMPARE_NODE_FIELD(labels);
+    COMPARE_LOCATION_FIELD(location);
+    return true;
+}
+
+static bool _equalPropGraphProperties(const PropGraphProperties *a, const PropGraphProperties *b)
+{
+    COMPARE_NODE_FIELD(properties);
+    COMPARE_SCALAR_FIELD(all);
+    COMPARE_LOCATION_FIELD(location);
+    return true;
+}
+
+static bool _equalPropGraphLabelAndProperties(const PropGraphLabelAndProperties *a, const PropGraphLabelAndProperties *b)
+{
+    COMPARE_STRING_FIELD(label);
+    COMPARE_NODE_FIELD(properties);
+    COMPARE_LOCATION_FIELD(location);
+    return true;
+}
+
+static bool _equalGgcProviderIdentity(const GgcProviderIdentity *a, const GgcProviderIdentity *b)
+{
+    COMPARE_SCALAR_FIELD(struct_size);
+    COMPARE_SCALAR_FIELD(abi_version);
+    COMPARE_SCALAR_FIELD(owner_extension_oid);
+    COMPARE_SCALAR_FIELD(kind);
+    COMPARE_STRING_FIELD(name);
+    return true;
+}
+
+static bool _equalGgcVariable(const GgcVariable *a, const GgcVariable *b)
+{
+    COMPARE_SCALAR_FIELD(variable_id);
+    COMPARE_SCALAR_FIELD(entity_kind);
+    COMPARE_SCALAR_FIELD(relation_oid);
+    COMPARE_SCALAR_FIELD(element_oid);
+    COMPARE_SCALAR_FIELD(fallback_rti);
+    COMPARE_SCALAR_FIELD(identity_attnum);
+    COMPARE_SCALAR_FIELD(source_attnum);
+    COMPARE_SCALAR_FIELD(destination_attnum);
+    COMPARE_NODE_FIELD(identity_attnums);
+    COMPARE_NODE_FIELD(source_attnums);
+    COMPARE_NODE_FIELD(destination_attnums);
+    COMPARE_SCALAR_FIELD(key_type);
+    COMPARE_SCALAR_FIELD(key_opfamily);
+    COMPARE_SCALAR_FIELD(key_collation);
+    COMPARE_SCALAR_FIELD(user_visible);
+    return true;
+}
+
+static bool _equalGgcQual(const GgcQual *a, const GgcQual *b)
+{
+    COMPARE_NODE_FIELD(expression);
+    COMPARE_BITMAPSET_FIELD(required_variables);
+    COMPARE_SCALAR_FIELD(security_level);
+    COMPARE_SCALAR_FIELD(is_security_qual);
+    return true;
+}
+
+static bool _equalGgcPathConstraint(const GgcPathConstraint *a, const GgcPathConstraint *b)
+{
+    COMPARE_SCALAR_FIELD(constraint_id);
+    COMPARE_SCALAR_FIELD(mode);
+    COMPARE_SCALAR_FIELD(scope_kind);
+    COMPARE_BITMAPSET_FIELD(edge_variables);
+    COMPARE_BITMAPSET_FIELD(vertex_variables);
+    COMPARE_SCALAR_FIELD(first_vertex);
+    COMPARE_SCALAR_FIELD(last_vertex);
+    return true;
+}
+
+static bool _equalGgcFixedHop(const GgcFixedHop *a, const GgcFixedHop *b)
+{
+    COMPARE_SCALAR_FIELD(stage_id);
+    COMPARE_SCALAR_FIELD(input_variable);
+    COMPARE_SCALAR_FIELD(edge_variable);
+    COMPARE_SCALAR_FIELD(output_variable);
+    COMPARE_SCALAR_FIELD(direction);
+    COMPARE_BITMAPSET_FIELD(required_variables);
+    COMPARE_NODE_FIELD(quals);
+    COMPARE_NODE_FIELD(constraint_ids);
+    return true;
+}
+
+static bool _equalGgcOutput(const GgcOutput *a, const GgcOutput *b)
+{
+    COMPARE_SCALAR_FIELD(result_attnum);
+    COMPARE_NODE_FIELD(fallback_expression);
+    COMPARE_SCALAR_FIELD(result_type);
+    COMPARE_SCALAR_FIELD(result_typmod);
+    COMPARE_SCALAR_FIELD(result_collation);
+    COMPARE_BITMAPSET_FIELD(required_variables);
+    return true;
+}
+
+static bool _equalGgcFixedProgram(const GgcFixedProgram *a, const GgcFixedProgram *b)
+{
+    COMPARE_SCALAR_FIELD(semantic_version);
+    COMPARE_SCALAR_FIELD(frontend_kind);
+    COMPARE_NODE_FIELD(frontend_provider);
+    COMPARE_NODE_FIELD(catalog_provider);
+    COMPARE_NODE_FIELD(result_provider);
+    COMPARE_SCALAR_FIELD(graph_oid);
+    COMPARE_SCALAR_FIELD(graph_rti);
+    COMPARE_NODE_FIELD(variables);
+    COMPARE_NODE_FIELD(hops);
+    COMPARE_NODE_FIELD(path_constraints);
+    COMPARE_NODE_FIELD(stage_order);
+    COMPARE_NODE_FIELD(outputs);
+    COMPARE_BITMAPSET_FIELD(required_outer);
+    COMPARE_SCALAR_FIELD(native_access);
+    COMPARE_SCALAR_FIELD(semantic_fingerprint);
+    COMPARE_SCALAR_FIELD(catalog_generation);
     return true;
 }
 
@@ -4753,6 +4949,57 @@ bool equal(const void* a, const void* b)
             break;
         case T_RangeTblEntry:
             retval = _equalRangeTblEntry((RangeTblEntry*)a, (RangeTblEntry*)b);
+            break;
+        case T_GraphLabelRef:
+            retval = _equalGraphLabelRef((GraphLabelRef*)a, (GraphLabelRef*)b);
+            break;
+        case T_GraphPropertyRef:
+            retval = _equalGraphPropertyRef((GraphPropertyRef*)a, (GraphPropertyRef*)b);
+            break;
+        case T_GraphPattern:
+            retval = _equalGraphPattern((GraphPattern*)a, (GraphPattern*)b);
+            break;
+        case T_GraphElementPattern:
+            retval = _equalGraphElementPattern((GraphElementPattern*)a, (GraphElementPattern*)b);
+            break;
+        case T_RangeGraphTable:
+            retval = _equalRangeGraphTable((RangeGraphTable*)a, (RangeGraphTable*)b);
+            break;
+        case T_CreatePropGraphStmt:
+            retval = _equalCreatePropGraphStmt((CreatePropGraphStmt*)a, (CreatePropGraphStmt*)b);
+            break;
+        case T_PropGraphVertex:
+            retval = _equalPropGraphVertex((PropGraphVertex*)a, (PropGraphVertex*)b);
+            break;
+        case T_PropGraphEdge:
+            retval = _equalPropGraphEdge((PropGraphEdge*)a, (PropGraphEdge*)b);
+            break;
+        case T_PropGraphLabelAndProperties:
+            retval = _equalPropGraphLabelAndProperties((PropGraphLabelAndProperties*)a, (PropGraphLabelAndProperties*)b);
+            break;
+        case T_PropGraphProperties:
+            retval = _equalPropGraphProperties((PropGraphProperties*)a, (PropGraphProperties*)b);
+            break;
+        case T_GgcProviderIdentity:
+            retval = _equalGgcProviderIdentity((GgcProviderIdentity*)a, (GgcProviderIdentity*)b);
+            break;
+        case T_GgcVariable:
+            retval = _equalGgcVariable((GgcVariable*)a, (GgcVariable*)b);
+            break;
+        case T_GgcQual:
+            retval = _equalGgcQual((GgcQual*)a, (GgcQual*)b);
+            break;
+        case T_GgcPathConstraint:
+            retval = _equalGgcPathConstraint((GgcPathConstraint*)a, (GgcPathConstraint*)b);
+            break;
+        case T_GgcFixedHop:
+            retval = _equalGgcFixedHop((GgcFixedHop*)a, (GgcFixedHop*)b);
+            break;
+        case T_GgcOutput:
+            retval = _equalGgcOutput((GgcOutput*)a, (GgcOutput*)b);
+            break;
+        case T_GgcFixedProgram:
+            retval = _equalGgcFixedProgram((GgcFixedProgram*)a, (GgcFixedProgram*)b);
             break;
         case T_TableSampleClause:
             retval = _equalTableSampleClause((TableSampleClause*)a, (TableSampleClause*)b);

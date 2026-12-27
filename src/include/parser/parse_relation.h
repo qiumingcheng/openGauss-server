@@ -29,6 +29,9 @@ extern Node* colNameToVar(
 extern void markVarForSelectPriv(ParseState* pstate, Var* var, RangeTblEntry* rte);
 extern Relation parserOpenTable(ParseState* pstate, const RangeVar* relation, int lockmode, bool isFirstNode = true,
     bool isCreateView = false, bool isSupportSynonym = false);
+extern Relation parserOpenPropGraph(ParseState* pstate, const RangeVar* relation, int lockmode);
+extern RangeTblEntry* addRangeTableEntryForGraphTable(ParseState* pstate, Oid graphid, GraphPattern* graph_pattern,
+    List* columns, List* colnames, Alias* alias, bool lateral, bool inFromCl);
 extern RangeTblEntry* addRangeTableEntry(ParseState* pstate, RangeVar* relation, Alias* alias, bool inh, bool inFromCl,
     bool isFirstNode = true, bool isCreateView = false, bool isSupportSynonym = false);
 extern RangeTblEntry* addRangeTableEntryForRelation(

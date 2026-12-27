@@ -287,6 +287,14 @@ static void AddCatcacheInvalidationMessage(InvalidationListHeader* hdr, int id, 
 {
     SharedInvalidationMessage msg;
 
+    if (id >= CHAR_MAX) {
+        Assert(id < SysCacheSize);
+        msg.cat.id = SHAREDINVALCATALOG_ID;
+        msg.cat.dbId = dbId;
+        msg.cat.catId = cacheinfo[id].reloid;
+        AddInvalidationMessage(&hdr->cclist, &msg);
+        return;
+    }
     Assert(id < CHAR_MAX);
     msg.cc.id = (int8)id;
     msg.cc.dbId = dbId;
@@ -490,6 +498,14 @@ static void SendCatcacheInvalidation(int cacheId, uint32 hashValue, Oid dbId)
 {
     SharedInvalidationMessage msg;
 
+    if (cacheId >= CHAR_MAX) {
+        Assert(cacheId < SysCacheSize);
+        msg.cat.id = SHAREDINVALCATALOG_ID;
+        msg.cat.dbId = dbId;
+        msg.cat.catId = cacheinfo[cacheId].reloid;
+        SendSharedInvalidMessages(&msg, 1);
+        return;
+    }
     Assert(cacheId < CHAR_MAX);
     msg.cc.id = (int8)cacheId;
     msg.cc.dbId = dbId;

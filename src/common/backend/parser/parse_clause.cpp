@@ -36,6 +36,7 @@
 #include "parser/analyze.h"
 #include "parser/parsetree.h"
 #include "parser/parse_clause.h"
+#include "parser/parse_graphtable.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
 #include "parser/parse_expr.h"
@@ -75,6 +76,7 @@ static RangeTblEntry* transformCTEReference(ParseState* pstate, RangeVar* r, Com
 static RangeTblEntry* transformRangeSubselect(ParseState* pstate, RangeSubselect* r);
 static RangeTblEntry* transformRangeFunction(ParseState* pstate, RangeFunction* r);
 static RangeTblEntry *transformRangeTableFunc(ParseState *pstate, RangeTableFunc *t);
+static RangeTblEntry *transformRangeGraphTable(ParseState *pstate, RangeGraphTable *rgt);
 static TableSampleClause* transformRangeTableSample(ParseState* pstate, RangeTableSample* rts);
 static TimeCapsuleClause* transformRangeTimeCapsule(ParseState* pstate, RangeTimeCapsule* rtc);
 
@@ -1013,6 +1015,79 @@ static RangeTblEntry* transformRangeFunction(ParseState* pstate, RangeFunction* 
  * row-generating expression, the column-generating expressions, and the
  * default value expressions.
  */
+static RangeTblEntry *transformRangeGraphTable(ParseState *pstate, RangeGraphTable *rgt)
+{
+    Relation rel;
+    Oid graphid;
+    GraphTableParseState *gpstate = (GraphTableParseState *) palloc0(sizeof(GraphTableParseState));
+    Node *gp;
+    List *columns = NIL;
+    List *colnames = NIL;
+    ListCell *lc;
+    int resno = 0;
+    bool saved_hasSublinks;
+
+    rel = parserOpenPropGraph(pstate, rgt->graph_name, AccessShareLock);
+    graphid = RelationGetRelid(rel);
+    gpstate->graphid = graphid;
+
+    Assert(!pstate->p_graph_table_pstate);
+    pstate->p_graph_table_pstate = gpstate;
+
+    Assert(!pstate->p_lateral_active);
+    pstate->p_lateral_active = true;
+
+    saved_hasSublinks = pstate->p_hasSubLinks;
+    pstate->p_hasSubLinks = false;
+
+    gp = transformGraphPattern(pstate, rgt->graph_pattern);
+
+    foreach (lc, rgt->columns) {
+        ResTarget *rt = lfirst_node(ResTarget, lc);
+        Node *colexpr;
+        TargetEntry *te;
+        char *colname;
+
+        colexpr = transformExpr(pstate, rt->val, EXPR_KIND_SELECT_TARGET);
+
+        if (rt->name) {
+            colname = rt->name;
+        } else if (IsA(colexpr, GraphPropertyRef)) {
+            colname = get_propgraph_property_name(castNode(GraphPropertyRef, colexpr)->propid);
+        } else {
+            ereport(ERROR,
+                    (errcode(ERRCODE_SYNTAX_ERROR),
+                     errmsg("complex graph table column must specify an explicit column name"),
+                     parser_errposition(pstate, rt->location)));
+            colname = NULL;
+        }
+
+        colnames = lappend(colnames, makeString(colname));
+        te = makeTargetEntry((Expr *) colexpr, ++resno, colname, false);
+        columns = lappend(columns, te);
+    }
+
+    if (pstate->p_resolve_unknowns) {
+        resolveTargetListUnknowns(pstate, columns);
+    }
+    assign_list_collations(pstate, columns);
+
+    heap_close(rel, NoLock);
+
+    pstate->p_graph_table_pstate = NULL;
+    pstate->p_lateral_active = false;
+
+    if (pstate->p_hasSubLinks) {
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("subqueries within GRAPH_TABLE reference are not supported")));
+    }
+    pstate->p_hasSubLinks = saved_hasSublinks;
+
+    return addRangeTableEntryForGraphTable(pstate, graphid, castNode(GraphPattern, gp),
+                                           columns, colnames, rgt->alias, false, true);
+}
+
 static RangeTblEntry *transformRangeTableFunc(ParseState *pstate, RangeTableFunc *rtf)
 {
     TableFunc  *tf = makeNode(TableFunc);
@@ -1459,6 +1534,20 @@ Node* transformFromClauseItem(ParseState* pstate, Node* n, RangeTblEntry** top_r
 
         rte = transformRangeTableFunc(pstate, (RangeTableFunc *) n);
         /* assume new rte is at end */
+        rtindex = list_length(pstate->p_rtable);
+        Assert(rte == rt_fetch(rtindex, pstate->p_rtable));
+        *top_rte = rte;
+        *top_rti = rtindex;
+        *relnamespace = list_make1(makeNamespaceItem(rte, false, true));
+        rtr = makeNode(RangeTblRef);
+        rtr->rtindex = rtindex;
+        return (Node *) rtr;
+    } else if (IsA(n, RangeGraphTable)) {
+        RangeTblRef *rtr;
+        RangeTblEntry *rte;
+        int rtindex;
+
+        rte = transformRangeGraphTable(pstate, (RangeGraphTable *) n);
         rtindex = list_length(pstate->p_rtable);
         Assert(rte == rt_fetch(rtindex, pstate->p_rtable));
         *top_rte = rte;

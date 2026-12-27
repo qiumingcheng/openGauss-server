@@ -113,7 +113,8 @@ typedef enum ObjectType {
     OBJECT_SUBSCRIPTION,
     OBJECT_EVENT,
     OBJECT_SEQUENCE_GSC,
-    OBJECT_LARGE_SEQUENCE_GSC
+    OBJECT_LARGE_SEQUENCE_GSC,
+    OBJECT_PROPGRAPH
 } ObjectType;
 
 #define OBJECT_IS_SEQUENCE(obj)                                                                    \
@@ -2256,6 +2257,8 @@ typedef struct Query {
 #endif
     bool has_uservar;
     bool has_rotate;
+    struct GgcFixedProgram* graph_program; /* preserved SQL/PGQ fixed-path IR */
+    bool graph_program_disabled; /* provenance conflict failed closed */
 } Query;
 
 /* ----------------------

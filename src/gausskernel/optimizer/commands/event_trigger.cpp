@@ -86,6 +86,7 @@ static const event_trigger_support_data event_trigger_support[] = {
     {"OPERATOR FAMILY", true},                                                                                                                                 
     {"POLICY", true},
     {"PROCEDURE", true},
+    {"PROPERTY GRAPH", true},
     {"PUBLICATION", true},                                                                                                                                     
     {"ROLE", false},
     {"ROUTINE", true},                                                                                                                                         
@@ -1100,6 +1101,12 @@ bool EventTriggerSupportsObjectClass(ObjectClass objclass)
             /* no support for global objects */
             return false;
         case OCLASS_EVENT_TRIGGER:
+        case OCLASS_PROPGRAPH_ELEMENT:
+        case OCLASS_PROPGRAPH_ELEMENT_LABEL:
+        case OCLASS_PROPGRAPH_LABEL:
+        case OCLASS_PROPGRAPH_LABEL_PROPERTY:
+        case OCLASS_PROPGRAPH_PROPERTY:
+        case OCLASS_GRAPH_STATISTIC:
             /* no support for event triggers on event triggers */
             return false;
         case OCLASS_CLASS:

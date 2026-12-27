@@ -2407,6 +2407,87 @@ RangeTblEntry *addRangeTableEntryForTableFunc(ParseState *pstate,
     return rte;
 }
 
+Relation parserOpenPropGraph(ParseState* pstate, const RangeVar* relation, int lockmode)
+{
+    Relation rel = parserOpenTable(pstate, relation, lockmode);
+
+    if (rel->rd_rel->relkind != RELKIND_PROPGRAPH) {
+        ereport(ERROR,
+                (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+                 errmsg("\"%s\" is not a property graph", RelationGetRelationName(rel)),
+                 parser_errposition(pstate, relation->location)));
+    }
+    return rel;
+}
+
+RangeTblEntry* addRangeTableEntryForGraphTable(ParseState* pstate, Oid graphid, GraphPattern* graph_pattern,
+    List* columns, List* colnames, Alias* alias, bool lateral, bool inFromCl)
+{
+    RangeTblEntry* rte = makeNode(RangeTblEntry);
+    char* refname = alias ? alias->aliasname : pstrdup("graph_table");
+    Alias* eref;
+    int numaliases;
+    int varattno;
+    ListCell* lc;
+    List* coltypes = NIL;
+    List* coltypmods = NIL;
+    List* colcollations = NIL;
+
+    Assert(pstate != NULL);
+
+    rte->rtekind = RTE_GRAPH_TABLE;
+    rte->relid = graphid;
+    rte->relkind = RELKIND_PROPGRAPH;
+    rte->graph_pattern = graph_pattern;
+    rte->graph_table_columns = columns;
+    rte->alias = alias;
+
+    eref = alias ? (Alias*)copyObject(alias) : makeAlias(refname, NIL);
+    if (!eref->colnames) {
+        eref->colnames = colnames;
+    }
+    numaliases = list_length(eref->colnames);
+
+    varattno = 0;
+    foreach (lc, colnames) {
+        varattno++;
+        if (varattno > numaliases) {
+            eref->colnames = lappend(eref->colnames, lfirst(lc));
+        }
+    }
+    if (varattno < numaliases) {
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_COLUMN_REFERENCE),
+                 errmsg("GRAPH_TABLE \"%s\" has %d columns available but %d columns specified",
+                        refname, varattno, numaliases)));
+    }
+
+    rte->eref = eref;
+
+    foreach (lc, columns) {
+        TargetEntry* te = lfirst_node(TargetEntry, lc);
+        Node* colexpr = (Node*)te->expr;
+        coltypes = lappend_oid(coltypes, exprType(colexpr));
+        coltypmods = lappend_int(coltypmods, exprTypmod(colexpr));
+        colcollations = lappend_oid(colcollations, exprCollation(colexpr));
+    }
+
+    rte->ctecoltypes = coltypes;
+    rte->ctecoltypmods = coltypmods;
+    rte->ctecolcollations = colcollations;
+    rte->lateral = lateral;
+    rte->inh = false;
+    rte->inFromCl = inFromCl;
+    rte->requiredPerms = ACL_SELECT;
+    rte->checkAsUser = InvalidOid;
+    rte->selectedCols = NULL;
+    rte->insertedCols = NULL;
+    rte->updatedCols = NULL;
+
+    pstate->p_rtable = lappend(pstate->p_rtable, rte);
+    return rte;
+}
+
 
 /*
  * Add an entry for a VALUES list to the pstate's range table (p_rtable).
@@ -3047,6 +3128,7 @@ void expandRTE(RangeTblEntry* rte, int rtindex, int sublevels_up, int location, 
             }
         } break;
         case RTE_TABLEFUNC:
+        case RTE_GRAPH_TABLE:
         case RTE_CTE: {
             ListCell* aliasp_item = list_head(rte->eref->colnames);
             ListCell* lct = NULL;
@@ -3555,6 +3637,7 @@ void get_rte_attribute_type(RangeTblEntry* rte, AttrNumber attnum, Oid* vartype,
             *varcollid = exprCollation(aliasvar);
         } break;
         case RTE_TABLEFUNC:
+        case RTE_GRAPH_TABLE:
         case RTE_CTE: {
             /* CTE RTE --- get type info from lists in the RTE */
             AssertEreport(attnum > 0 && attnum <= list_length(rte->ctecoltypes), MOD_OPT, "");
@@ -3604,6 +3687,7 @@ bool get_rte_attribute_is_dropped(RangeTblEntry* rte, AttrNumber attnum)
         case RTE_SUBQUERY:
         case RTE_VALUES:
         case RTE_TABLEFUNC:
+        case RTE_GRAPH_TABLE:
         case RTE_CTE:
             /* Subselect, Values, CTE RTEs never have dropped columns */
             result = false;

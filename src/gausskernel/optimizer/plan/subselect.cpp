@@ -3219,6 +3219,24 @@ static Bitmapset* finalize_plan(PlannerInfo* root, Plan* plan, Bitmapset* valid_
             finalize_plans(root, &context, cscan->extensible_plans, valid_params, scan_params);
         } break;
 
+        case T_GraphExpand: {
+            GraphExpand* gscan = (GraphExpand*)plan;
+            Bitmapset* child_valid = valid_params;
+
+            (void)finalize_primnode((Node*)gscan->graph_exprs, &context);
+            (void)finalize_primnode((Node*)gscan->graph_param_exprs, &context);
+            context.paramids = bms_add_members(context.paramids, scan_params);
+
+            if (!bms_is_empty(gscan->graph_params)) {
+                child_valid = bms_union(valid_params, gscan->graph_params);
+            }
+            finalize_plans(root, &context, gscan->graph_plans, child_valid, scan_params);
+            if (!bms_is_empty(gscan->graph_params)) {
+                context.paramids = bms_del_members(context.paramids, gscan->graph_params);
+                bms_free(child_valid);
+            }
+        } break;
+
         case T_ModifyTable: {
             ModifyTable* mtplan = (ModifyTable*)plan;
 

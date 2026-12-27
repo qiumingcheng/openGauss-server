@@ -2236,6 +2236,18 @@ typedef struct TidRangeScanState
 } TidRangeScanState;
 
 /* ----------------
+ * GraphExpandState - runtime state for GraphExpand plan node
+ * ----------------
+ */
+typedef struct GraphExpandState
+{
+    ScanState   ss;
+    uint32      flags;
+    List       *graph_ps;           /* initialized child PlanState nodes */
+    void       *graph_state;        /* opaque executor state */
+} GraphExpandState;
+
+/* ----------------
  *	 SubqueryScanState information
  *
  *		SubqueryScanState is used for scanning a sub-query in the range table.

@@ -28,6 +28,7 @@
 #include "commands/createas.h"
 #include "commands/defrem.h"
 #include "commands/prepare.h"
+#include "graph/nodeGraphExpand.h"
 #include "executor/node/nodeModifyTable.h"
 #include "executor/exec/execStream.h"
 #include "executor/hashjoin.h"
@@ -2205,6 +2206,7 @@ static void ExplainNode(
         case T_WorkTableScan:
         case T_ForeignScan:
         case T_VecForeignScan:
+        case T_GraphExpand:
             if (((Scan *) plan)->scanrelid > 0) {
                 ExplainScanTarget((Scan*)plan, es);
             }
@@ -3350,6 +3352,7 @@ runnext:
                   IsA(plan, MergeAppend) || IsA(plan, VecMergeAppend) || IsA(plan, BitmapAnd) || IsA(plan, BitmapOr) ||
                   IsA(plan, SubqueryScan) || IsA(plan, VecSubqueryScan) ||
                   (IsA(planstate, ExtensiblePlanState) && ((ExtensiblePlanState*)planstate)->extensible_ps != NIL) ||
+                  (IsA(planstate, GraphExpandState) && ((GraphExpandState*)planstate)->graph_ps != NIL) ||
                   planstate->subPlan;
     if (haschildren) {
         ExplainOpenGroup("Plans", "Plans", false, es);
@@ -3426,6 +3429,15 @@ runnext:
         case T_ExtensiblePlan:
             ExplainExtensibleChildren((ExtensiblePlanState*)planstate, ancestors, es);
             break;
+        case T_GraphExpand: {
+            GraphExpandState* gstate = (GraphExpandState*)planstate;
+            ListCell* cell = NULL;
+            const char* label = (list_length(gstate->graph_ps) != 1 ? "children" : "child");
+            foreach (cell, gstate->graph_ps) {
+                ExplainNode<is_pretty>((PlanState*)lfirst(cell), ancestors, label, NULL, es);
+            }
+            break;
+        }
 #ifdef USE_SPQ
         case T_Sequence:
             ExplainMemberNodes(((Sequence*)plan)->subplans, ((SequenceState*)planstate)->subplans, ancestors, es);
@@ -3966,6 +3978,15 @@ static void show_pushdown_qual(PlanState* planstate, List* ancestors, ExplainSta
             if (css->methods->ExplainExtensiblePlan) {
                 css->methods->ExplainExtensiblePlan(css, ancestors, es);
             }
+            break;
+        }
+        case T_GraphExpand: {
+            GraphExpandState* gss = (GraphExpandState*)planstate;
+            show_scan_qual(plan->qual, "Filter", planstate, ancestors, es);
+            if (plan->qual) {
+                show_instrumentation_count("Rows Removed by Filter", 1, planstate, es);
+            }
+            ExplainGraphExpand(gss, ancestors, es);
             break;
         }
         default: {
@@ -8582,6 +8603,7 @@ static void ExplainTargetRel(Plan* plan, Index rti, ExplainState* es, bool multi
         case T_TidRangeScan:
         case T_ForeignScan:
         case T_ExtensiblePlan:
+        case T_GraphExpand:
         case T_VecForeignScan: {
             /* Assert it's on a real relation */
             Assert(rte != NULL);

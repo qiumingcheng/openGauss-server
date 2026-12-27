@@ -605,6 +605,7 @@ static bool assign_collations_walker(Node* node, assign_collations_context* cont
         case T_UserVar:
         case T_UserSetElem:
         case T_SetVariableExpr:
+        case T_GraphPropertyRef:
 
             /*
              * General case for childless expression nodes.  These should

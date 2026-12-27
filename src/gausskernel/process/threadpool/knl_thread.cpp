@@ -1470,6 +1470,7 @@ static void knl_t_storage_init(knl_t_storage_context* storage_cxt)
     storage_cxt->SharedBufHash = NULL;
     storage_cxt->InProgressBuf = NULL;
     storage_cxt->ParentInProgressBuf = NULL;
+    storage_cxt->ubtree_graph_workspaces = NULL;
     storage_cxt->IsForInput = false;
     storage_cxt->ParentIsForInput = false;
     storage_cxt->PinCountWaitBuf = NULL;

@@ -762,6 +762,7 @@ ObjectAddress get_object_address(
             case OBJECT_MATVIEW:
             case OBJECT_FOREIGN_TABLE:
             case OBJECT_STREAM:
+            case OBJECT_PROPGRAPH:
                 address = get_relation_by_qualified_name(objtype, objname, &relation, lockmode, missing_ok);
                 break;
             case OBJECT_COLUMN:
@@ -1246,6 +1247,12 @@ static ObjectAddress get_relation_by_qualified_name(
                     (errcode(ERRCODE_WRONG_OBJECT_TYPE),
                         errmsg("\"%s\" is not a foreign table", RelationGetRelationName(relation))));
             break;
+        case OBJECT_PROPGRAPH:
+            if (relation->rd_rel->relkind != RELKIND_PROPGRAPH)
+                ereport(ERROR,
+                    (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+                        errmsg("\"%s\" is not a property graph", RelationGetRelationName(relation))));
+            break;
         case OBJECT_STREAM:
             if (relation->rd_rel->relkind != RELKIND_STREAM)
                 ereport(ERROR,
@@ -1706,6 +1713,7 @@ void check_object_ownership(
         case OBJECT_CONTQUERY:
         case OBJECT_MATVIEW:
         case OBJECT_FOREIGN_TABLE:
+        case OBJECT_PROPGRAPH:
         case OBJECT_STREAM:
         case OBJECT_COLUMN:
         case OBJECT_TRIGGER:
@@ -2181,7 +2189,31 @@ char *getObjectTypeDescription(const ObjectAddress *object)
 
 		case OCLASS_SUBSCRIPTION:
 			appendStringInfoString(&buffer, "subscription");
-			break;                  
+			break;
+
+		case OCLASS_PROPGRAPH_ELEMENT:
+			appendStringInfoString(&buffer, "property graph element");
+			break;
+
+		case OCLASS_PROPGRAPH_ELEMENT_LABEL:
+			appendStringInfoString(&buffer, "property graph element label");
+			break;
+
+		case OCLASS_PROPGRAPH_LABEL:
+			appendStringInfoString(&buffer, "property graph label");
+			break;
+
+		case OCLASS_PROPGRAPH_LABEL_PROPERTY:
+			appendStringInfoString(&buffer, "property graph label property");
+			break;
+
+		case OCLASS_PROPGRAPH_PROPERTY:
+			appendStringInfoString(&buffer, "property graph property");
+			break;
+
+		case OCLASS_GRAPH_STATISTIC:
+			appendStringInfoString(&buffer, "graph statistic");
+			break;
 
         default:
             appendStringInfoString(&buffer, "unsupport type");
@@ -3185,6 +3217,17 @@ getObjectIdentityParts(const ObjectAddress *object,
                 ReleaseSysCache(tup);
                 break;
             }
+
+        case OCLASS_PROPGRAPH_ELEMENT:
+        case OCLASS_PROPGRAPH_ELEMENT_LABEL:
+        case OCLASS_PROPGRAPH_LABEL:
+        case OCLASS_PROPGRAPH_LABEL_PROPERTY:
+        case OCLASS_PROPGRAPH_PROPERTY:
+        case OCLASS_GRAPH_STATISTIC:
+            if (objname)
+                *objname = NIL;
+            appendStringInfo(&buffer, "%u", object->objectId);
+            break;
 
  		case OCLASS_PUBLICATION:
 			{

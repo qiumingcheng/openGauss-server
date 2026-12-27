@@ -310,6 +310,12 @@ static const struct dropmsgstrings dropmsgstringarray[] = {{RELKIND_RELATION,
         gettext_noop("view \"%s\" does not exist, skipping"),
         gettext_noop("\"%s\" is not a view"),
         gettext_noop("Use DROP VIEW to remove a view.")},
+    {RELKIND_PROPGRAPH,
+        ERRCODE_UNDEFINED_OBJECT,
+        gettext_noop("property graph \"%s\" does not exist"),
+        gettext_noop("property graph \"%s\" does not exist, skipping"),
+        gettext_noop("\"%s\" is not a property graph"),
+        gettext_noop("Use DROP PROPERTY GRAPH to remove a property graph.")},
     {RELKIND_CONTQUERY,
         ERRCODE_UNDEFINED_TABLE,
         gettext_noop("contview \"%s\" does not exist"),
@@ -2800,7 +2806,7 @@ ObjectAddress DefineRelation(CreateStmt* stmt, char relkind, Oid ownerId, Object
         descriptor = BuildDescForRelation(schema, orientedFrom, '\0', rel_coll_oid);
 
     /* Must specify at least one column when creating a table. */
-    if (descriptor->natts == 0 && relkind != RELKIND_COMPOSITE_TYPE) {
+    if (descriptor->natts == 0 && relkind != RELKIND_COMPOSITE_TYPE && relkind != RELKIND_PROPGRAPH) {
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("must have at least one column")));
     }
 
@@ -3527,6 +3533,10 @@ ObjectAddresses* PreCheckforRemoveRelation(DropStmt* drop, StringInfo tmp_queryS
             relkind = RELKIND_STREAM;
             relkind_s = "STREAM";
             break;
+        case OBJECT_PROPGRAPH:
+            relkind = RELKIND_PROPGRAPH;
+            relkind_s = "PROPERTY GRAPH";
+            break;
         default: {
             ereport(ERROR,
                 (errcode(ERRCODE_UNRECOGNIZED_NODE_TYPE),
@@ -3811,6 +3821,10 @@ void RemoveRelations(DropStmt* drop, StringInfo tmp_queryString, RemoteQueryExec
         case OBJECT_STREAM:
             relkind = RELKIND_STREAM;
             relkind_s = "STREAM";
+            break;
+        case OBJECT_PROPGRAPH:
+            relkind = RELKIND_PROPGRAPH;
+            relkind_s = "PROPERTY GRAPH";
             break;
 
         default: {
@@ -24459,6 +24473,10 @@ static void RangeVarCallbackForAlterRelation(
 
     if (reltype == OBJECT_STREAM && relkind != RELKIND_STREAM) {
         ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE), errmsg("\"%s\" is not a stream", rv->relname)));
+    }
+
+    if (reltype == OBJECT_PROPGRAPH && relkind != RELKIND_PROPGRAPH) {
+        ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE), errmsg("\"%s\" is not a property graph", rv->relname)));
     }
 
     if (reltype == OBJECT_TYPE && relkind != RELKIND_COMPOSITE_TYPE) {

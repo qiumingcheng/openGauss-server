@@ -592,6 +592,46 @@ static Plan* set_plan_refs(PlannerInfo* root, Plan* plan, int rtoffset)
         case T_ExtensiblePlan:
             set_extensibleplan_references(root, (ExtensiblePlan*)plan, rtoffset);
             break;
+        case T_GraphExpand: {
+            GraphExpand* gscan = (GraphExpand*)plan;
+            ListCell* lc = NULL;
+
+            if (gscan->scan.scanrelid > 0)
+                gscan->scan.scanrelid += (unsigned int)rtoffset;
+
+            if (gscan->graph_scan_tlist != NIL || gscan->scan.scanrelid == 0) {
+                indexed_tlist* itlist = build_tlist_index(gscan->graph_scan_tlist, true);
+
+                gscan->scan.plan.targetlist =
+                    (List*)fix_upper_expr(root, (Node*)gscan->scan.plan.targetlist, itlist, INDEX_VAR, rtoffset);
+                gscan->scan.plan.qual =
+                    (List*)fix_upper_expr(root, (Node*)gscan->scan.plan.qual, itlist, INDEX_VAR, rtoffset);
+                gscan->graph_exprs =
+                    (List*)fix_upper_expr(root, (Node*)gscan->graph_exprs, itlist, INDEX_VAR, rtoffset);
+                gscan->graph_param_exprs =
+                    (List*)fix_upper_expr(root, (Node*)gscan->graph_param_exprs, itlist, INDEX_VAR, rtoffset);
+                pfree(itlist);
+                gscan->graph_scan_tlist = fix_scan_list(root, gscan->graph_scan_tlist, rtoffset);
+            } else {
+                gscan->scan.plan.targetlist = fix_scan_list(root, gscan->scan.plan.targetlist, rtoffset);
+                gscan->scan.plan.qual = fix_scan_list(root, gscan->scan.plan.qual, rtoffset);
+                gscan->graph_exprs = fix_scan_list(root, gscan->graph_exprs, rtoffset);
+                gscan->graph_param_exprs = fix_scan_list(root, gscan->graph_param_exprs, rtoffset);
+            }
+
+            foreach (lc, gscan->graph_plans) {
+                lfirst(lc) = set_plan_refs(root, (Plan*)lfirst(lc), rtoffset);
+            }
+
+            if (rtoffset > 0) {
+                Bitmapset* tempset = NULL;
+                int x = -1;
+
+                while ((x = bms_next_member(gscan->graph_relids, x)) >= 0)
+                    tempset = bms_add_member(tempset, x + rtoffset);
+                gscan->graph_relids = tempset;
+            }
+        } break;
         case T_ForeignScan:
         case T_VecForeignScan: {
             set_foreignscan_references(root, (ForeignScan*) plan, rtoffset);

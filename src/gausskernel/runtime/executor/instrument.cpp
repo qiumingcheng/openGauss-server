@@ -1305,6 +1305,10 @@ Instrumentation* ThreadInstrumentation::allocInstrSlot(int plan_node_id, int par
             pname = "Extensible Plan";
             plan_type = UTILITY_OP;
             break;
+        case T_GraphExpand:
+            pname = "Graph Expand";
+            plan_type = IO_OP;
+            break;
         case T_Material:
             pname = "Materialize";
             plan_type = IO_OP;
@@ -1937,6 +1941,14 @@ void StreamInstrumentation::getStreamInfo(
             ExtensiblePlan* eplan = (ExtensiblePlan*)result_plan;
             ListCell* lc = NULL;
             foreach (lc, eplan->extensible_plans) {
+                Plan* plan = (Plan*)lfirst(lc);
+                getStreamInfo(plan, planned_stmt, dop, info, offset);
+            }
+        } break;
+        case T_GraphExpand: {
+            GraphExpand* gplan = (GraphExpand*)result_plan;
+            ListCell* lc = NULL;
+            foreach (lc, gplan->graph_plans) {
                 Plan* plan = (Plan*)lfirst(lc);
                 getStreamInfo(plan, planned_stmt, dop, info, offset);
             }

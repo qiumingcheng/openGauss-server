@@ -52,6 +52,7 @@
 #endif
 #include "db4ai/gd.h"
 #include "executor/node/nodeExtensible.h"
+#include "nodes/graphnodes.h"
 
 /*
  * Macros to simplify output of different kinds of fields.	Use these
@@ -643,6 +644,12 @@ static void _outPlannedStmt(StringInfo str, PlannedStmt* node)
     WRITE_BOOL_FIELD(is_stream_plan);
     if (t_thrd.proc->workingVersionNum >= SLOW_SQL_VERSION_NUM) {
         WRITE_UINT_FIELD(cause_type);
+    }
+    if (node->graph_route_hint != 0) {
+        WRITE_INT_FIELD(graph_route_hint);
+    }
+    if (node->graph_route_index != InvalidOid) {
+        WRITE_OID_FIELD(graph_route_index);
     }
 #ifdef USE_SPQ
     if (t_thrd.proc->workingVersionNum >= SPQ_VERSION_NUM) {
@@ -1653,6 +1660,238 @@ static void _outTidRangeScan(StringInfo str, TidRangeScan *node)
     _outScanInfo(str, (Scan *) node);
 
     WRITE_NODE_FIELD(tidrangequals);
+}
+
+static void _outGraphExpand(StringInfo str, GraphExpand *node)
+{
+    WRITE_NODE_TYPE("GRAPHEXPAND");
+
+    _outScanInfo(str, (Scan *) node);
+
+    WRITE_UINT_FIELD(flags);
+    WRITE_INT_FIELD(kind);
+    WRITE_OID_FIELD(graph_oid);
+    WRITE_INT_FIELD(hop_count);
+    WRITE_INT_FIELD(meet_position);
+    WRITE_BOOL_FIELD(key_only_meet);
+    WRITE_BOOL_FIELD(distinct_endpoints);
+    WRITE_BOOL_FIELD(fixed_point_stop);
+    WRITE_NODE_FIELD(graph_plans);
+    WRITE_NODE_FIELD(graph_exprs);
+    WRITE_NODE_FIELD(graph_private);
+    WRITE_NODE_FIELD(graph_scan_tlist);
+    WRITE_BITMAPSET_FIELD(graph_relids);
+    WRITE_BITMAPSET_FIELD(graph_params);
+    WRITE_NODE_FIELD(graph_param_ids);
+    WRITE_NODE_FIELD(graph_param_exprs);
+}
+
+static void _outGraphLabelRef(StringInfo str, GraphLabelRef *node)
+{
+    WRITE_NODE_TYPE("GRAPHLABELREF");
+
+    WRITE_OID_FIELD(labelid);
+    WRITE_LOCATION_FIELD(location);
+}
+
+static void _outGraphPropertyRef(StringInfo str, GraphPropertyRef *node)
+{
+    WRITE_NODE_TYPE("GRAPHPROPERTYREF");
+
+    WRITE_STRING_FIELD(elvarname);
+    WRITE_OID_FIELD(propid);
+    WRITE_OID_FIELD(typeId);
+    WRITE_INT_FIELD(typmod);
+    WRITE_OID_FIELD(collation);
+    WRITE_LOCATION_FIELD(location);
+}
+
+static void _outGraphPattern(StringInfo str, GraphPattern *node)
+{
+    WRITE_NODE_TYPE("GRAPHPATTERN");
+
+    WRITE_NODE_FIELD(path_pattern_list);
+    WRITE_NODE_FIELD(whereClause);
+}
+
+static void _outGraphElementPattern(StringInfo str, GraphElementPattern *node)
+{
+    WRITE_NODE_TYPE("GRAPHELEMENTPATTERN");
+
+    WRITE_ENUM_FIELD(kind, GraphElementPatternKind);
+    WRITE_STRING_FIELD(variable);
+    WRITE_NODE_FIELD(labelexpr);
+    WRITE_NODE_FIELD(subexpr);
+    WRITE_NODE_FIELD(whereClause);
+    WRITE_NODE_FIELD(quantifier);
+    WRITE_LOCATION_FIELD(location);
+}
+
+static void _outRangeGraphTable(StringInfo str, RangeGraphTable *node)
+{
+    WRITE_NODE_TYPE("RANGEGRAPHTABLE");
+
+    WRITE_NODE_FIELD(graph_name);
+    WRITE_NODE_FIELD(graph_pattern);
+    WRITE_NODE_FIELD(columns);
+    WRITE_NODE_FIELD(alias);
+    WRITE_LOCATION_FIELD(location);
+}
+
+static void _outCreatePropGraphStmt(StringInfo str, CreatePropGraphStmt *node)
+{
+    WRITE_NODE_TYPE("CREATEPROPGRAPHSTMT");
+
+    WRITE_NODE_FIELD(pgname);
+    WRITE_NODE_FIELD(vertex_tables);
+    WRITE_NODE_FIELD(edge_tables);
+}
+
+static void _outPropGraphVertex(StringInfo str, PropGraphVertex *node)
+{
+    WRITE_NODE_TYPE("PROPGRAPHVERTEX");
+
+    WRITE_NODE_FIELD(vtable);
+    WRITE_NODE_FIELD(vkey);
+    WRITE_NODE_FIELD(labels);
+    WRITE_LOCATION_FIELD(location);
+}
+
+static void _outPropGraphEdge(StringInfo str, PropGraphEdge *node)
+{
+    WRITE_NODE_TYPE("PROPGRAPHEDGE");
+
+    WRITE_NODE_FIELD(etable);
+    WRITE_NODE_FIELD(ekey);
+    WRITE_NODE_FIELD(esrckey);
+    WRITE_STRING_FIELD(esrcvertex);
+    WRITE_NODE_FIELD(esrcvertexcols);
+    WRITE_NODE_FIELD(edestkey);
+    WRITE_STRING_FIELD(edestvertex);
+    WRITE_NODE_FIELD(edestvertexcols);
+    WRITE_NODE_FIELD(labels);
+    WRITE_LOCATION_FIELD(location);
+}
+
+static void _outPropGraphProperties(StringInfo str, PropGraphProperties *node)
+{
+    WRITE_NODE_TYPE("PROPGRAPHPROPERTIES");
+
+    WRITE_NODE_FIELD(properties);
+    WRITE_BOOL_FIELD(all);
+    WRITE_LOCATION_FIELD(location);
+}
+
+static void _outPropGraphLabelAndProperties(StringInfo str, PropGraphLabelAndProperties *node)
+{
+    WRITE_NODE_TYPE("PROPGRAPHLABELANDPROPERTIES");
+
+    WRITE_STRING_FIELD(label);
+    WRITE_NODE_FIELD(properties);
+    WRITE_LOCATION_FIELD(location);
+}
+
+static void _outGgcProviderIdentity(StringInfo str, GgcProviderIdentity *node)
+{
+    WRITE_NODE_TYPE("GGCPROVIDERIDENTITY");
+
+    WRITE_UINT_FIELD(struct_size);
+    WRITE_UINT_FIELD(abi_version);
+    WRITE_OID_FIELD(owner_extension_oid);
+    WRITE_UINT_FIELD(kind);
+    WRITE_STRING_FIELD(name);
+}
+
+static void _outGgcVariable(StringInfo str, GgcVariable *node)
+{
+    WRITE_NODE_TYPE("GGCVARIABLE");
+
+    WRITE_INT_FIELD(variable_id);
+    WRITE_ENUM_FIELD(entity_kind, GgcEntityKind);
+    WRITE_OID_FIELD(relation_oid);
+    WRITE_OID_FIELD(element_oid);
+    WRITE_UINT_FIELD(fallback_rti);
+    WRITE_INT_FIELD(identity_attnum);
+    WRITE_INT_FIELD(source_attnum);
+    WRITE_INT_FIELD(destination_attnum);
+    WRITE_NODE_FIELD(identity_attnums);
+    WRITE_NODE_FIELD(source_attnums);
+    WRITE_NODE_FIELD(destination_attnums);
+    WRITE_OID_FIELD(key_type);
+    WRITE_OID_FIELD(key_opfamily);
+    WRITE_OID_FIELD(key_collation);
+    WRITE_BOOL_FIELD(user_visible);
+}
+
+static void _outGgcQual(StringInfo str, GgcQual *node)
+{
+    WRITE_NODE_TYPE("GGCQUAL");
+
+    WRITE_NODE_FIELD(expression);
+    WRITE_BITMAPSET_FIELD(required_variables);
+    WRITE_UINT_FIELD(security_level);
+    WRITE_BOOL_FIELD(is_security_qual);
+}
+
+static void _outGgcPathConstraint(StringInfo str, GgcPathConstraint *node)
+{
+    WRITE_NODE_TYPE("GGCPATHCONSTRAINT");
+
+    WRITE_INT_FIELD(constraint_id);
+    WRITE_ENUM_FIELD(mode, GgcPathMode);
+    WRITE_ENUM_FIELD(scope_kind, GgcScopeKind);
+    WRITE_BITMAPSET_FIELD(edge_variables);
+    WRITE_BITMAPSET_FIELD(vertex_variables);
+    WRITE_INT_FIELD(first_vertex);
+    WRITE_INT_FIELD(last_vertex);
+}
+
+static void _outGgcFixedHop(StringInfo str, GgcFixedHop *node)
+{
+    WRITE_NODE_TYPE("GGCFIXEDHOP");
+
+    WRITE_INT_FIELD(stage_id);
+    WRITE_INT_FIELD(input_variable);
+    WRITE_INT_FIELD(edge_variable);
+    WRITE_INT_FIELD(output_variable);
+    WRITE_ENUM_FIELD(direction, GgcDirection);
+    WRITE_BITMAPSET_FIELD(required_variables);
+    WRITE_NODE_FIELD(quals);
+    WRITE_NODE_FIELD(constraint_ids);
+}
+
+static void _outGgcOutput(StringInfo str, GgcOutput *node)
+{
+    WRITE_NODE_TYPE("GGCOUTPUT");
+
+    WRITE_INT_FIELD(result_attnum);
+    WRITE_NODE_FIELD(fallback_expression);
+    WRITE_OID_FIELD(result_type);
+    WRITE_INT_FIELD(result_typmod);
+    WRITE_OID_FIELD(result_collation);
+    WRITE_BITMAPSET_FIELD(required_variables);
+}
+
+static void _outGgcFixedProgram(StringInfo str, GgcFixedProgram *node)
+{
+    WRITE_NODE_TYPE("GGCFIXEDPROGRAM");
+
+    WRITE_UINT_FIELD(semantic_version);
+    WRITE_UINT_FIELD(frontend_kind);
+    WRITE_NODE_FIELD(frontend_provider);
+    WRITE_NODE_FIELD(catalog_provider);
+    WRITE_NODE_FIELD(result_provider);
+    WRITE_OID_FIELD(graph_oid);
+    WRITE_UINT_FIELD(graph_rti);
+    WRITE_NODE_FIELD(variables);
+    WRITE_NODE_FIELD(hops);
+    WRITE_NODE_FIELD(path_constraints);
+    WRITE_NODE_FIELD(stage_order);
+    WRITE_NODE_FIELD(outputs);
+    WRITE_BITMAPSET_FIELD(required_outer);
+    WRITE_BOOL_FIELD(native_access);
+    WRITE_UINT64_FIELD(semantic_fingerprint);
+    WRITE_UINT64_FIELD(catalog_generation);
 }
 
 static void _outPartIteratorParam(StringInfo str, PartIteratorParam* node)
@@ -3607,6 +3846,26 @@ static void _outTidRangePath(StringInfo str, TidRangePath *node)
     WRITE_NODE_FIELD(tidrangequals);
 }
 
+static void _outGraphExpandPath(StringInfo str, GraphExpandPath *node)
+{
+    WRITE_NODE_TYPE("GRAPHEXPANDPATH");
+
+    _outPathInfo(str, (Path *) node);
+
+    WRITE_UINT_FIELD(flags);
+    WRITE_INT_FIELD(kind);
+    WRITE_OID_FIELD(graph_oid);
+    WRITE_UINT_FIELD(scanrelid);
+    WRITE_INT_FIELD(hop_count);
+    WRITE_INT_FIELD(meet_position);
+    WRITE_BOOL_FIELD(key_only_meet);
+    WRITE_BOOL_FIELD(distinct_endpoints);
+    WRITE_BOOL_FIELD(fixed_point_stop);
+    WRITE_NODE_FIELD(graph_paths);
+    WRITE_NODE_FIELD(graph_restrictinfo);
+    WRITE_NODE_FIELD(graph_private);
+}
+
 static void _outPartIteratorPath(StringInfo str, PartIteratorPath* node)
 {
     WRITE_NODE_TYPE("PARTITERATORPATH");
@@ -5311,6 +5570,12 @@ static void _outQuery(StringInfo str, Query* node)
     if (t_thrd.proc->workingVersionNum >= SELECT_STMT_HAS_ROTATE) {
         WRITE_BOOL_FIELD(has_rotate);
     }
+    if (node->graph_program != NULL) {
+        WRITE_NODE_FIELD(graph_program);
+    }
+    if (node->graph_program_disabled) {
+        WRITE_BOOL_FIELD(graph_program_disabled);
+    }
 }
 
 static void _outWithCheckOption(StringInfo str, const WithCheckOption* node)
@@ -5597,6 +5862,12 @@ static void _outRangeTblEntry(StringInfo str, RangeTblEntry* node)
             if (t_thrd.proc->workingVersionNum >= TABLE_FUNC_VERSION_NUM) {
                 WRITE_NODE_FIELD(tablefunc);
             }
+            break;
+        case RTE_GRAPH_TABLE:
+            WRITE_OID_FIELD(relid);
+            WRITE_CHAR_FIELD(relkind);
+            WRITE_NODE_FIELD(graph_pattern);
+            WRITE_NODE_FIELD(graph_table_columns);
             break;
         case RTE_VALUES:
             WRITE_NODE_FIELD(values_lists);
@@ -6982,6 +7253,60 @@ static void _outNode(StringInfo str, const void* obj)
             case T_TidRangeScan:
                 _outTidRangeScan(str, (TidRangeScan*)obj);
                 break;
+            case T_GraphExpand:
+                _outGraphExpand(str, (GraphExpand*)obj);
+                break;
+            case T_GraphLabelRef:
+                _outGraphLabelRef(str, (GraphLabelRef*)obj);
+                break;
+            case T_GraphPropertyRef:
+                _outGraphPropertyRef(str, (GraphPropertyRef*)obj);
+                break;
+            case T_GraphPattern:
+                _outGraphPattern(str, (GraphPattern*)obj);
+                break;
+            case T_GraphElementPattern:
+                _outGraphElementPattern(str, (GraphElementPattern*)obj);
+                break;
+            case T_RangeGraphTable:
+                _outRangeGraphTable(str, (RangeGraphTable*)obj);
+                break;
+            case T_CreatePropGraphStmt:
+                _outCreatePropGraphStmt(str, (CreatePropGraphStmt*)obj);
+                break;
+            case T_PropGraphVertex:
+                _outPropGraphVertex(str, (PropGraphVertex*)obj);
+                break;
+            case T_PropGraphEdge:
+                _outPropGraphEdge(str, (PropGraphEdge*)obj);
+                break;
+            case T_PropGraphLabelAndProperties:
+                _outPropGraphLabelAndProperties(str, (PropGraphLabelAndProperties*)obj);
+                break;
+            case T_PropGraphProperties:
+                _outPropGraphProperties(str, (PropGraphProperties*)obj);
+                break;
+            case T_GgcProviderIdentity:
+                _outGgcProviderIdentity(str, (GgcProviderIdentity*)obj);
+                break;
+            case T_GgcVariable:
+                _outGgcVariable(str, (GgcVariable*)obj);
+                break;
+            case T_GgcQual:
+                _outGgcQual(str, (GgcQual*)obj);
+                break;
+            case T_GgcPathConstraint:
+                _outGgcPathConstraint(str, (GgcPathConstraint*)obj);
+                break;
+            case T_GgcFixedHop:
+                _outGgcFixedHop(str, (GgcFixedHop*)obj);
+                break;
+            case T_GgcOutput:
+                _outGgcOutput(str, (GgcOutput*)obj);
+                break;
+            case T_GgcFixedProgram:
+                _outGgcFixedProgram(str, (GgcFixedProgram*)obj);
+                break;
             case T_PartIteratorParam:
                 _outPartIteratorParam(str, (PartIteratorParam*)obj);
                 break;
@@ -7263,6 +7588,9 @@ static void _outNode(StringInfo str, const void* obj)
                 break;
             case T_TidRangePath:
                 _outTidRangePath(str, (TidRangePath*)obj);
+                break;
+            case T_GraphExpandPath:
+                _outGraphExpandPath(str, (GraphExpandPath*)obj);
                 break;
             case T_PartIteratorPath:
                 _outPartIteratorPath(str, (PartIteratorPath*)obj);

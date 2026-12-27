@@ -188,6 +188,7 @@ DESCR("");
 #define RELKIND_FOREIGN_TABLE 'f'               /* foreign table */
 #define RELKIND_STREAM 'e'                      /* stream */
 #define RELKIND_CONTQUERY 'o'                   /* contview */
+#define RELKIND_PROPGRAPH 'g'                   /* property graph */
 #define PARTTYPE_PARTITIONED_RELATION 'p'       /* partitioned relation */
 #define PARTTYPE_SUBPARTITIONED_RELATION 's'       /* subpartitioned relation */
 #define PARTTYPE_VALUE_PARTITIONED_RELATION 'v' /* value partitioned relation */

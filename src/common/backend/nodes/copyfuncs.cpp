@@ -54,6 +54,7 @@ typedef struct OpMemInfo {
 #include "storage/tcap.h"
 #include "optimizer/gplanmgr.h"
 #include "executor/node/nodeExtensible.h"
+#include "nodes/graphnodes.h"
 
 #endif /* FRONTEND_PARSER */
 
@@ -184,6 +185,8 @@ static PlannedStmt* _copyPlannedStmt(const PlannedStmt* from)
     COPY_SCALAR_FIELD(multi_node_hint);
     COPY_SCALAR_FIELD(uniqueSQLId);
     COPY_SCALAR_FIELD(cause_type);
+    COPY_SCALAR_FIELD(graph_route_hint);
+    COPY_SCALAR_FIELD(graph_route_index);
 #ifdef USE_SPQ
     COPY_SCALAR_FIELD(spq_session_id);
     COPY_SCALAR_FIELD(current_id);
@@ -978,6 +981,277 @@ static TidRangeScan* _copyTidRangeScan(const TidRangeScan *from)
      * copy remainder of node
      */
     COPY_NODE_FIELD(tidrangequals);
+
+    return newnode;
+}
+
+/*
+ * _copyGraphExpand
+ */
+static GraphExpand* _copyGraphExpand(const GraphExpand *from)
+{
+    GraphExpand *newnode = makeNode(GraphExpand);
+
+    CopyScanFields((const Scan *) from, (Scan *) newnode);
+
+    COPY_SCALAR_FIELD(flags);
+    COPY_SCALAR_FIELD(kind);
+    COPY_SCALAR_FIELD(graph_oid);
+    COPY_SCALAR_FIELD(hop_count);
+    COPY_SCALAR_FIELD(meet_position);
+    COPY_SCALAR_FIELD(key_only_meet);
+    COPY_SCALAR_FIELD(distinct_endpoints);
+    COPY_SCALAR_FIELD(fixed_point_stop);
+    COPY_NODE_FIELD(graph_plans);
+    COPY_NODE_FIELD(graph_exprs);
+    COPY_NODE_FIELD(graph_private);
+    COPY_NODE_FIELD(graph_scan_tlist);
+    COPY_BITMAPSET_FIELD(graph_relids);
+    COPY_BITMAPSET_FIELD(graph_params);
+    COPY_NODE_FIELD(graph_param_ids);
+    COPY_NODE_FIELD(graph_param_exprs);
+
+    return newnode;
+}
+
+static GraphLabelRef* _copyGraphLabelRef(const GraphLabelRef *from)
+{
+    GraphLabelRef *newnode = makeNode(GraphLabelRef);
+
+    COPY_SCALAR_FIELD(labelid);
+    COPY_LOCATION_FIELD(location);
+
+    return newnode;
+}
+
+static GraphPropertyRef* _copyGraphPropertyRef(const GraphPropertyRef *from)
+{
+    GraphPropertyRef *newnode = makeNode(GraphPropertyRef);
+
+    COPY_STRING_FIELD(elvarname);
+    COPY_SCALAR_FIELD(propid);
+    COPY_SCALAR_FIELD(typeId);
+    COPY_SCALAR_FIELD(typmod);
+    COPY_SCALAR_FIELD(collation);
+    COPY_LOCATION_FIELD(location);
+
+    return newnode;
+}
+
+static GraphPattern* _copyGraphPattern(const GraphPattern *from)
+{
+    GraphPattern *newnode = makeNode(GraphPattern);
+
+    COPY_NODE_FIELD(path_pattern_list);
+    COPY_NODE_FIELD(whereClause);
+
+    return newnode;
+}
+
+static GraphElementPattern* _copyGraphElementPattern(const GraphElementPattern *from)
+{
+    GraphElementPattern *newnode = makeNode(GraphElementPattern);
+
+    COPY_SCALAR_FIELD(kind);
+    COPY_STRING_FIELD(variable);
+    COPY_NODE_FIELD(labelexpr);
+    COPY_NODE_FIELD(subexpr);
+    COPY_NODE_FIELD(whereClause);
+    COPY_NODE_FIELD(quantifier);
+    COPY_LOCATION_FIELD(location);
+
+    return newnode;
+}
+
+static RangeGraphTable* _copyRangeGraphTable(const RangeGraphTable *from)
+{
+    RangeGraphTable *newnode = makeNode(RangeGraphTable);
+
+    COPY_NODE_FIELD(graph_name);
+    COPY_NODE_FIELD(graph_pattern);
+    COPY_NODE_FIELD(columns);
+    COPY_NODE_FIELD(alias);
+    COPY_LOCATION_FIELD(location);
+
+    return newnode;
+}
+
+static CreatePropGraphStmt* _copyCreatePropGraphStmt(const CreatePropGraphStmt *from)
+{
+    CreatePropGraphStmt *newnode = makeNode(CreatePropGraphStmt);
+
+    COPY_NODE_FIELD(pgname);
+    COPY_NODE_FIELD(vertex_tables);
+    COPY_NODE_FIELD(edge_tables);
+
+    return newnode;
+}
+
+static PropGraphVertex* _copyPropGraphVertex(const PropGraphVertex *from)
+{
+    PropGraphVertex *newnode = makeNode(PropGraphVertex);
+
+    COPY_NODE_FIELD(vtable);
+    COPY_NODE_FIELD(vkey);
+    COPY_NODE_FIELD(labels);
+    COPY_LOCATION_FIELD(location);
+
+    return newnode;
+}
+
+static PropGraphEdge* _copyPropGraphEdge(const PropGraphEdge *from)
+{
+    PropGraphEdge *newnode = makeNode(PropGraphEdge);
+
+    COPY_NODE_FIELD(etable);
+    COPY_NODE_FIELD(ekey);
+    COPY_NODE_FIELD(esrckey);
+    COPY_STRING_FIELD(esrcvertex);
+    COPY_NODE_FIELD(esrcvertexcols);
+    COPY_NODE_FIELD(edestkey);
+    COPY_STRING_FIELD(edestvertex);
+    COPY_NODE_FIELD(edestvertexcols);
+    COPY_NODE_FIELD(labels);
+    COPY_LOCATION_FIELD(location);
+
+    return newnode;
+}
+
+static PropGraphProperties* _copyPropGraphProperties(const PropGraphProperties *from)
+{
+    PropGraphProperties *newnode = makeNode(PropGraphProperties);
+
+    COPY_NODE_FIELD(properties);
+    COPY_SCALAR_FIELD(all);
+    COPY_LOCATION_FIELD(location);
+
+    return newnode;
+}
+
+static PropGraphLabelAndProperties* _copyPropGraphLabelAndProperties(const PropGraphLabelAndProperties *from)
+{
+    PropGraphLabelAndProperties *newnode = makeNode(PropGraphLabelAndProperties);
+
+    COPY_STRING_FIELD(label);
+    COPY_NODE_FIELD(properties);
+    COPY_LOCATION_FIELD(location);
+
+    return newnode;
+}
+
+static GgcProviderIdentity* _copyGgcProviderIdentity(const GgcProviderIdentity *from)
+{
+    GgcProviderIdentity *newnode = makeNode(GgcProviderIdentity);
+
+    COPY_SCALAR_FIELD(struct_size);
+    COPY_SCALAR_FIELD(abi_version);
+    COPY_SCALAR_FIELD(owner_extension_oid);
+    COPY_SCALAR_FIELD(kind);
+    COPY_STRING_FIELD(name);
+
+    return newnode;
+}
+
+static GgcVariable* _copyGgcVariable(const GgcVariable *from)
+{
+    GgcVariable *newnode = makeNode(GgcVariable);
+
+    COPY_SCALAR_FIELD(variable_id);
+    COPY_SCALAR_FIELD(entity_kind);
+    COPY_SCALAR_FIELD(relation_oid);
+    COPY_SCALAR_FIELD(element_oid);
+    COPY_SCALAR_FIELD(fallback_rti);
+    COPY_SCALAR_FIELD(identity_attnum);
+    COPY_SCALAR_FIELD(source_attnum);
+    COPY_SCALAR_FIELD(destination_attnum);
+    COPY_NODE_FIELD(identity_attnums);
+    COPY_NODE_FIELD(source_attnums);
+    COPY_NODE_FIELD(destination_attnums);
+    COPY_SCALAR_FIELD(key_type);
+    COPY_SCALAR_FIELD(key_opfamily);
+    COPY_SCALAR_FIELD(key_collation);
+    COPY_SCALAR_FIELD(user_visible);
+
+    return newnode;
+}
+
+static GgcQual* _copyGgcQual(const GgcQual *from)
+{
+    GgcQual *newnode = makeNode(GgcQual);
+
+    COPY_NODE_FIELD(expression);
+    COPY_BITMAPSET_FIELD(required_variables);
+    COPY_SCALAR_FIELD(security_level);
+    COPY_SCALAR_FIELD(is_security_qual);
+
+    return newnode;
+}
+
+static GgcPathConstraint* _copyGgcPathConstraint(const GgcPathConstraint *from)
+{
+    GgcPathConstraint *newnode = makeNode(GgcPathConstraint);
+
+    COPY_SCALAR_FIELD(constraint_id);
+    COPY_SCALAR_FIELD(mode);
+    COPY_SCALAR_FIELD(scope_kind);
+    COPY_BITMAPSET_FIELD(edge_variables);
+    COPY_BITMAPSET_FIELD(vertex_variables);
+    COPY_SCALAR_FIELD(first_vertex);
+    COPY_SCALAR_FIELD(last_vertex);
+
+    return newnode;
+}
+
+static GgcFixedHop* _copyGgcFixedHop(const GgcFixedHop *from)
+{
+    GgcFixedHop *newnode = makeNode(GgcFixedHop);
+
+    COPY_SCALAR_FIELD(stage_id);
+    COPY_SCALAR_FIELD(input_variable);
+    COPY_SCALAR_FIELD(edge_variable);
+    COPY_SCALAR_FIELD(output_variable);
+    COPY_SCALAR_FIELD(direction);
+    COPY_BITMAPSET_FIELD(required_variables);
+    COPY_NODE_FIELD(quals);
+    COPY_NODE_FIELD(constraint_ids);
+
+    return newnode;
+}
+
+static GgcOutput* _copyGgcOutput(const GgcOutput *from)
+{
+    GgcOutput *newnode = makeNode(GgcOutput);
+
+    COPY_SCALAR_FIELD(result_attnum);
+    COPY_NODE_FIELD(fallback_expression);
+    COPY_SCALAR_FIELD(result_type);
+    COPY_SCALAR_FIELD(result_typmod);
+    COPY_SCALAR_FIELD(result_collation);
+    COPY_BITMAPSET_FIELD(required_variables);
+
+    return newnode;
+}
+
+static GgcFixedProgram* _copyGgcFixedProgram(const GgcFixedProgram *from)
+{
+    GgcFixedProgram *newnode = makeNode(GgcFixedProgram);
+
+    COPY_SCALAR_FIELD(semantic_version);
+    COPY_SCALAR_FIELD(frontend_kind);
+    COPY_NODE_FIELD(frontend_provider);
+    COPY_NODE_FIELD(catalog_provider);
+    COPY_NODE_FIELD(result_provider);
+    COPY_SCALAR_FIELD(graph_oid);
+    COPY_SCALAR_FIELD(graph_rti);
+    COPY_NODE_FIELD(variables);
+    COPY_NODE_FIELD(hops);
+    COPY_NODE_FIELD(path_constraints);
+    COPY_NODE_FIELD(stage_order);
+    COPY_NODE_FIELD(outputs);
+    COPY_BITMAPSET_FIELD(required_outer);
+    COPY_SCALAR_FIELD(native_access);
+    COPY_SCALAR_FIELD(semantic_fingerprint);
+    COPY_SCALAR_FIELD(catalog_generation);
 
     return newnode;
 }
@@ -4088,6 +4362,8 @@ static RangeTblEntry* _copyRangeTblEntry(const RangeTblEntry* from)
     COPY_SCALAR_FIELD(pulled_from_subquery);
     COPY_NODE_FIELD(partitionOidList);
     COPY_NODE_FIELD(subpartitionOidList);
+    COPY_NODE_FIELD(graph_pattern);
+    COPY_NODE_FIELD(graph_table_columns);
 
     return newnode;
 }
@@ -5300,6 +5576,8 @@ static Query* _copyQuery(const Query* from)
     if (t_thrd.proc->workingVersionNum >= SELECT_STMT_HAS_ROTATE) {
         COPY_SCALAR_FIELD(has_rotate);
     }
+    COPY_NODE_FIELD(graph_program);
+    COPY_SCALAR_FIELD(graph_program_disabled);
 
     newnode->rightRefState = CopyRightRefState(from->rightRefState);
 
@@ -8399,6 +8677,60 @@ void* copyObject(const void* from)
             break;
         case T_TidRangeScan:
             retval = _copyTidRangeScan((TidRangeScan*)from);
+            break;
+        case T_GraphExpand:
+            retval = _copyGraphExpand((GraphExpand*)from);
+            break;
+        case T_GraphLabelRef:
+            retval = _copyGraphLabelRef((GraphLabelRef*)from);
+            break;
+        case T_GraphPropertyRef:
+            retval = _copyGraphPropertyRef((GraphPropertyRef*)from);
+            break;
+        case T_GraphPattern:
+            retval = _copyGraphPattern((GraphPattern*)from);
+            break;
+        case T_GraphElementPattern:
+            retval = _copyGraphElementPattern((GraphElementPattern*)from);
+            break;
+        case T_RangeGraphTable:
+            retval = _copyRangeGraphTable((RangeGraphTable*)from);
+            break;
+        case T_CreatePropGraphStmt:
+            retval = _copyCreatePropGraphStmt((CreatePropGraphStmt*)from);
+            break;
+        case T_PropGraphVertex:
+            retval = _copyPropGraphVertex((PropGraphVertex*)from);
+            break;
+        case T_PropGraphEdge:
+            retval = _copyPropGraphEdge((PropGraphEdge*)from);
+            break;
+        case T_PropGraphLabelAndProperties:
+            retval = _copyPropGraphLabelAndProperties((PropGraphLabelAndProperties*)from);
+            break;
+        case T_PropGraphProperties:
+            retval = _copyPropGraphProperties((PropGraphProperties*)from);
+            break;
+        case T_GgcProviderIdentity:
+            retval = _copyGgcProviderIdentity((GgcProviderIdentity*)from);
+            break;
+        case T_GgcVariable:
+            retval = _copyGgcVariable((GgcVariable*)from);
+            break;
+        case T_GgcQual:
+            retval = _copyGgcQual((GgcQual*)from);
+            break;
+        case T_GgcPathConstraint:
+            retval = _copyGgcPathConstraint((GgcPathConstraint*)from);
+            break;
+        case T_GgcFixedHop:
+            retval = _copyGgcFixedHop((GgcFixedHop*)from);
+            break;
+        case T_GgcOutput:
+            retval = _copyGgcOutput((GgcOutput*)from);
+            break;
+        case T_GgcFixedProgram:
+            retval = _copyGgcFixedProgram((GgcFixedProgram*)from);
             break;
         case T_SubqueryScan:
             retval = _copySubqueryScan((SubqueryScan*)from);

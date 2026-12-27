@@ -29,6 +29,8 @@
 #include "knl/knl_variable.h"
 
 #include "catalog/pg_type.h"
+#include "graph/graph_compat.h"
+#include "nodes/graphnodes.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "parser/parse_hint.h"
@@ -1083,12 +1085,168 @@ static bool is_subquery_partial_push(PlannerInfo* root, RangeTblEntry* rte)
  * rte is the RangeTblEntry referenced by jtnode.  Remaining parameters are
  * as for pull_up_subqueries_recurse.
  */
+typedef struct graph_program_var_context {
+    List *variables;
+    Bitmapset *required;
+    bool valid;
+} graph_program_var_context;
+
+static GgcVariable *find_graph_variable(List *variables, int variable_id)
+{
+    foreach_node(GgcVariable, variable, variables) {
+        if (variable->variable_id == variable_id) {
+            return variable;
+        }
+    }
+    return NULL;
+}
+
+static bool graph_program_var_walker(Node *node, void *ctx)
+{
+    graph_program_var_context *context = (graph_program_var_context *) ctx;
+
+    if (node == NULL) {
+        return false;
+    }
+    if (IsA(node, Var)) {
+        Var *var = (Var *) node;
+        GgcVariable *mapped = NULL;
+
+        if (var->varlevelsup != 0) {
+            return false;
+        }
+        foreach_node(GgcVariable, variable, context->variables) {
+            if (variable->fallback_rti == var->varno) {
+                mapped = variable;
+                break;
+            }
+        }
+        if (!mapped) {
+            context->valid = false;
+            return true;
+        }
+        context->required = bms_add_member(context->required, mapped->variable_id);
+        return false;
+    }
+    return expression_tree_walker(node, (bool (*)()) graph_program_var_walker, ctx);
+}
+
+static bool graph_program_expression_valid(Node *expression, List *variables, Bitmapset *claimed)
+{
+    graph_program_var_context context;
+    context.variables = variables;
+    context.required = NULL;
+    context.valid = true;
+
+    (void) graph_program_var_walker(expression, &context);
+    return context.valid && bms_equal(context.required, claimed);
+}
+
+static bool graph_program_mapping_valid(GgcFixedProgram *program, List *rtable)
+{
+    Bitmapset *variable_ids = NULL;
+
+    if (!program || program->semantic_version != GGC_GRAPH_SEMANTIC_VERSION ||
+        program->variables == NIL || program->hops == NIL || program->outputs == NIL) {
+        return false;
+    }
+    foreach_node(GgcVariable, variable, program->variables) {
+        RangeTblEntry *rte;
+
+        if (variable->variable_id <= 0 ||
+            bms_is_member(variable->variable_id, variable_ids) ||
+            variable->fallback_rti <= 0 ||
+            variable->fallback_rti > list_length(rtable) ||
+            (variable->identity_attnum <= 0 && variable->identity_attnums == NIL)) {
+            return false;
+        }
+        variable_ids = bms_add_member(variable_ids, variable->variable_id);
+        rte = rt_fetch(variable->fallback_rti, rtable);
+        if (!((rte->rtekind == RTE_RELATION && rte->relid == variable->relation_oid) ||
+              (program->native_access && rte->rtekind == RTE_SUBQUERY))) {
+            return false;
+        }
+        if (variable->entity_kind == GGC_EDGE &&
+            ((variable->source_attnum <= 0 && variable->source_attnums == NIL) ||
+             (variable->destination_attnum <= 0 && variable->destination_attnums == NIL))) {
+            return false;
+        }
+    }
+    foreach_node(GgcFixedHop, hop, program->hops) {
+        GgcVariable *input = find_graph_variable(program->variables, hop->input_variable);
+        GgcVariable *edge = find_graph_variable(program->variables, hop->edge_variable);
+        GgcVariable *output = find_graph_variable(program->variables, hop->output_variable);
+
+        if (!input || !edge || !output || input->entity_kind != GGC_VERTEX ||
+            edge->entity_kind != GGC_EDGE || output->entity_kind != GGC_VERTEX ||
+            (hop->direction != GGC_OUT && hop->direction != GGC_IN &&
+             hop->direction != GGC_UNDIRECTED)) {
+            return false;
+        }
+        foreach_node(GgcQual, qual, hop->quals) {
+            if (!graph_program_expression_valid((Node *) qual->expression,
+                                                program->variables,
+                                                qual->required_variables)) {
+                return false;
+            }
+        }
+    }
+    foreach_node(GgcOutput, output, program->outputs) {
+        if (output->result_attnum <= 0 || !output->fallback_expression ||
+            !graph_program_expression_valid((Node *) output->fallback_expression,
+                                            program->variables,
+                                            output->required_variables)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void offset_graph_program(GgcFixedProgram *program, int rtoffset)
+{
+    if (program->graph_rti > 0) {
+        program->graph_rti += rtoffset;
+    }
+    foreach_node(GgcVariable, variable, program->variables) {
+        variable->fallback_rti += rtoffset;
+    }
+    foreach_node(GgcFixedHop, hop, program->hops) {
+        foreach_node(GgcQual, qual, hop->quals) {
+            OffsetVarNodes((Node *) qual->expression, rtoffset, 0);
+        }
+    }
+    foreach_node(GgcOutput, output, program->outputs) {
+        OffsetVarNodes((Node *) output->fallback_expression, rtoffset, 0);
+    }
+}
+
+static void merge_pulled_graph_program(Query *parent, GgcFixedProgram *program,
+                                       bool rejected, List *rtable)
+{
+    if (rejected || (program && (parent->graph_program_disabled ||
+                                 parent->graph_program != NULL))) {
+        parent->graph_program = NULL;
+        parent->graph_program_disabled = true;
+        return;
+    }
+    if (program) {
+        if (!graph_program_mapping_valid(program, rtable)) {
+            parent->graph_program = NULL;
+            parent->graph_program_disabled = true;
+        } else {
+            parent->graph_program = program;
+        }
+    }
+}
+
 static Node* pull_up_simple_subquery(PlannerInfo* root, Node* jtnode, RangeTblEntry* rte, JoinExpr* lowest_outer_join,
     JoinExpr *lowest_nulling_outer_join, AppendRelInfo* containing_appendrel)
 {
     Query* parse = root->parse;
     int varno = ((RangeTblRef*)jtnode)->rtindex;
     Query* subquery = NULL;
+    GgcFixedProgram* pulled_graph_program = NULL;
+    bool rejected_graph_program = false;
     PlannerInfo* subroot = NULL;
     int rtoffset;
     pullup_replace_vars_context rvcontext;
@@ -1220,9 +1378,22 @@ static Node* pull_up_simple_subquery(PlannerInfo* root, Node* jtnode, RangeTblEn
      * to upper query's.  We have to fix the subquery's append_rel_list as
      * well.
      */
+    if (subquery->graph_program_disabled) {
+        rejected_graph_program = true;
+    } else if (subquery->graph_program) {
+        if (graph_program_mapping_valid(subquery->graph_program, subquery->rtable)) {
+            pulled_graph_program = subquery->graph_program;
+        } else {
+            rejected_graph_program = true;
+        }
+    }
+
     rtoffset = list_length(parse->rtable);
     OffsetVarNodes((Node*)subquery, rtoffset, 0);
     OffsetVarNodes((Node*)subroot->append_rel_list, rtoffset, 0);
+    if (pulled_graph_program) {
+        offset_graph_program(pulled_graph_program, rtoffset);
+    }
 
     if (subquery->hintState) {
         /* pull up hint */
@@ -1359,6 +1530,7 @@ static Node* pull_up_simple_subquery(PlannerInfo* root, Node* jtnode, RangeTblEn
                 case RTE_FUNCTION:
                 case RTE_VALUES:
                 case RTE_TABLEFUNC:
+                case RTE_GRAPH_TABLE:
                     child_rte->lateral = true;
                     break;
                 case RTE_RELATION:
@@ -1387,6 +1559,7 @@ static Node* pull_up_simple_subquery(PlannerInfo* root, Node* jtnode, RangeTblEn
      * code on the subquery ones too.)
      */
     parse->rtable = list_concat(parse->rtable, subquery->rtable);
+    merge_pulled_graph_program(parse, pulled_graph_program, rejected_graph_program, parse->rtable);
 
     /* Subquery can be pull, so set flag to true. */
     rte->subquery_pull_up = true;
@@ -1481,6 +1654,10 @@ static Node* pull_up_simple_union_all(PlannerInfo* root, Node* jtnode, RangeTblE
 
     if (subquery->setOperations == NULL) {
         elog(ERROR, "subquery's setOperations tree should not be NULL in pull_up_simple_union_all");
+    }
+
+    if (subquery->graph_program_disabled || subquery->graph_program) {
+        merge_pulled_graph_program(root->parse, NULL, true, root->parse->rtable);
     }
 
     if (IS_STREAM_PLAN) {

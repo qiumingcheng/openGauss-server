@@ -295,6 +295,16 @@ bool plan_tree_walker(Node* node, MethodWalker walker, void* context)
             if (p2walker((Node*)((ExtensiblePlan*)node)->extensible_exprs, context))
                 return true;
             break;
+        case T_GraphExpand:
+            if (walk_scan_node_fields((Scan*)node, walker, context))
+                return true;
+            if (p2walker((Node*)((GraphExpand*)node)->graph_plans, context))
+                return true;
+            if (p2walker((Node*)((GraphExpand*)node)->graph_exprs, context))
+                return true;
+            if (p2walker((Node*)((GraphExpand*)node)->graph_param_exprs, context))
+                return true;
+            break;
 #ifdef USE_SPQ
         case T_SpqIndexScan:
 #endif

@@ -66,6 +66,7 @@
 #include "utils/syscache.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
+#include "nodes/graphnodes.h"
 
 THR_LOCAL bool skip_read_extern_fields = false;
 
@@ -1759,6 +1760,14 @@ static Query* _readQuery(void)
     IF_EXIST(has_rotate)
     {
         READ_BOOL_FIELD(has_rotate);
+    }
+    IF_EXIST(graph_program)
+    {
+        READ_NODE_FIELD(graph_program);
+    }
+    IF_EXIST(graph_program_disabled)
+    {
+        READ_BOOL_FIELD(graph_program_disabled);
     }
 
     READ_DONE();
@@ -3565,6 +3574,12 @@ static RangeTblEntry* _readRangeTblEntry(void)
                 READ_NODE_FIELD(tablefunc);
             }
             break;
+        case RTE_GRAPH_TABLE:
+            READ_OID_FIELD(relid);
+            READ_CHAR_FIELD(relkind);
+            READ_NODE_FIELD(graph_pattern);
+            READ_NODE_FIELD(graph_table_columns);
+            break;
         case RTE_VALUES:
             READ_NODE_FIELD(values_lists);
             READ_NODE_FIELD(values_collations);
@@ -4173,6 +4188,198 @@ static TidRangeScan* _readTidRangeScan(TidRangeScan* local_node)
 
     _readScan(&local_node->scan);
     READ_NODE_FIELD(tidrangequals);
+
+    READ_DONE();
+}
+
+static GraphExpand* _readGraphExpand(GraphExpand* local_node)
+{
+    READ_LOCALS_NULL(GraphExpand);
+    READ_TEMP_LOCALS();
+
+    _readScan(&local_node->scan);
+    READ_UINT_FIELD(flags);
+    READ_INT_FIELD(kind);
+    READ_OID_FIELD(graph_oid);
+    READ_INT_FIELD(hop_count);
+    READ_INT_FIELD(meet_position);
+    READ_BOOL_FIELD(key_only_meet);
+    READ_BOOL_FIELD(distinct_endpoints);
+    READ_BOOL_FIELD(fixed_point_stop);
+    READ_NODE_FIELD(graph_plans);
+    READ_NODE_FIELD(graph_exprs);
+    READ_NODE_FIELD(graph_private);
+    READ_NODE_FIELD(graph_scan_tlist);
+    READ_BITMAPSET_FIELD(graph_relids);
+    READ_BITMAPSET_FIELD(graph_params);
+    READ_NODE_FIELD(graph_param_ids);
+    READ_NODE_FIELD(graph_param_exprs);
+
+    READ_DONE();
+}
+
+static GraphLabelRef* _readGraphLabelRef(void)
+{
+    READ_LOCALS(GraphLabelRef);
+
+    READ_OID_FIELD(labelid);
+    READ_LOCATION_FIELD(location);
+
+    READ_DONE();
+}
+
+static GraphPropertyRef* _readGraphPropertyRef(void)
+{
+    READ_LOCALS(GraphPropertyRef);
+
+    READ_STRING_FIELD(elvarname);
+    READ_OID_FIELD(propid);
+    READ_OID_FIELD(typeId);
+    READ_INT_FIELD(typmod);
+    READ_OID_FIELD(collation);
+    READ_LOCATION_FIELD(location);
+
+    READ_DONE();
+}
+
+static GraphPattern* _readGraphPattern(void)
+{
+    READ_LOCALS(GraphPattern);
+
+    READ_NODE_FIELD(path_pattern_list);
+    READ_NODE_FIELD(whereClause);
+
+    READ_DONE();
+}
+
+static GraphElementPattern* _readGraphElementPattern(void)
+{
+    READ_LOCALS(GraphElementPattern);
+
+    READ_ENUM_FIELD(kind, GraphElementPatternKind);
+    READ_STRING_FIELD(variable);
+    READ_NODE_FIELD(labelexpr);
+    READ_NODE_FIELD(subexpr);
+    READ_NODE_FIELD(whereClause);
+    READ_NODE_FIELD(quantifier);
+    READ_LOCATION_FIELD(location);
+
+    READ_DONE();
+}
+
+static GgcProviderIdentity* _readGgcProviderIdentity(void)
+{
+    READ_LOCALS(GgcProviderIdentity);
+
+    READ_UINT_FIELD(struct_size);
+    READ_UINT_FIELD(abi_version);
+    READ_OID_FIELD(owner_extension_oid);
+    READ_UINT_FIELD(kind);
+    READ_STRING_FIELD(name);
+
+    READ_DONE();
+}
+
+static GgcVariable* _readGgcVariable(void)
+{
+    READ_LOCALS(GgcVariable);
+
+    READ_INT_FIELD(variable_id);
+    READ_ENUM_FIELD(entity_kind, GgcEntityKind);
+    READ_OID_FIELD(relation_oid);
+    READ_OID_FIELD(element_oid);
+    READ_UINT_FIELD(fallback_rti);
+    READ_INT_FIELD(identity_attnum);
+    READ_INT_FIELD(source_attnum);
+    READ_INT_FIELD(destination_attnum);
+    READ_NODE_FIELD(identity_attnums);
+    READ_NODE_FIELD(source_attnums);
+    READ_NODE_FIELD(destination_attnums);
+    READ_OID_FIELD(key_type);
+    READ_OID_FIELD(key_opfamily);
+    READ_OID_FIELD(key_collation);
+    READ_BOOL_FIELD(user_visible);
+
+    READ_DONE();
+}
+
+static GgcQual* _readGgcQual(void)
+{
+    READ_LOCALS(GgcQual);
+
+    READ_NODE_FIELD(expression);
+    READ_BITMAPSET_FIELD(required_variables);
+    READ_UINT_FIELD(security_level);
+    READ_BOOL_FIELD(is_security_qual);
+
+    READ_DONE();
+}
+
+static GgcPathConstraint* _readGgcPathConstraint(void)
+{
+    READ_LOCALS(GgcPathConstraint);
+
+    READ_INT_FIELD(constraint_id);
+    READ_ENUM_FIELD(mode, GgcPathMode);
+    READ_ENUM_FIELD(scope_kind, GgcScopeKind);
+    READ_BITMAPSET_FIELD(edge_variables);
+    READ_BITMAPSET_FIELD(vertex_variables);
+    READ_INT_FIELD(first_vertex);
+    READ_INT_FIELD(last_vertex);
+
+    READ_DONE();
+}
+
+static GgcFixedHop* _readGgcFixedHop(void)
+{
+    READ_LOCALS(GgcFixedHop);
+
+    READ_INT_FIELD(stage_id);
+    READ_INT_FIELD(input_variable);
+    READ_INT_FIELD(edge_variable);
+    READ_INT_FIELD(output_variable);
+    READ_ENUM_FIELD(direction, GgcDirection);
+    READ_BITMAPSET_FIELD(required_variables);
+    READ_NODE_FIELD(quals);
+    READ_NODE_FIELD(constraint_ids);
+
+    READ_DONE();
+}
+
+static GgcOutput* _readGgcOutput(void)
+{
+    READ_LOCALS(GgcOutput);
+
+    READ_INT_FIELD(result_attnum);
+    READ_NODE_FIELD(fallback_expression);
+    READ_OID_FIELD(result_type);
+    READ_INT_FIELD(result_typmod);
+    READ_OID_FIELD(result_collation);
+    READ_BITMAPSET_FIELD(required_variables);
+
+    READ_DONE();
+}
+
+static GgcFixedProgram* _readGgcFixedProgram(void)
+{
+    READ_LOCALS(GgcFixedProgram);
+
+    READ_UINT_FIELD(semantic_version);
+    READ_UINT_FIELD(frontend_kind);
+    READ_NODE_FIELD(frontend_provider);
+    READ_NODE_FIELD(catalog_provider);
+    READ_NODE_FIELD(result_provider);
+    READ_OID_FIELD(graph_oid);
+    READ_UINT_FIELD(graph_rti);
+    READ_NODE_FIELD(variables);
+    READ_NODE_FIELD(hops);
+    READ_NODE_FIELD(path_constraints);
+    READ_NODE_FIELD(stage_order);
+    READ_NODE_FIELD(outputs);
+    READ_BITMAPSET_FIELD(required_outer);
+    READ_BOOL_FIELD(native_access);
+    READ_UINT64_FIELD(semantic_fingerprint);
+    READ_UINT64_FIELD(catalog_generation);
 
     READ_DONE();
 }
@@ -5208,6 +5415,12 @@ static PlannedStmt* _readPlannedStmt(void)
     READ_BOOL_FIELD(is_stream_plan);
     IF_EXIST(cause_type) {
         READ_UINT_FIELD(cause_type);
+    }
+    IF_EXIST(graph_route_hint) {
+        READ_INT_FIELD(graph_route_hint);
+    }
+    IF_EXIST(graph_route_index) {
+        READ_OID_FIELD(graph_route_index);
     }
 #ifdef USE_SPQ
     IF_EXIST(spq_session_id) {
@@ -7410,6 +7623,30 @@ Node* parseNodeString(void)
         return_value = _readTidScan(NULL);
     } else if (MATCH("TIDRANGESCAN", 12)) {
         return_value = _readTidRangeScan(NULL);
+    } else if (MATCH("GRAPHEXPAND", 11)) {
+        return_value = _readGraphExpand(NULL);
+    } else if (MATCH("GRAPHLABELREF", 13)) {
+        return_value = _readGraphLabelRef();
+    } else if (MATCH("GRAPHPROPERTYREF", 16)) {
+        return_value = _readGraphPropertyRef();
+    } else if (MATCH("GRAPHPATTERN", 12)) {
+        return_value = _readGraphPattern();
+    } else if (MATCH("GRAPHELEMENTPATTERN", 19)) {
+        return_value = _readGraphElementPattern();
+    } else if (MATCH("GGCPROVIDERIDENTITY", 19)) {
+        return_value = _readGgcProviderIdentity();
+    } else if (MATCH("GGCVARIABLE", 11)) {
+        return_value = _readGgcVariable();
+    } else if (MATCH("GGCQUAL", 7)) {
+        return_value = _readGgcQual();
+    } else if (MATCH("GGCPATHCONSTRAINT", 17)) {
+        return_value = _readGgcPathConstraint();
+    } else if (MATCH("GGCFIXEDHOP", 11)) {
+        return_value = _readGgcFixedHop();
+    } else if (MATCH("GGCOUTPUT", 9)) {
+        return_value = _readGgcOutput();
+    } else if (MATCH("GGCFIXEDPROGRAM", 15)) {
+        return_value = _readGgcFixedProgram();
     } else if (MATCH("ERRORCACHEENTRY", 15)) {
         return_value = _readErrorCacheEntry(NULL);
     } else if (MATCH("ROWTOVEC", 8)) {

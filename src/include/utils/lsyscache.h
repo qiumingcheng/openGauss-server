@@ -317,4 +317,7 @@ extern Oid SearchSubTypeByType(Form_pg_type type_struct, int32 *typmod);
 
 #define TypeIsToastable(typid) (get_typstorage(typid) != 'p')
 
+extern char *get_propgraph_label_name(Oid labeloid);
+extern char *get_propgraph_property_name(Oid propoid);
+
 #endif /* LSYSCACHE_H */
