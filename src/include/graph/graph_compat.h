@@ -646,6 +646,24 @@ graph_index_getnext_slot(IndexScanDesc scan, ScanDirection dir, TupleTableSlot *
     }
 }
 
+static inline bool
+graph_table_scan_getnextslot(TableScanDesc scan, ScanDirection dir, TupleTableSlot *slot)
+{
+    Tuple tuple = tableam_scan_getnexttuple(scan, dir);
+    if (tuple == NULL) {
+        ExecClearTuple(slot);
+        return false;
+    }
+    if (RelationIsUstoreFormat(scan->rs_rd)) {
+        slot->tts_tam_ops = TableAmUstore;
+        UHeapSlotStoreUHeapTuple((UHeapTuple) tuple, slot, false, false);
+    } else {
+        slot->tts_tam_ops = TableAmHeap;
+        heap_slot_store_heap_tuple((HeapTuple) tuple, slot, scan->rs_cbuf, false, false);
+    }
+    return true;
+}
+
 /*
  * Index-only visibility test:
  * - On Ustore + UBTree (RCR & PCR): MVCC visibility is ALREADY enforced at the

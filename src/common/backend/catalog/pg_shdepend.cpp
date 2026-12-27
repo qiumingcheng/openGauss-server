@@ -33,7 +33,9 @@
 #include "catalog/pg_extension.h"
 #include "catalog/pg_foreign_data_wrapper.h"
 #include "catalog/pg_foreign_server.h"
+#include "catalog/pg_graph_statistic.h"
 #include "catalog/pg_language.h"
+#include "graph/graph_stats.h"
 #include "catalog/pg_largeobject.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_operator.h"
@@ -1406,6 +1408,10 @@ void shdepReassignOwned(List* roleids, Oid newrole)
                     
                 case ExtensionRelationId:
                     AlterExtensionOwner_oid(sdepForm->objid, newrole);
+                    break;
+
+                case GraphStatisticRelationId:
+                    ReassignGraphStatisticsOwner(sdepForm->objid, newrole);
                     break;
 
                 case TSDictionaryRelationId:

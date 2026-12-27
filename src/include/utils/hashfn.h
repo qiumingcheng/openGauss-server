@@ -26,7 +26,7 @@ extern uint64 hash_bytes_extended(const unsigned char *k,
 extern uint32 hash_bytes_uint32(uint32 k);
 extern uint64 hash_bytes_uint32_extended(uint32 k, uint64 seed);
 
-#ifndef FRONTEND
+#if !defined(FRONTEND) && !defined(HASH_H)
 static inline Datum hash_any(const unsigned char *k, int keylen)
 {
     return UInt32GetDatum(hash_bytes(k, keylen));

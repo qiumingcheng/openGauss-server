@@ -27,6 +27,7 @@
 
 #include "access/hash.h"
 #include "access/xact.h"
+#include "catalog/pg_graph_statistic.h"
 #include "catalog/pgxc_node.h"
 #include "commands/prepare.h"
 #include "optimizer/nodegroups.h"
@@ -41,7 +42,9 @@
 bool GlobalPlanCache::MsgCheck(const SharedInvalidationMessage *msg)
 {
     if (msg->id >= 0) {
-        if (msg->cc.id == PROCOID || msg->cc.id == NAMESPACEOID || msg->cc.id == OPEROID || msg->cc.id == AMOPOPID) {
+        if (msg->cc.id == PROCOID || msg->cc.id == GRAPHSTATISTICOID ||
+            msg->cc.id == AUTHOID || msg->cc.id == AUTHMEMROLEMEM ||
+            msg->cc.id == NAMESPACEOID || msg->cc.id == OPEROID || msg->cc.id == AMOPOPID) {
             return true;
         }
     } else if (msg->id == SHAREDINVALRELCACHE_ID || msg->id == SHAREDINVALPARTCACHE_ID) {
@@ -63,8 +66,10 @@ bool GlobalPlanCache::NeedDropEntryByLocalMsg(CachedPlanSource* plansource, int 
         if (msg->id >= 0) {
 
             if (msg->cc.dbId == database_id || msg->cc.dbId == InvalidOid) {
-                if (msg->cc.id == PROCOID) {
+                if (msg->cc.id == PROCOID || msg->cc.id == GRAPHSTATISTICOID) {
                     CheckInvalItemDependency(plansource, msg->cc.id, msg->cc.hashValue);
+                } else if (msg->cc.id == AUTHOID || msg->cc.id == AUTHMEMROLEMEM) {
+                    CheckRelDependency(plansource, GraphStatisticRelationId);
                 } else if (msg->cc.id == NAMESPACEOID || msg->cc.id == OPEROID || msg->cc.id == AMOPOPID) {
                     ResetPlanCache(plansource);
                 }

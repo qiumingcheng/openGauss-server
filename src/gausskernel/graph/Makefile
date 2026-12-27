@@ -17,7 +17,6 @@ ifneq "$(MAKECMDGOALS)" "clean"
 endif
 
 OBJS = nodeGraphExpand.o \
-       graph_builtin_stubs.o \
        graph_provider.o \
        graph_btree_provider.o \
        graph_batch.o \
@@ -28,6 +27,16 @@ OBJS = nodeGraphExpand.o \
        graphpath.o \
        graph_pgq_plan.o \
        graph_pgq.o \
-       graphstats_p3.o
+       graphstats.o \
+       graph_stats_feedback.o \
+       graph_stats_store.o \
+       graph_stats_collect.o \
+       graph_stats_path_collect.o \
+       graph_traverse.o \
+       graph_bidirectional.o \
+       graph_weighted.o \
+       graph_traverse_store.o \
+       graph_path_cost.o \
+       graph_paths.o
 
 include $(top_srcdir)/src/gausskernel/common.mk

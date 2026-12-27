@@ -30,6 +30,7 @@
 #include "commands/prepare.h"
 #include "graph/nodeGraphExpand.h"
 #include "graph/graph_pgq.h"
+#include "graph/graph_traverse.h"
 #include "executor/node/nodeModifyTable.h"
 #include "executor/exec/execStream.h"
 #include "executor/hashjoin.h"
@@ -2894,6 +2895,17 @@ static void ExplainNode(
             if (es->verbose)
                 show_expression(
                     ((FunctionScan*)plan)->funcexpr, "Function Call", planstate, ancestors, es->verbose, es);
+            {
+                FunctionScanState* fs = (FunctionScanState*)planstate;
+                if (fs != NULL && fs->funcexpr != NULL && IsA(fs->funcexpr, FuncExprState) &&
+                    ((FuncExprState*)fs->funcexpr)->func.fn_addr != NULL) {
+                    GgcExplainGraphPaths(&((FuncExprState*)fs->funcexpr)->func, es);
+                } else if (IsA(((FunctionScan*)plan)->funcexpr, FuncExpr)) {
+                    FmgrInfo finfo;
+                    fmgr_info(((FuncExpr*)((FunctionScan*)plan)->funcexpr)->funcid, &finfo);
+                    GgcExplainGraphPaths(&finfo, es);
+                }
+            }
             show_scan_qual(plan->qual, "Filter", planstate, ancestors, es);
             if (plan->qual)
                 show_instrumentation_count("Rows Removed by Filter", 1, planstate, es);

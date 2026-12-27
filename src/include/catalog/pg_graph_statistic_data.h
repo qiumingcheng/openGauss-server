@@ -16,6 +16,7 @@
 #define GraphStatisticDataRelationId 9236
 #define GraphStatisticDataRelation_Rowtype_Id 9237
 
+#define int8 int64
 CATALOG(pg_graph_statistic_data,9236) BKI_WITHOUT_OIDS BKI_ROWTYPE_OID(9237) BKI_SCHEMA_MACRO
 {
     Oid gstdstatid;
@@ -29,6 +30,7 @@ CATALOG(pg_graph_statistic_data,9236) BKI_WITHOUT_OIDS BKI_ROWTYPE_OID(9237) BKI
     bytea gstdpayload;
 #endif
 } FormData_pg_graph_statistic_data;
+#undef int8
 
 typedef FormData_pg_graph_statistic_data *Form_pg_graph_statistic_data;
 

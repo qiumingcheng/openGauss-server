@@ -53,6 +53,7 @@
 
 #include "access/transam.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_graph_statistic.h"
 #include "commands/prepare.h"
 #include "executor/node/nodeModifyTable.h"
 #include "executor/executor.h"
@@ -153,11 +154,22 @@ bool IsStreamSupport()
  *
  * All we need to do is hook into inval.c's callback lists.
  */
+static void PlanCacheGraphAuthCallback(Datum arg, int cacheid, uint32 hashvalue)
+{
+    (void)arg;
+    (void)cacheid;
+    (void)hashvalue;
+    PlanCacheRelCallback((Datum)0, GraphStatisticRelationId);
+}
+
 void InitPlanCache(void)
 {
     CacheRegisterSessionRelcacheCallback(PlanCacheRelCallback, (Datum)0);
     CacheRegisterSessionPartcacheCallback(PlanCacheRelCallback, (Datum)0);
     CacheRegisterSessionSyscacheCallback(PROCOID, PlanCacheFuncCallback, (Datum)0);
+    CacheRegisterSessionSyscacheCallback(GRAPHSTATISTICOID, PlanCacheFuncCallback, (Datum)0);
+    CacheRegisterSessionSyscacheCallback(AUTHOID, PlanCacheGraphAuthCallback, (Datum)0);
+    CacheRegisterSessionSyscacheCallback(AUTHMEMROLEMEM, PlanCacheGraphAuthCallback, (Datum)0);
     CacheRegisterSessionSyscacheCallback(NAMESPACEOID, PlanCacheSysCallback, (Datum)0);
     CacheRegisterSessionSyscacheCallback(OPEROID, PlanCacheSysCallback, (Datum)0);
     CacheRegisterSessionSyscacheCallback(AMOPOPID, PlanCacheSysCallback, (Datum)0);

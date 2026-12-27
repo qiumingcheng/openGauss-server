@@ -16,6 +16,7 @@
 #define GraphStatisticRelationId 9234
 #define GraphStatisticRelation_Rowtype_Id 9235
 
+#define int8 int64
 CATALOG(pg_graph_statistic,9234) BKI_ROWTYPE_OID(9235) BKI_SCHEMA_MACRO
 {
     Oid gstowner;
@@ -33,6 +34,7 @@ CATALOG(pg_graph_statistic,9234) BKI_ROWTYPE_OID(9235) BKI_SCHEMA_MACRO
     jsonb gstoptions;
 #endif
 } FormData_pg_graph_statistic;
+#undef int8
 
 typedef FormData_pg_graph_statistic *Form_pg_graph_statistic;
 

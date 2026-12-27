@@ -1262,24 +1262,10 @@ RemovePropGraphPropertyById(Oid propoid)
     remove_propgraph_catalog_row(PropgraphPropertyRelationId, PropgraphPropertyObjectIndexId, propoid);
 }
 
+extern void RemoveGraphStatisticsById(Oid stats_oid);
+
 void
 RemoveGraphStatisticById(Oid statoid)
 {
-    Relation datarel = table_open(GraphStatisticDataRelationId, RowExclusiveLock);
-    ScanKeyData key[1];
-    SysScanDesc scan;
-    HeapTuple tup;
-
-    ScanKeyInit(&key[0],
-                Anum_pg_graph_statistic_data_gstdstatid,
-                BTEqualStrategyNumber, F_OIDEQ,
-                ObjectIdGetDatum(statoid));
-    scan = systable_beginscan(datarel, GraphStatisticDataProfileIndexId, true, NULL, 1, key);
-    while (HeapTupleIsValid(tup = systable_getnext(scan))) {
-        simple_heap_delete(datarel, &tup->t_self);
-    }
-    systable_endscan(scan);
-    table_close(datarel, RowExclusiveLock);
-
-    remove_propgraph_catalog_row(GraphStatisticRelationId, GraphStatisticOidIndexId, statoid);
+    RemoveGraphStatisticsById(statoid);
 }
