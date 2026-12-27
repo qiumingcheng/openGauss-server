@@ -40,6 +40,7 @@
 #include "vecexecutor/vecnodecstorescan.h"
 #include "commands/tablespace.h"
 #include "miscadmin.h"
+#include "graph/graph_session_cache.h"
 
 /* Working state needed by btvacuumpage */
 typedef struct {
@@ -384,14 +385,11 @@ Datum ubtgetbitmap(PG_FUNCTION_ARGS)
 }
 
 /*
- * Reuse raw private storage of UBTree scans that ended normally, per worker
- * thread (THR_LOCAL). An active workspace is parented under CurrentMemoryContext
- * so ERROR/reset frees it automatically; ubtendscan reparents an idle workspace
- * to t_thrd.top_mem_cxt only after all pins, keys and graph hints are released.
+ * Reuse raw private storage of UBTree scans that ended normally, per graph
+ * session. An active workspace is parented under CurrentMemoryContext so
+ * ERROR/reset frees it automatically; ubtendscan hands an idle workspace to
+ * the session cache only after all pins, keys and graph hints are released.
  */
-#define UBT_SCAN_WORKSPACE_CACHE_SIZE 4
-static THR_LOCAL BTScanOpaque ubt_scan_workspaces[UBT_SCAN_WORKSPACE_CACHE_SIZE];
-static THR_LOCAL int ubt_num_scan_workspaces = 0;
 
 /*
  *	btbeginscan() -- start a scan on a btree index
@@ -412,12 +410,9 @@ Datum ubtbeginscan(PG_FUNCTION_ARGS)
     /* get the scan */
     scan = RelationGetIndexScan(rel, nkeys, norderbys);
 
-    /* acquire private workspace (reuse thread-local idle workspace when available) */
-    if (ubt_num_scan_workspaces > 0) {
-        so = ubt_scan_workspaces[--ubt_num_scan_workspaces];
-        ubt_scan_workspaces[ubt_num_scan_workspaces] = NULL;
-        MemoryContextSetParent(GetMemoryChunkContext(so), CurrentMemoryContext);
-    } else {
+    /* acquire private workspace (reuse an idle session workspace when available) */
+    so = (BTScanOpaque)GgcSessionUbtWorkspacePop(CurrentMemoryContext);
+    if (so == NULL) {
         MemoryContext ws_ctx = AllocSetContextCreate(CurrentMemoryContext,
                                                      "UBTree scan workspace",
                                                      ALLOCSET_SMALL_SIZES);
@@ -625,11 +620,7 @@ Datum ubtendscan(PG_FUNCTION_ARGS)
     so->indexInfo = NULL;
     scan->opaque = NULL;
 
-    if (ubt_num_scan_workspaces < UBT_SCAN_WORKSPACE_CACHE_SIZE &&
-        t_thrd.top_mem_cxt != NULL) {
-        MemoryContextSetParent(ws_ctx, t_thrd.top_mem_cxt);
-        ubt_scan_workspaces[ubt_num_scan_workspaces++] = so;
-    } else {
+    if (!GgcSessionUbtWorkspacePush(so, ws_ctx)) {
         MemoryContextDelete(ws_ctx);
     }
 

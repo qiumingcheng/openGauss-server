@@ -43,6 +43,7 @@
 #include "optimizer/plancat.h"
 #include "optimizer/planmain.h"
 #include "optimizer/planner.h"
+#include "graph/graph_session_cache.h"
 #include "optimizer/restrictinfo.h"
 #include "optimizer/tlist.h"
 #include "optimizer/var.h"
@@ -238,6 +239,8 @@ typedef struct GraphSessionOptState
     bool keep_bindings_active;
     List *route_regions;
     List *route_cardinalities;
+    void *ubt_workspaces[GGC_UBT_WORKSPACE_CACHE_SIZE];
+    int  ubt_num_workspaces;
 } GraphSessionOptState;
 
 static inline GraphSessionOptState *
@@ -263,6 +266,45 @@ get_graph_opt_state(void)
 }
 
 #define G_OPT (get_graph_opt_state())
+
+/*
+ * Session-scoped UBTree scan workspace reuse.  Only sessions that already own
+ * graph optimizer state participate; everything else keeps the original
+ * allocate/free path.  Idle workspaces are parented to session memory so they
+ * follow the session across thread-pool workers.
+ */
+void *
+GgcSessionUbtWorkspacePop(MemoryContext target)
+{
+    GraphSessionOptState *s = (GraphSessionOptState *) u_sess->opt_cxt.graph_opt_cxt;
+    void *workspace;
+    MemoryContext workspace_context;
+
+    if (s == NULL || target == NULL || s->ubt_num_workspaces <= 0)
+        return NULL;
+    workspace = s->ubt_workspaces[s->ubt_num_workspaces - 1];
+    workspace_context = GetMemoryChunkContext(workspace);
+    if (workspace_context->session_id != target->session_id)
+        return NULL;
+    s->ubt_workspaces[--s->ubt_num_workspaces] = NULL;
+    MemoryContextSetParent(workspace_context, target);
+    return workspace;
+}
+
+bool
+GgcSessionUbtWorkspacePush(void *workspace, MemoryContext workspace_context)
+{
+    GraphSessionOptState *s = (GraphSessionOptState *) u_sess->opt_cxt.graph_opt_cxt;
+
+    if (s == NULL || workspace == NULL || workspace_context == NULL ||
+        u_sess->top_mem_cxt == NULL ||
+        workspace_context->session_id != u_sess->top_mem_cxt->session_id ||
+        s->ubt_num_workspaces >= GGC_UBT_WORKSPACE_CACHE_SIZE)
+        return false;
+    MemoryContextSetParent(workspace_context, u_sess->top_mem_cxt);
+    s->ubt_workspaces[s->ubt_num_workspaces++] = workspace;
+    return true;
+}
 #define graph_edge_probe_batch (G_OPT->graph_edge_probe_batch)
 #define graph_vertex_probe_batch (G_OPT->graph_vertex_probe_batch)
 #define graph_endpoint_pipeline (G_OPT->graph_endpoint_pipeline)

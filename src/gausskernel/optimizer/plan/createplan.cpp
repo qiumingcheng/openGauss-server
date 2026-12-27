@@ -1051,7 +1051,7 @@ static Plan* create_scan_plan(PlannerInfo* root, Path* best_path)
                 gplan->graph_exprs = (List*)replace_nestloop_params(root, (Node*)gplan->graph_exprs);
                 gplan->graph_param_exprs = (List*)replace_nestloop_params(root, (Node*)gplan->graph_param_exprs);
             }
-#ifdef STREAMPLAN
+            /* STREAMPLAN is always defined for this kernel; keep node-group placement. */
             if (gplan->scan.plan.exec_nodes == NULL) {
                 ExecNodes* child_en = (gplan->graph_plans != NIL) ?
                     ng_get_dest_execnodes((Plan*)linitial(gplan->graph_plans)) : NULL;
@@ -1061,7 +1061,6 @@ static Plan* create_scan_plan(PlannerInfo* root, Path* best_path)
                     gplan->scan.plan.exec_nodes = ng_get_default_computing_group_exec_node();
                 }
             }
-#endif
             plan = (Plan*)gplan;
         } break;
 
