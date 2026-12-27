@@ -809,8 +809,8 @@ pgq_binding_expression_unsafe(Node *node, GgcFixedProgram *program)
  * constant without evaluating expressions or calling user-defined code.
  */
 static bool
-pgq_key_equality_constant(RestrictInfo *rinfo, Index rti, AttrNumber attno,
-						 int64 *value)
+pgq_key_comparison_constant(RestrictInfo *rinfo, Index rti, AttrNumber attno,
+							StrategyNumber *strategy, int64 *value)
 {
 	OpExpr	   *op;
 	Var		   *key;
@@ -820,6 +820,7 @@ pgq_key_equality_constant(RestrictInfo *rinfo, Index rti, AttrNumber attno,
 	bool		key_on_left;
 	Oid			function;
 	Oid			expected;
+	StrategyNumber strat;
 
 	if (rinfo->security_level != 0 || rinfo->pseudoconstant ||
 		!IsA(rinfo->clause, OpExpr))
@@ -848,6 +849,9 @@ pgq_key_equality_constant(RestrictInfo *rinfo, Index rti, AttrNumber attno,
 		key->varlevelsup != 0 || !GgcIntegerKeyType(key->vartype) ||
 		constant->constisnull)
 		return false;
+	strat = get_op_opfamily_strategy(op->opno, INTEGER_BTREE_FAM_OID);
+	if (strat < BTLessStrategyNumber || strat > BTGreaterStrategyNumber)
+		return false;
 	function = get_opcode(op->opno);
 	switch (constant->consttype)
 	{
@@ -865,15 +869,49 @@ pgq_key_equality_constant(RestrictInfo *rinfo, Index rti, AttrNumber attno,
 	}
 	expected = get_opcode(get_opfamily_member(INTEGER_BTREE_FAM_OID,
 		key_on_left ? key->vartype : constant->consttype,
-		key_on_left ? constant->consttype : key->vartype, BTEqualStrategyNumber));
-	return function == expected;
+		key_on_left ? constant->consttype : key->vartype, strat));
+	if (function != expected)
+		return false;
+	if (!key_on_left)
+	{
+		switch (strat)
+		{
+			case BTLessStrategyNumber:
+				strat = BTGreaterStrategyNumber;
+				break;
+			case BTLessEqualStrategyNumber:
+				strat = BTGreaterEqualStrategyNumber;
+				break;
+			case BTGreaterEqualStrategyNumber:
+				strat = BTLessEqualStrategyNumber;
+				break;
+			case BTGreaterStrategyNumber:
+				strat = BTLessStrategyNumber;
+				break;
+			default:
+				break;
+		}
+	}
+	*strategy = strat;
+	return true;
+}
+
+static bool
+pgq_key_equality_constant(RestrictInfo *rinfo, Index rti, AttrNumber attno,
+						 int64 *value)
+{
+	StrategyNumber strat;
+
+	return pgq_key_comparison_constant(rinfo, rti, attno, &strat, value) &&
+		strat == BTEqualStrategyNumber;
 }
 
 /*
- * An OUT lookup already enforces edge.src = input.id.  Thus a
- * restriction edge.src = K is redundant if the bound input enforces
- * input.id = K.  Each removed restriction must pass this narrow proof; never
- * discard a payload/destination predicate or a security condition here.
+ * An OUT lookup already enforces edge.src = input.id.  Thus a restriction
+ * edge.src <op> K (including inequalities propagated by openGauss equivalence
+ * classes) is redundant if the bound input enforces input.id <op> K.  Each
+ * removed restriction must pass this narrow proof; never discard a
+ * payload/destination predicate or a security condition here.
  * find_pgq_quals must also accept the exact topology before a path is added.
  */
 static List *
@@ -889,19 +927,21 @@ pgq_input_restrictions_remaining(PlannerInfo *root,
 		return list_copy(edge_rel->baserestrictinfo);
 	foreach_ptr(RestrictInfo, edge_qual, edge_rel->baserestrictinfo)
 	{
+		StrategyNumber edge_strat;
 		int64		edge_value;
 		bool		implied = false;
 
-		if (pgq_key_equality_constant(edge_qual, edge->fallback_rti,
+		if (pgq_key_comparison_constant(edge_qual, edge->fallback_rti,
 				direction == GGC_OUT ? edge->source_attnum : edge->destination_attnum,
-				&edge_value))
+				&edge_strat, &edge_value))
 		foreach_ptr(RestrictInfo, anchor_qual, anchor_rel->baserestrictinfo)
 		{
+			StrategyNumber anchor_strat;
 			int64		anchor_value;
 
-			if (pgq_key_equality_constant(anchor_qual, anchor->fallback_rti,
-					anchor->identity_attnum, &anchor_value) &&
-				anchor_value == edge_value)
+			if (pgq_key_comparison_constant(anchor_qual, anchor->fallback_rti,
+					anchor->identity_attnum, &anchor_strat, &anchor_value) &&
+				anchor_strat == edge_strat && anchor_value == edge_value)
 			{
 				implied = true;
 				break;
@@ -1405,7 +1445,8 @@ pgq_fallback_estimates(PlannerInfo *root, const int *stage_rtis,
 		dst->vartype = get_atttype(mapped->relation_oid, dst->varattno);
 
 		examine_variable(root, (Node *) src, 0, &data);
-		n = get_variable_numdistinct(&data, &isdefault);
+		data.enablePossion = false;
+		n = get_variable_numdistinct(&data, &isdefault, false);
 		if (!isdefault && n > 0)
 			fanouts[i] = Max(edge->tuples / n, 1.0e-6);
 		ReleaseVariableStats(data);
@@ -1426,7 +1467,8 @@ pgq_fallback_estimates(PlannerInfo *root, const int *stage_rtis,
 			}
 		}
 		examine_variable(root, (Node *) dst, 0, &data);
-		n = get_variable_numdistinct(&data, &isdefault);
+		data.enablePossion = false;
+		n = get_variable_numdistinct(&data, &isdefault, false);
 		if (!isdefault && n > 0)
 			ndistinct[i] = n;
 		ReleaseVariableStats(data);
@@ -1454,29 +1496,36 @@ pgq_fallback_estimates(PlannerInfo *root, const int *stage_rtis,
 static List *
 pgq_output_selectivity_quals(GgcVariable *vertex, GgcVariable *edge,
 							 GgcDirection direction, List *edge_quals,
-							 List *vertex_quals)
+							 List *vertex_quals, bool *equality_implied)
 {
 	List *remaining = NIL;
 
+	if (equality_implied)
+		*equality_implied = false;
 	if (direction == GGC_UNDIRECTED)
 		return list_copy(vertex_quals);
 	foreach_ptr(RestrictInfo, vertex_qual, vertex_quals)
 	{
+		StrategyNumber vertex_strat;
 		int64 vertex_value;
 		bool implied = false;
 
-		if (pgq_key_equality_constant(vertex_qual, vertex->fallback_rti,
-				vertex->identity_attnum, &vertex_value))
+		if (pgq_key_comparison_constant(vertex_qual, vertex->fallback_rti,
+				vertex->identity_attnum, &vertex_strat, &vertex_value))
 		{
 			foreach_ptr(RestrictInfo, edge_qual, edge_quals)
 			{
+				StrategyNumber edge_strat;
 				int64 edge_value;
 
-				if (pgq_key_equality_constant(edge_qual, edge->fallback_rti,
+				if (pgq_key_comparison_constant(edge_qual, edge->fallback_rti,
 						direction == GGC_OUT ? edge->destination_attnum : edge->source_attnum,
-						&edge_value) && edge_value == vertex_value)
+						&edge_strat, &edge_value) &&
+					edge_strat == vertex_strat && edge_value == vertex_value)
 				{
 					implied = true;
+					if (vertex_strat == BTEqualStrategyNumber && equality_implied)
+						*equality_implied = true;
 					break;
 				}
 			}
@@ -1497,13 +1546,15 @@ pgq_vertex_selectivity(PlannerInfo *root, GgcVariable *vertex, GgcVariable *edge
 					   double *closure)
 {
 	RelOptInfo *rel = root->simple_rel_array[vertex->fallback_rti];
+	bool		eq_implied = false;
 	List	   *quals = pgq_output_selectivity_quals(vertex, edge, direction,
-													edge_quals, rel->baserestrictinfo);
+													edge_quals, rel->baserestrictinfo,
+													&eq_implied);
 	double		sel = clauselist_selectivity(root, quals, vertex->fallback_rti,
 											 JOIN_INNER, NULL);
 
 	*closure = 1.0;
-	if (list_length(quals) == list_length(rel->baserestrictinfo))
+	if (!eq_implied)
 		*closure = 1.0 / Max(1.0, ndistinct > 0 ? ndistinct : rel->tuples);
 	list_free(quals);
 	return sel;
@@ -1909,6 +1960,9 @@ pgq_btree_lookup_cost(PlannerInfo *root, Index rti, IndexOptInfo *original,
 		rinfo = pgq_lookup_restriction(root, keyvar, value, equality_op);
 	if (!IsA(value, Const) && builtin_eqsel)
 	{
+		RelOptInfo *orig_rel = root->simple_rel_array[rti];
+		List *saved_vr = orig_rel->varratio;
+		orig_rel->varratio = NIL;
 		if (single < 0)
 			single = clause_selectivity(root, (Node *) rinfo,
 				rti, JOIN_INNER, NULL);
@@ -1917,6 +1971,7 @@ pgq_btree_lookup_cost(PlannerInfo *root, Index rti, IndexOptInfo *original,
 				(Node *) (rinfo != NULL ? rinfo :
 					pgq_lookup_restriction(root, keyvar, value, equality_op)),
 				rti, JOIN_INNER, NULL));
+		orig_rel->varratio = saved_vr;
 		if (rinfo != NULL)
 			rinfo->norm_selec = single;
 	}
@@ -1927,6 +1982,8 @@ pgq_btree_lookup_cost(PlannerInfo *root, Index rti, IndexOptInfo *original,
 	index.rel = &relation;
 	index.indrestrictinfo = NIL;
 	relation.baserestrictinfo = NIL;
+	relation.varratio = NIL;
+	relation.rows = relation.tuples;
 	MemSet(&target, 0, sizeof(target));
 	target.type = T_PathTarget;
 	relation.reltarget = &target;
@@ -2804,6 +2861,14 @@ test_pgq_add_path(PlannerInfo *root, RelOptInfo *joinrel,
 		}
 }
 
+static inline bool
+graph_in_geqo_trial_context(void)
+{
+	return CurrentMemoryContext != NULL &&
+		CurrentMemoryContext->name != NULL &&
+		strcmp(CurrentMemoryContext->name, "GEQO") == 0;
+}
+
 #include "graph_btree_search.inc"
 
 #include "graph_pgq_native.inc"
@@ -2823,8 +2888,10 @@ test_pgq_set_join_pathlist(PlannerInfo *root, RelOptInfo *joinrel,
 		bool saved_candidate = route_candidate_mode;
 
 		/* GEQO trial tours release their joinrels after each evaluation.
-		 * Keep the AUTO candidate only for the final, planner-owned tour. */
-		if (route_auto_active && CurrentMemoryContext != root->planner_cxt)
+		 * Keep the AUTO candidate only for the final, planner-owned tour.
+		 * In openGauss, normal path generation runs inside PathGenerateContext
+		 * rather than root->planner_cxt, while GEQO trials run in "GEQO". */
+		if (route_auto_active && graph_in_geqo_trial_context())
 			return;
 		if (!root->parse->graph_program || root->parse->graph_program_disabled ||
 			jointype != JOIN_INNER || bms_num_members(joinrel->relids) !=
@@ -3035,7 +3102,7 @@ route_graph_join_search(PlannerInfo *root, int levels_needed, List *initial_rels
 			(castNode(GraphExpandPath, path)->kind != GRAPH_EXPAND_PGQ_FIXED &&
 			 castNode(GraphExpandPath, path)->kind != GRAPH_EXPAND_PGQ_NATIVE))
 			route_error("A relational path escaped independent graph search.");
-		set_cheapest(graphrel);
+	set_cheapest(graphrel);
 	return graphrel;
 
 ordinary_search:

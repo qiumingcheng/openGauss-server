@@ -1467,6 +1467,7 @@ CachedPlan* BuildCachedPlan(CachedPlanSource* plansource, List* qlist, ParamList
      * Generate the plan and we temporarily close enable_trigger_shipping as
      * we don't support cached shipping plan for trigger.
      */
+    const char* saved_debug_query_string = t_thrd.postgres_cxt.debug_query_string;
     PG_TRY();
     {
         /* Save stream supported info since it will be reset when generate the plan. */
@@ -1474,15 +1475,20 @@ CachedPlan* BuildCachedPlan(CachedPlanSource* plansource, List* qlist, ParamList
         outer_is_stream_support = u_sess->opt_cxt.is_stream_support;
         /* opengaussdb:jdbc to create vecplan */
         set_default_stream();
+        if (plansource->query_string != NULL) {
+            t_thrd.postgres_cxt.debug_query_string = plansource->query_string;
+        }
 
         plist = pg_plan_queries(qlist, plansource->cursor_options, boundParams);
     }
     PG_CATCH();
     {
+        t_thrd.postgres_cxt.debug_query_string = saved_debug_query_string;
         ResetStream(outer_is_stream, outer_is_stream_support);
         PG_RE_THROW();
     }
     PG_END_TRY();
+    t_thrd.postgres_cxt.debug_query_string = saved_debug_query_string;
     u_sess->pcache_cxt.query_has_params = false;
 
     ResetStream(outer_is_stream, outer_is_stream_support);

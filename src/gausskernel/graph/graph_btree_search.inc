@@ -152,7 +152,7 @@ pgq_search_orders(PlannerInfo *root, RelOptInfo *joinrel,
 		{
 			/* Reuse only the topology and estimates. Physical paths belong
 			 * to the final joinrel and must not cross a fallback boundary. */
-			Assert(CurrentMemoryContext == root->planner_cxt);
+			Assert(!graph_in_geqo_trial_context());
 			region->shortlist = search;
 			region->consider_meet = meet;
 			region->prepared_idp = true;

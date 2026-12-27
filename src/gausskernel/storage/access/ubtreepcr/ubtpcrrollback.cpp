@@ -35,8 +35,9 @@ static int CompareIndexTuple(Relation rel, IndexTuple itup1, IndexTuple itup2)
 {
     TupleDesc itupdesc = RelationGetDescr(rel);
     int16* indoption = rel->rd_indoption;
-    int keyNum1 = UBTreeTupleGetNAtts(itup1, rel);
-    int keyNum2 = UBTreeTupleGetNAtts(itup2, rel);
+    int nkeyatts = IndexRelationGetNumberOfKeyAttributes(rel);
+    int keyNum1 = Min(UBTreeTupleGetNAtts(itup1, rel), nkeyatts);
+    int keyNum2 = Min(UBTreeTupleGetNAtts(itup2, rel), nkeyatts);
     int minNum = Min(keyNum1, keyNum2);
 
     bool isnull1;

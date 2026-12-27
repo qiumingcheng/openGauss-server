@@ -169,7 +169,7 @@ pgq_native_join_search(PlannerInfo *root, GgcFixedProgram *program,
 	 * normal PG startup/total-cost pruning and fractional-path selection. */
 	if (!retain_fixed)
 		prefix->pathlist = NIL;
-		add_path(root, prefix, &result->path.path);
+	add_path(root, prefix, &result->path.path);
 	set_cheapest(prefix);
 	return prefix;
 }
