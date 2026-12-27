@@ -687,7 +687,11 @@ endif
 endif
 
 ifeq ($(enable_lite_mode), no)
-	cp -r /usr/lib/jvm/java-1.8.0-openjdk-*/jre/* '$(DESTDIR)$(bindir)/../jre/'
+	if ls -d /usr/lib/jvm/java-1.8.0-openjdk-*/jre >/dev/null 2>&1; then \
+		cp -rf /usr/lib/jvm/java-1.8.0-openjdk-*/jre/* '$(DESTDIR)$(bindir)/../jre/'; \
+	elif [ -n "$(JAVA_HOME)" ] && [ -d "$(JAVA_HOME)/jre" ]; then \
+		cp -rf "$(JAVA_HOME)"/jre/* '$(DESTDIR)$(bindir)/../jre/'; \
+	fi
 endif
 
 	cp '$(top_builddir)/src/include/ssl/openssl_gsql.cnf' '$(DESTDIR)$(datadir)/../sslcert/gsql/openssl.cnf'
