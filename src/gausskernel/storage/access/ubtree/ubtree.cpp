@@ -541,6 +541,12 @@ Datum ubtrescan(PG_FUNCTION_ARGS)
         IndexTupleSetSize(((IndexTuple)(so->lastSelfModifiedItup)), 0); /* clear */
     }
 
+    /* Fast path for pin-release rescans (scankey == NULL) without active array keys */
+    if (scankey == NULL && so->numArrayKeys == 0 && !scan->xs_want_itup) {
+        so->numberOfKeys = 0;
+        PG_RETURN_VOID();
+    }
+
     /*
      * Reset the scan keys. Note that keys ordering stuff moved to _bt_first.
      * - vadim 05/05/97

@@ -54,6 +54,46 @@ static inline int32 ubt_compare_int8_tuple(int64 value, IndexTuple itup)
     return value > attribute ? 1 : (value < attribute ? -1 : 0);
 }
 
+/*
+ * Fast inline 3-way compare for single-column ascending INT8 insertion keys.
+ * Falls back to full UBTreeCompare on equal keys (so truncated-pivot / heapTID
+ * tie-breakers remain 100% exact) or on NULL/truncated tuples.
+ */
+static inline int32 ubt_compare_int8_key(Relation rel, BTScanInsert key, Page page, OffsetNumber offnum)
+{
+    UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+    if (!P_ISLEAF(opaque) && offnum == P_FIRSTDATAKEY(opaque)) {
+        return 1;
+    }
+    IndexTuple itup = (IndexTuple)PageGetItem(page, PageGetItemId(page, offnum));
+    if (likely(!IndexTupleHasNulls(itup) && UBTreeTupleGetNAtts(itup, rel) >= 1)) {
+        int64 value = DatumGetInt64(key->scankeys[0].sk_argument);
+        int32 cmp = ubt_compare_int8_tuple(value, itup);
+        if (likely(cmp != 0)) {
+            return cmp;
+        }
+    }
+    return UBTreeCompare(rel, key, page, offnum, InvalidBuffer);
+}
+
+static inline void ubt_save_item_fast(BTScanOpaque so, int itemIndex, OffsetNumber offnum,
+    const IndexTuple itup, Oid partOid, bool wantItup)
+{
+    BTScanPosItem *currItem = &so->currPos.items[itemIndex];
+    currItem->heapTid = itup->t_tid;
+    currItem->indexOffset = offnum;
+    currItem->partitionOid = partOid;
+    currItem->needRecheck = false;
+    if (wantItup) {
+        Size itupsz = IndexTupleSize(itup);
+        currItem->tupleOffset = (uint16)so->currPos.nextTupleOffset;
+        memcpy(so->currTuples + so->currPos.nextTupleOffset, itup, itupsz);
+        so->currPos.nextTupleOffset += MAXALIGN(itupsz);
+    } else {
+        currItem->tupleOffset = INVALID_TUPLE_OFFSET;
+    }
+}
+
 static OffsetNumber ubt_binsrch_int8_leaf(Relation rel, BTScanInsert key, Page page,
     OffsetNumber low, OffsetNumber high)
 {
@@ -99,14 +139,18 @@ static OffsetNumber ubt_binsrch_hint(Relation rel, BTScanInsert key, Buffer buf,
         result = UBTreeBinarySearch(rel, key, buf, false);
     } else {
         OffsetNumber probe = hint->offset;
-        if (UBTreeCompare(rel, key, page, probe, InvalidBuffer) < cmpval) {
+        int32 pcmp = key->graphint8 ? ubt_compare_int8_key(rel, key, page, probe)
+                                    : UBTreeCompare(rel, key, page, probe, InvalidBuffer);
+        if (pcmp < cmpval) {
             high = probe;
         } else {
             uint32 step = 1;
             low = probe + 1;
             while (low < high) {
                 probe = (OffsetNumber)Min((uint32)hint->offset + step, (uint32)high - 1);
-                if (UBTreeCompare(rel, key, page, probe, InvalidBuffer) < cmpval) {
+                pcmp = key->graphint8 ? ubt_compare_int8_key(rel, key, page, probe)
+                                      : UBTreeCompare(rel, key, page, probe, InvalidBuffer);
+                if (pcmp < cmpval) {
                     high = probe;
                     break;
                 }
@@ -116,7 +160,9 @@ static OffsetNumber ubt_binsrch_hint(Relation rel, BTScanInsert key, Buffer buf,
         }
         while (low < high) {
             OffsetNumber mid = (uint16)((low + high) >> 1);
-            if (UBTreeCompare(rel, key, page, mid, InvalidBuffer) >= cmpval) {
+            pcmp = key->graphint8 ? ubt_compare_int8_key(rel, key, page, mid)
+                                  : UBTreeCompare(rel, key, page, mid, InvalidBuffer);
+            if (pcmp >= cmpval) {
                 low = mid + 1;
             } else {
                 high = mid;
@@ -164,7 +210,9 @@ static void ubt_graph_routes(IndexScanDesc scan, BTScanInsert key, Buffer buf, O
             continue;
         }
         key->scankeys[0].sk_argument = array->elem_values[i];
-        if (!P_RIGHTMOST(opaque) && UBTreeCompare(rel, key, page, P_HIKEY, InvalidBuffer) >= 1) {
+        if (!P_RIGHTMOST(opaque) &&
+            (key->graphint8 ? ubt_compare_int8_key(rel, key, page, P_HIKEY)
+                            : UBTreeCompare(rel, key, page, P_HIKEY, InvalidBuffer)) >= 1) {
             break;
         }
         if (value < previous) {
@@ -178,7 +226,9 @@ static void ubt_graph_routes(IndexScanDesc scan, BTScanInsert key, Buffer buf, O
 
             while (low < high) {
                 OffsetNumber probe = (OffsetNumber)Min((uint32)off + step, (uint32)high - 1);
-                if (UBTreeCompare(rel, key, page, probe, InvalidBuffer) < 1) {
+                int32 pcmp = key->graphint8 ? ubt_compare_int8_key(rel, key, page, probe)
+                                            : UBTreeCompare(rel, key, page, probe, InvalidBuffer);
+                if (pcmp < 1) {
                     high = probe;
                     break;
                 }
@@ -187,7 +237,9 @@ static void ubt_graph_routes(IndexScanDesc scan, BTScanInsert key, Buffer buf, O
             }
             while (low < high) {
                 OffsetNumber mid = (uint16)((low + high) >> 1);
-                if (UBTreeCompare(rel, key, page, mid, InvalidBuffer) >= 1) {
+                int32 mcmp = key->graphint8 ? ubt_compare_int8_key(rel, key, page, mid)
+                                            : UBTreeCompare(rel, key, page, mid, InvalidBuffer);
+                if (mcmp >= 1) {
                     low = mid + 1;
                 } else {
                     high = mid;
@@ -449,7 +501,9 @@ Buffer UBTreeMoveRight(Relation rel, BTScanInsert itup_key, Buffer buf, bool for
             buf = _bt_getbuf(rel, blkno, access);
             continue;
         }
-        if (P_IGNORE(opaque) || UBTreeCompare(rel, itup_key, page, P_HIKEY, InvalidBuffer) >= cmpval) {
+        if (P_IGNORE(opaque) ||
+            (itup_key->graphint8 ? ubt_compare_int8_key(rel, itup_key, page, P_HIKEY)
+                                 : UBTreeCompare(rel, itup_key, page, P_HIKEY, InvalidBuffer)) >= cmpval) {
             /* step right one page */
             buf = _bt_relandgetbuf(rel, buf, opaque->btpo_next, access);
             if (parallel_end != InvalidBlockNumber && opaque->btpo_next == parallel_end) {
@@ -1240,15 +1294,14 @@ bool UBTreeFirst(IndexScanDesc scan, ScanDirection dir)
      * Use the manufactured insertion scan key to descend the tree and
      * position ourselves on the target leaf page.
      */
-    if ((so->graph_int8_enabled || so->graph_route_enabled) &&
-        keysCount == 1 && IndexRelationGetNumberOfKeyAttributes(rel) == 1 &&
+    if (keysCount == 1 && IndexRelationGetNumberOfKeyAttributes(rel) == 1 &&
         TupleDescAttr(RelationGetDescr(rel), 0)->atttypid == INT8OID &&
         inskey.heapkeyspace && !inskey.nextkey && !goback &&
         inskey.scantid == NULL && inskey.scankeys[0].sk_attno == 1 &&
         !(inskey.scankeys[0].sk_flags & (SK_ISNULL | SK_BT_DESC)) &&
         inskey.scankeys[0].sk_func.fn_oid == F_BTINT8CMP &&
         scan->parallelScan == NULL && scan->dop <= 1 && ScanDirectionIsForward(dir)) {
-        inskey.graphint8 = so->graph_int8_enabled;
+        inskey.graphint8 = true;
         if (so->graph_route_enabled && so->numArrayKeys == 1 &&
             so->arrayKeys[0].scan_key == 0 &&
             scan->xs_snapshot != NULL && IsMVCCSnapshot(scan->xs_snapshot) &&
@@ -1280,8 +1333,9 @@ graph_search_done:
          */
         PredicateLockRelation(rel, scan->xs_snapshot);
         return false;
-    } else
+    } else if (unlikely(IsolationIsSerializable())) {
         PredicateLockPage(rel, BufferGetBlockNumber(buf), scan->xs_snapshot);
+    }
 
     /* initialize moreLeft/moreRight appropriately for scan direction */
     if (ScanDirectionIsForward(dir)) {
@@ -1598,6 +1652,19 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
          * right across the page via inline int8 gallop/binary-search instead of
          * unpinning and re-descending from the B-tree root for every single key.
          */
+        bool mvcc_fast = (scan->xs_snapshot != NULL &&
+            scan->xs_snapshot->satisfies == SNAPSHOT_MVCC &&
+            !(u_sess->attr.attr_common.XactReadOnly && u_sess->attr.attr_storage.enable_show_any_tuples) &&
+            u_sess->attr.attr_storage.index_trace_level < TRACE_NORMAL &&
+            !so->xs_want_xid && !scan->xs_want_ext_oid);
+        bool single_int8_eq = mvcc_fast &&
+            so->numberOfKeys == 1 &&
+            TupleDescAttr(tupdesc, 0)->atttypid == INT8OID &&
+            so->keyData[0].sk_attno == 1 &&
+            so->keyData[0].sk_strategy == BTEqualStrategyNumber &&
+            (so->keyData[0].sk_flags & SK_BT_REQFWD) != 0 &&
+            !(so->keyData[0].sk_flags & (SK_ISNULL | SK_BT_DESC | SK_ROW_HEADER)) &&
+            so->keyData[0].sk_func.fn_oid == F_INT8EQ;
         bool same_page_saop = so->graph_int8_enabled &&
             so->numArrayKeys == 1 && so->numberOfKeys == 1 &&
             !so->xs_want_xid && !scan->xs_want_ext_oid &&
@@ -1606,7 +1673,9 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
             TupleDescAttr(tupdesc, 0)->atttypid == INT8OID &&
             so->keyData[0].sk_attno == 1 &&
             so->keyData[0].sk_strategy == BTEqualStrategyNumber &&
-            !(so->keyData[0].sk_flags & (SK_ISNULL | SK_BT_DESC)) &&
+            (so->keyData[0].sk_flags & SK_BT_REQFWD) != 0 &&
+            !(so->keyData[0].sk_flags & (SK_ISNULL | SK_BT_DESC | SK_ROW_HEADER)) &&
+            so->keyData[0].sk_func.fn_oid == F_INT8EQ &&
             so->arrayKeys[0].scan_key == 0 &&
             so->arrayKeys[0].num_elems > 1 &&
             u_sess->attr.attr_storage.index_trace_level < TRACE_ALL;
@@ -1624,14 +1693,57 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
         if (same_page_saop) {
             BTArrayKeyInfo *array = &so->arrayKeys[0];
             int64 cur_val = DatumGetInt64(so->keyData[0].sk_argument);
+            ShortTransactionId cached_vis_xmin = InvalidTransactionId;
 
             for (;;) {
                 continuescan = true;
                 while (offnum <= maxoff) {
+                    ItemId iid = PageGetItemId(page, offnum);
+                    if (unlikely(ItemIdIsDead(iid) && scan->ignore_killed_tuples)) {
+                        if (offnum < maxoff) {
+                            offnum = OffsetNumberNext(offnum);
+                            continue;
+                        }
+                        bool needRecheck = false;
+                        (void)UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
+                        break;
+                    }
+                    itup = (IndexTuple)PageGetItem(page, iid);
+                    if (likely(!IndexTupleHasNulls(itup))) {
+                        int64 attr;
+                        memcpy(&attr, (char *)itup + MAXALIGN(sizeof(IndexTupleData)), sizeof(attr));
+                        if (attr != cur_val) {
+                            if (attr > cur_val) {
+                                continuescan = false;
+                                break;
+                            }
+                            offnum = OffsetNumberNext(offnum);
+                            continue;
+                        }
+                        if (likely(mvcc_fast && !ItemIdIsDead(iid))) {
+                            UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
+                            if (likely(uxid->xmax == InvalidTransactionId &&
+                                       (IndexItemIdIsFrozen(iid) ||
+                                        (uxid->xmin != InvalidTransactionId && uxid->xmin == cached_vis_xmin)))) {
+                                ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                                itemIndex++;
+                                offnum = OffsetNumberNext(offnum);
+                                continue;
+                            }
+                        }
+                    }
                     bool needRecheck = false;
                     itup = UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
                     if (itup != NULL) {
-                        UBTreeSaveItem(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup, needRecheck);
+                        if (!needRecheck && mvcc_fast && !ItemIdIsDead(iid)) {
+                            UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
+                            if (uxid->xmax == InvalidTransactionId && uxid->xmin != InvalidTransactionId) {
+                                cached_vis_xmin = uxid->xmin;
+                            }
+                            ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                        } else {
+                            UBTreeSaveItem(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup, needRecheck);
+                        }
                         itemIndex++;
                     }
                     if (!continuescan) {
@@ -1692,6 +1804,105 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
                 /* No more array keys on this page (or tuple buffer nearly full). */
                 so->currPos.moreRight = false;
                 break;
+            }
+        } else if (single_int8_eq) {
+            int64 cur_val = DatumGetInt64(so->keyData[0].sk_argument);
+            ShortTransactionId cached_vis_xmin = InvalidTransactionId;
+
+            while (offnum <= maxoff) {
+                ItemId iid = PageGetItemId(page, offnum);
+                if (unlikely(ItemIdIsDead(iid) && scan->ignore_killed_tuples)) {
+                    if (offnum < maxoff) {
+                        offnum = OffsetNumberNext(offnum);
+                        continue;
+                    }
+                    bool needRecheck = false;
+                    (void)UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
+                    if (!continuescan) {
+                        so->currPos.moreRight = false;
+                    }
+                    break;
+                }
+                itup = (IndexTuple)PageGetItem(page, iid);
+                if (likely(!IndexTupleHasNulls(itup))) {
+                    int64 attr;
+                    memcpy(&attr, (char *)itup + MAXALIGN(sizeof(IndexTupleData)), sizeof(attr));
+                    if (attr != cur_val) {
+                        if (attr > cur_val) {
+                            so->currPos.moreRight = false;
+                            break;
+                        }
+                        offnum = OffsetNumberNext(offnum);
+                        continue;
+                    }
+                    if (likely(!ItemIdIsDead(iid))) {
+                        UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
+                        if (likely(uxid->xmax == InvalidTransactionId &&
+                                   (IndexItemIdIsFrozen(iid) ||
+                                    (uxid->xmin != InvalidTransactionId && uxid->xmin == cached_vis_xmin)))) {
+                            ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                            itemIndex++;
+                            offnum = OffsetNumberNext(offnum);
+                            continue;
+                        }
+                    }
+                }
+                bool needRecheck = false;
+                itup = UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
+                if (itup != NULL) {
+                    if (!needRecheck && !ItemIdIsDead(iid)) {
+                        UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
+                        if (uxid->xmax == InvalidTransactionId && uxid->xmin != InvalidTransactionId) {
+                            cached_vis_xmin = uxid->xmin;
+                        }
+                        ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                    } else {
+                        UBTreeSaveItem(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup, needRecheck);
+                    }
+                    itemIndex++;
+                }
+                if (!continuescan) {
+                    so->currPos.moreRight = false;
+                    break;
+                }
+                offnum = OffsetNumberNext(offnum);
+            }
+        } else if (mvcc_fast && so->numberOfKeys == 0) {
+            ShortTransactionId cached_vis_xmin = InvalidTransactionId;
+
+            while (offnum <= maxoff) {
+                ItemId iid = PageGetItemId(page, offnum);
+                if (unlikely(ItemIdIsDead(iid) && scan->ignore_killed_tuples)) {
+                    offnum = OffsetNumberNext(offnum);
+                    continue;
+                }
+                itup = (IndexTuple)PageGetItem(page, iid);
+                if (likely(!ItemIdIsDead(iid))) {
+                    UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
+                    if (likely(uxid->xmax == InvalidTransactionId &&
+                               (IndexItemIdIsFrozen(iid) ||
+                                (uxid->xmin != InvalidTransactionId && uxid->xmin == cached_vis_xmin)))) {
+                        ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                        itemIndex++;
+                        offnum = OffsetNumberNext(offnum);
+                        continue;
+                    }
+                }
+                bool needRecheck = false;
+                itup = UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
+                if (itup != NULL) {
+                    if (!needRecheck && !ItemIdIsDead(iid)) {
+                        UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
+                        if (uxid->xmax == InvalidTransactionId && uxid->xmin != InvalidTransactionId) {
+                            cached_vis_xmin = uxid->xmin;
+                        }
+                        ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                    } else {
+                        UBTreeSaveItem(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup, needRecheck);
+                    }
+                    itemIndex++;
+                }
+                offnum = OffsetNumberNext(offnum);
             }
         } else {
             while (offnum <= maxoff) {
@@ -1891,7 +2102,9 @@ static bool UBTreeStepPage(IndexScanDesc scan, ScanDirection dir)
             page = BufferGetPage(so->currPos.buf);
             opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
             if (!P_IGNORE(opaque)) {
-                PredicateLockPage(rel, blkno, scan->xs_snapshot);
+                if (unlikely(IsolationIsSerializable())) {
+                    PredicateLockPage(rel, blkno, scan->xs_snapshot);
+                }
                 /* see if there are any matches on this page */
                 /* note that this will clear moreRight if we can stop */
                 if (UBTreeReadPage(scan, dir, P_FIRSTDATAKEY(opaque)))
@@ -2058,7 +2271,9 @@ static bool UBTreeEndPoint(IndexScanDesc scan, ScanDirection dir)
         return false;
     }
 
-    PredicateLockPage(rel, BufferGetBlockNumber(buf), scan->xs_snapshot);
+    if (unlikely(IsolationIsSerializable())) {
+        PredicateLockPage(rel, BufferGetBlockNumber(buf), scan->xs_snapshot);
+    }
     page = BufferGetPage(buf);
     opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
     Assert(P_ISLEAF(opaque));

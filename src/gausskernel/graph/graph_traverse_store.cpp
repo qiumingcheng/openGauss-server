@@ -50,10 +50,18 @@ typedef struct TraverseProbe
 {
 	AttrNumber	attno;
 	Oid			type;
+	Relation	rel;
+	Snapshot	snapshot;
 	Relation	index;
 	IndexScanDesc scan;
+	ScanKeyData eq_key;
+	bool		eq_key_ready;
 	AttrNumber	other_index_attno;	/* 1-based index attr for opposite endpoint, 0 if not covered */
 	AttrNumber	key_index_attno;	/* 1-based index attr for edge identity, 0 if not covered */
+	int16		other_index_offset;	/* fixed byte offset past MAXALIGN(IndexTupleData), -1 if dynamic */
+	int16		key_index_offset;
+	bool		other_is_int8;
+	bool		key_is_int8;
 } TraverseProbe;
 
 typedef struct VisibleVertex
@@ -79,6 +87,8 @@ typedef struct TraverseElement
 	TraverseProbe src;
 	TraverseProbe dst;
 	struct TraverseQual *quals;
+	bool		src_quals_covered;
+	bool		dst_quals_covered;
 } TraverseElement;
 
 /*
@@ -118,6 +128,9 @@ struct GgcTraverseStore
 	HTAB	   *edge_filter;
 	VisibleVertex *visible;
 	uint32		nvisible;
+	uint32		max_visible;
+	uint32		visible_count;
+	VisibleVertex inline_visible[64];
 
 	/* Pattern searches intern only anchors and encountered identities. */
 	HTAB	   *identities;
@@ -311,16 +324,79 @@ find_index(Relation rel, AttrNumber attno, Oid type, bool identity,
 	return result;
 }
 
+static int16
+compute_fixed_index_offset(Relation idx, AttrNumber attno, bool *is_int8)
+{
+	TupleDesc	idesc = RelationGetDescr(idx);
+	int			off = 0;
+
+	*is_int8 = false;
+	if (attno <= 0 || attno > idesc->natts)
+		return -1;
+	*is_int8 = (TupleDescAttr(idesc, attno - 1)->atttypid == INT8OID);
+	for (int k = 0; k < attno - 1; k++)
+	{
+		Form_pg_attribute a = TupleDescAttr(idesc, k);
+		if (a->attlen <= 0)
+			return -1;
+		off = att_align_nominal(off, a->attalign) + a->attlen;
+	}
+	off = att_align_nominal(off, TupleDescAttr(idesc, attno - 1)->attalign);
+	return (off >= 0 && off <= PG_INT16_MAX) ? (int16) off : -1;
+}
+
+static inline TupleTableSlot *
+ensure_element_slot(GgcTraverseStore *store, TraverseElement *element)
+{
+	if (unlikely(element->slot == NULL))
+	{
+		MemoryContext old = MemoryContextSwitchTo(store->context);
+		element->slot = graph_slot_create(element->rel, NULL);
+		MemoryContextSwitchTo(old);
+	}
+	return element->slot;
+}
+
+static void
+init_probe_metadata(TraverseProbe *probe, Relation rel, Snapshot snapshot,
+					Relation idx, AttrNumber other_idx, AttrNumber key_idx)
+{
+	probe->rel = rel;
+	probe->snapshot = snapshot;
+	probe->index = idx;
+	probe->other_index_attno = other_idx;
+	probe->key_index_attno = key_idx;
+	probe->scan = NULL;
+	probe->eq_key_ready = false;
+	probe->other_index_offset = -1;
+	probe->key_index_offset = -1;
+	probe->other_is_int8 = false;
+	probe->key_is_int8 = false;
+	if (probe->index)
+	{
+		GgcIntegerScanKey(&probe->eq_key, probe->type, BTEqualStrategyNumber, (Datum) 0);
+		probe->eq_key_ready = true;
+		if (probe->other_index_attno > 0)
+			probe->other_index_offset = compute_fixed_index_offset(probe->index,
+				probe->other_index_attno, &probe->other_is_int8);
+		if (probe->key_index_attno > 0)
+			probe->key_index_offset = compute_fixed_index_offset(probe->index,
+				probe->key_index_attno, &probe->key_is_int8);
+	}
+}
+
 static void
 open_probe(TraverseProbe *probe, Relation rel, Snapshot snapshot, bool identity,
 		   AttrNumber other_attno, AttrNumber key_attno)
 {
+	AttrNumber	other_idx = 0;
+	AttrNumber	key_idx = 0;
+	Relation	idx;
+
 	probe->type = key_type(rel, probe->attno, identity);
-	probe->index = find_index(rel, probe->attno, probe->type, identity,
-							  other_attno, key_attno,
-							  &probe->other_index_attno, &probe->key_index_attno);
-	if (probe->index)
-		probe->scan = index_beginscan(rel, probe->index, snapshot, 1, 0);
+	idx = find_index(rel, probe->attno, probe->type, identity,
+					 other_attno, key_attno, &other_idx, &key_idx);
+	init_probe_metadata(probe, rel, snapshot, idx, other_idx, key_idx);
 }
 
 static void
@@ -328,7 +404,11 @@ close_probe(TraverseProbe *probe)
 {
 	if (probe->index)
 	{
-		index_endscan(probe->scan);
+		if (probe->scan)
+		{
+			index_endscan(probe->scan);
+			probe->scan = NULL;
+		}
 		index_close(probe->index, NoLock);
 	}
 }
@@ -367,7 +447,7 @@ open_vertex(GgcTraverseStore *store, Oid oid)
 	vertex->key.attno = DatumGetInt16(mapping_value(tuple, Anum_pg_propgraph_element_pgekey, INT2OID));
 	ReleaseSysCache(tuple);
 	open_probe(&vertex->key, vertex->rel, store->snapshot, true, 0, 0);
-	vertex->slot = graph_slot_create(vertex->rel, NULL);
+	vertex->slot = NULL;
 	return vertex;
 }
 
@@ -432,10 +512,102 @@ open_edge(GgcTraverseStore *store, const char *edge_alias, bool pattern)
 	ReleaseSysCache(tuple);
 
 	edge->key.type = key_type(edge->rel, edge->key.attno, true);
-	edge_index = find_index(edge->rel, edge->key.attno, edge->key.type, true, 0, 0, NULL, NULL);
-	index_close(edge_index, NoLock);
-	open_probe(&edge->src, edge->rel, store->snapshot, false, edge->dst.attno, edge->key.attno);
-	open_probe(&edge->dst, edge->rel, store->snapshot, false, edge->src.attno, edge->key.attno);
+	edge->src.type = key_type(edge->rel, edge->src.attno, false);
+	edge->dst.type = key_type(edge->rel, edge->dst.attno, false);
+	{
+		/* Single scan over RelationGetIndexList to validate identity & select covering src/dst indexes. */
+		List	   *indexes = RelationGetIndexList(edge->rel);
+		bool		have_identity = false;
+		bool		is_ustore = RelationIsUstoreFormat(edge->rel);
+		Relation	src_idx = NULL, dst_idx = NULL;
+		AttrNumber	src_other = 0, src_key = 0, dst_other = 0, dst_key = 0;
+		bool		src_cov = false, dst_cov = false;
+
+		foreach_oid(oid, indexes)
+		{
+			Relation	idx = index_open(oid, AccessShareLock);
+			Form_pg_index ind = idx->rd_index;
+			int			nkeyatts = graph_index_nkeyatts(idx);
+			bool		kept = false;
+
+			if (graph_index_is_btree_family(idx) &&
+				ind->indrelid == RelationGetRelid(edge->rel) &&
+				IndexIsValid(ind) && ind->indisready &&
+				graph_index_xmin_valid(idx) &&
+				nkeyatts >= 1 &&
+				graph_opfamily_is_integer_btree(idx->rd_opfamily[0]) &&
+				heap_attisnull(idx->rd_indextuple, Anum_pg_index_indpred, NULL) &&
+				heap_attisnull(idx->rd_indextuple, Anum_pg_index_indexprs, NULL))
+			{
+				AttrNumber lead = ind->indkey.values[0];
+				Oid lead_type = idx->rd_opcintype[0];
+
+				if (!have_identity && lead == edge->key.attno &&
+					lead_type == edge->key.type &&
+					ind->indisunique && ind->indimmediate && nkeyatts == 1)
+					have_identity = true;
+
+				if (lead == edge->src.attno && lead_type == edge->src.type && !src_cov)
+				{
+					AttrNumber oatt = 0, katt = 0;
+					bool cov = false;
+					if (is_ustore && RelationIsUBTree(idx))
+					{
+						oatt = index_find_attno(idx, edge->dst.attno);
+						katt = index_find_attno(idx, edge->key.attno);
+						cov = (oatt > 0 && katt > 0);
+					}
+					if (src_idx == NULL || cov)
+					{
+						if (src_idx != NULL && src_idx != dst_idx)
+							index_close(src_idx, AccessShareLock);
+						src_idx = idx;
+						src_other = oatt;
+						src_key = katt;
+						src_cov = cov;
+						kept = true;
+					}
+				}
+				if (lead == edge->dst.attno && lead_type == edge->dst.type && !dst_cov)
+				{
+					AttrNumber oatt = 0, katt = 0;
+					bool cov = false;
+					if (is_ustore && RelationIsUBTree(idx))
+					{
+						oatt = index_find_attno(idx, edge->src.attno);
+						katt = index_find_attno(idx, edge->key.attno);
+						cov = (oatt > 0 && katt > 0);
+					}
+					if (dst_idx == NULL || cov)
+					{
+						if (dst_idx != NULL && dst_idx != src_idx)
+							index_close(dst_idx, AccessShareLock);
+						if (kept)
+							dst_idx = index_open(oid, AccessShareLock);
+						else
+						{
+							dst_idx = idx;
+							kept = true;
+						}
+						dst_other = oatt;
+						dst_key = katt;
+						dst_cov = cov;
+					}
+				}
+			}
+			if (!kept)
+				index_close(idx, have_identity && (idx->rd_index->indkey.values[0] == edge->key.attno) ? NoLock : AccessShareLock);
+		}
+		list_free(indexes);
+		if (!have_identity)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("graph traversal requires an immediate unique B-tree/UBTree on the identity of relation \"%s\"",
+							RelationGetRelationName(edge->rel))));
+		init_probe_metadata(&edge->src, edge->rel, store->snapshot, src_idx, src_other, src_key);
+		init_probe_metadata(&edge->dst, edge->rel, store->snapshot, dst_idx, dst_other, dst_key);
+	}
+	(void) edge_index;
 	/* PGQ comparisons put the referenced vertex on the left. */
 	if (src_eq != get_opfamily_member(INTEGER_BTREE_FAM_OID, edge->source->key.type,
 									   edge->src.type, BTEqualStrategyNumber) ||
@@ -445,7 +617,7 @@ open_edge(GgcTraverseStore *store, const char *edge_alias, bool pattern)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("graph traversal requires built-in integer endpoint equality")));
 
-	edge->slot = graph_slot_create(edge->rel, NULL);
+	edge->slot = NULL;
 	store->out_indexed &= edge->src.index != NULL;
 	store->in_indexed &= edge->dst.index != NULL;
 }
@@ -509,13 +681,15 @@ open_store(Oid graph, const char **edges, int nedges, GgcSearchDir direction,
 	}
 	else
 	{
-		/* A direct-mapped cache needs no per-probe allocation or eviction
-		 * list. Use at most 1/64 of the budget, capped at 8192 entries. */
-		store->nvisible = Min(budget / 64 / sizeof(VisibleVertex), 8192);
-		if (store->nvisible)
+		/* Start with a zero-allocation 64-entry inline direct-mapped cache;
+		 * lazily expand up to 8192 entries only when traversal visits >48 vertices. */
+		store->max_visible = Min(budget / 64 / sizeof(VisibleVertex), 8192);
+		if (store->max_visible)
 		{
-			store->nvisible = pg_prevpower2_32(store->nvisible);
-			store->visible = palloc0_array(VisibleVertex, store->nvisible);
+			store->max_visible = pg_prevpower2_32(store->max_visible);
+			store->nvisible = Min(store->max_visible, 64U);
+			store->visible = store->inline_visible;
+			store->visible_count = 0;
 		}
 	}
 	MemoryContextSwitchTo(old);
@@ -643,18 +817,66 @@ GgcTraverseSetFilters(GgcTraverseStore *store, HTAB *vertices, HTAB *edges)
 	store->edge_filter = edges;
 	store->weight_validated = false;
 	if (store->visible)
+	{
 		MemSet(store->visible, 0, store->nvisible * sizeof(VisibleVertex));
+		store->visible_count = 0;
+	}
 }
 
 #include "graph_traverse_qual.inc"
 
 static void
-start_probe(TraverseProbe *probe, int64 id)
+start_probe(TraverseProbe *probe, int64 id, bool want_itup)
 {
-	ScanKeyData key;
+	if (unlikely(probe->scan == NULL))
+		probe->scan = index_beginscan(probe->rel, probe->index, probe->snapshot, 1, 0);
+	probe->scan->xs_want_itup = want_itup;
+	if (likely(probe->eq_key_ready))
+	{
+		probe->eq_key.sk_argument = Int64GetDatum(id);
+		index_rescan(probe->scan, &probe->eq_key, 1, NULL, 0);
+	}
+	else
+	{
+		ScanKeyData key;
+		GgcIntegerScanKey(&key, probe->type, BTEqualStrategyNumber, Int64GetDatum(id));
+		index_rescan(probe->scan, &key, 1, NULL, 0);
+	}
+	if (RelationIsUBTree(probe->index))
+		ubtgraphbatchopts(probe->scan, false, true);
+}
 
-	GgcIntegerScanKey(&key, probe->type, BTEqualStrategyNumber, Int64GetDatum(id));
-	index_rescan(probe->scan, &key, 1, NULL, 0);
+static inline void
+visible_cache_put(GgcTraverseStore *store, int64 id)
+{
+	VisibleVertex *entry;
+
+	if (!store->visible)
+		return;
+	if (unlikely(store->visible == store->inline_visible &&
+				 store->nvisible < store->max_visible &&
+				 store->visible_count >= 48))
+	{
+		MemoryContext old = MemoryContextSwitchTo(store->context);
+		VisibleVertex *big = palloc0_array(VisibleVertex, store->max_visible);
+		uint32 mask = store->max_visible - 1;
+
+		for (uint32 i = 0; i < store->nvisible; i++)
+		{
+			if (store->inline_visible[i].valid)
+			{
+				int64 vid = store->inline_visible[i].id;
+				big[murmurhash64(vid) & mask] = store->inline_visible[i];
+			}
+		}
+		store->visible = big;
+		store->nvisible = store->max_visible;
+		MemoryContextSwitchTo(old);
+	}
+	entry = &store->visible[murmurhash64(id) & (store->nvisible - 1)];
+	if (!entry->valid)
+		store->visible_count++;
+	*entry = (VisibleVertex) {id, true};
 }
 
 static bool
@@ -665,7 +887,7 @@ probe_vertex(GgcTraverseStore *store, TraverseElement *vertex, int64 key)
 	bool		found = false;
 
 	old = MemoryContextSwitchTo(store->context);
-	start_probe(probe, key);
+	start_probe(probe, key, false);
 	if (vertex->quals == NULL && RelationIsUstoreFormat(vertex->rel))
 	{
 		ItemPointer tid;
@@ -679,8 +901,10 @@ probe_vertex(GgcTraverseStore *store, TraverseElement *vertex, int64 key)
 				found = true;
 				break;
 			}
-			if (graph_index_fetch_heap(probe->scan, vertex->slot))
+			TupleTableSlot *vslot = ensure_element_slot(store, vertex);
+			if (graph_index_fetch_heap(probe->scan, vslot))
 			{
+				ExecClearTuple(vslot);
 				found = true;
 				break;
 			}
@@ -688,23 +912,162 @@ probe_vertex(GgcTraverseStore *store, TraverseElement *vertex, int64 key)
 	}
 	else
 	{
-		found = graph_index_getnext_slot(probe->scan, ForwardScanDirection, vertex->slot);
+		TupleTableSlot *vslot = ensure_element_slot(store, vertex);
+		found = graph_index_getnext_slot(probe->scan, ForwardScanDirection, vslot);
 		if (found && probe->scan->xs_recheck)
 			elog(ERROR, "lossy graph vertex identity probe");
 		if (found && vertex->quals)
 			found = element_matches(store, vertex);
+		ExecClearTuple(vslot);
 	}
-	ExecClearTuple(vertex->slot);
 	/* Release pins before the caller does any further work. */
 	index_rescan(probe->scan, NULL, 1, NULL, 0);
 	MemoryContextSwitchTo(old);
 	return found;
 }
 
+static int
+traverse_int64_cmp(const void *a, const void *b)
+{
+	int64 x = *(const int64 *) a;
+	int64 y = *(const int64 *) b;
+	return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/*
+ * Batch-verify a set of uncached int8 vertex IDs against a Ustore+UBTree
+ * unique vertex index via sorted SK_SEARCHARRAY scans (using same-leaf-page
+ * SAOP & level-1 routing), populating store->visible and returning whether
+ * every requested vertex was visible.
+ */
+static bool
+batch_verify_vertices(GgcTraverseStore *store, TraverseElement *vertex,
+					  int64 *keys, int nkeys, int64 **out_uniq,
+					  bool **out_found, int *out_nuniq)
+{
+	TraverseProbe *probe = &vertex->key;
+	MemoryContext old = MemoryContextSwitchTo(store->context);
+	int64	   *uniq;
+	bool	   *found;
+	int			nuniq = 0;
+	int			nfound = 0;
+
+	qsort(keys, nkeys, sizeof(int64), traverse_int64_cmp);
+	uniq = palloc_array(int64, nkeys);
+	for (int i = 0; i < nkeys; i++)
+	{
+		if (nuniq == 0 || keys[i] != uniq[nuniq - 1])
+			uniq[nuniq++] = keys[i];
+	}
+	found = palloc0_array(bool, nuniq);
+
+	if (unlikely(probe->scan == NULL))
+		probe->scan = index_beginscan(probe->rel, probe->index, probe->snapshot, 1, 0);
+
+	/* Probe in sorted chunks of up to 128 keys (matches BT_GRAPH_ROUTE_KEYS). */
+	for (int base = 0; base < nuniq; base += 128)
+	{
+		int			cnt = Min(128, nuniq - base);
+		Datum		elems[128];
+		ArrayType  *arr;
+		ScanKeyData skey;
+		int			pos = 0;
+		ItemPointer tid;
+		IndexTuple	extra[128];
+
+		for (int i = 0; i < cnt; i++)
+			elems[i] = Int64GetDatum(uniq[base + i]);
+		arr = construct_array(elems, cnt, INT8OID, sizeof(int64), FLOAT8PASSBYVAL, TYPALIGN_DOUBLE);
+		skey = probe->eq_key;
+		skey.sk_argument = PointerGetDatum(arr);
+		skey.sk_flags |= SK_SEARCHARRAY;
+		probe->scan->xs_want_itup = true;
+		index_rescan(probe->scan, &skey, 1, NULL, 0);
+		ubtgraphseekhint(probe->scan);
+		ubtgraphbatchopts(probe->scan, true, true);
+
+		while ((tid = index_getnext_tid(probe->scan, ForwardScanDirection)) != NULL)
+		{
+			IndexTuple	itup = probe->scan->xs_itup;
+			int64		kval;
+
+			if (unlikely(probe->scan->xs_recheck || itup == NULL))
+				elog(ERROR, "lossy graph vertex identity probe");
+			if (unlikely(probe->scan->xs_recheck_itup))
+			{
+				TupleTableSlot *vslot = ensure_element_slot(store, vertex);
+				bool ok = graph_index_fetch_heap(probe->scan, vslot);
+				ExecClearTuple(vslot);
+				if (!ok)
+					continue;
+			}
+			if (likely(!IndexTupleHasNulls(itup)))
+				memcpy(&kval, (char *) itup + MAXALIGN(sizeof(IndexTupleData)), sizeof(kval));
+			else
+			{
+				bool isnull = false;
+				kval = DatumGetInt64(index_getattr(itup, 1, probe->scan->xs_itupdesc, &isnull));
+				if (isnull)
+					continue;
+			}
+			while (pos < cnt && uniq[base + pos] < kval)
+				pos++;
+			if (pos < cnt && uniq[base + pos] == kval && !found[base + pos])
+			{
+				found[base + pos] = true;
+				nfound++;
+				visible_cache_put(store, kval);
+			}
+			if (likely(!probe->scan->xs_recheck_itup))
+			{
+				int more = graph_bt_next_block(probe->scan, ItemPointerGetBlockNumber(tid), extra, 128);
+				for (int m = 0; m < more; m++)
+				{
+					IndexTuple eit = extra[m];
+					if (likely(!IndexTupleHasNulls(eit)))
+						memcpy(&kval, (char *) eit + MAXALIGN(sizeof(IndexTupleData)), sizeof(kval));
+					else
+					{
+						bool isnull = false;
+						kval = DatumGetInt64(index_getattr(eit, 1, probe->scan->xs_itupdesc, &isnull));
+						if (isnull)
+							continue;
+					}
+					while (pos < cnt && uniq[base + pos] < kval)
+						pos++;
+					if (pos < cnt && uniq[base + pos] == kval && !found[base + pos])
+					{
+						found[base + pos] = true;
+						nfound++;
+						visible_cache_put(store, kval);
+					}
+				}
+			}
+		}
+		probe->scan->xs_want_itup = false;
+		index_rescan(probe->scan, NULL, 1, NULL, 0);
+		pfree(arr);
+	}
+
+	MemoryContextSwitchTo(old);
+	if (nfound == nuniq)
+	{
+		pfree(uniq);
+		pfree(found);
+		*out_uniq = NULL;
+		*out_found = NULL;
+		*out_nuniq = 0;
+		return true;
+	}
+	*out_uniq = uniq;
+	*out_found = found;
+	*out_nuniq = nuniq;
+	return false;
+}
+
 bool
 GgcTraverseVertexExists(GgcTraverseStore *store, int64 id)
 {
-	VisibleVertex *entry = NULL;
 	bool		found;
 
 	CHECK_FOR_INTERRUPTS();
@@ -718,7 +1081,7 @@ GgcTraverseVertexExists(GgcTraverseStore *store, int64 id)
 	}
 	if (store->visible)
 	{
-		entry = &store->visible[murmurhash64(id) & (store->nvisible - 1)];
+		VisibleVertex *entry = &store->visible[murmurhash64(id) & (store->nvisible - 1)];
 		if (entry->valid && entry->id == id)
 			return true;
 	}
@@ -726,8 +1089,8 @@ GgcTraverseVertexExists(GgcTraverseStore *store, int64 id)
 		!hash_search(store->vertex_filter, &id, HASH_FIND, NULL))
 		return false;
 	found = probe_vertex(store, store->vertices, id);
-	if (found && entry)
-		*entry = (VisibleVertex) {id, true};
+	if (found)
+		visible_cache_put(store, id);
 	return found;
 }
 
@@ -770,7 +1133,6 @@ static bool
 scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 			   GgcSearchDir direction, NeighborList *list)
 {
-	TupleTableSlot *slot = edge->slot;
 	bool		indexed = (direction == GGC_DIR_IN || edge->src.index) &&
 		(direction == GGC_DIR_OUT || edge->dst.index);
 	int			passes = (indexed && direction == GGC_DIR_BOTH) ? 2 : 1;
@@ -779,8 +1141,10 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 	{
 		bool		incoming = direction == GGC_DIR_IN || pass == 1;
 		TraverseProbe *probe = incoming ? &edge->dst : &edge->src;
+		bool		quals_ok = (edge->quals == NULL) ||
+			(incoming ? edge->dst_quals_covered : edge->src_quals_covered);
 		bool		index_only = indexed &&
-			edge->quals == NULL &&
+			quals_ok &&
 			list->weights == NULL &&
 			RelationIsUstoreFormat(edge->rel) &&
 			probe->other_index_attno > 0 &&
@@ -788,12 +1152,32 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 		TupleDesc	idxdesc = index_only ? RelationGetDescr(probe->index) : NULL;
 		TableScanDesc heap = NULL;
 		bool		complete = true;
+		TraverseElement *target_vertex = incoming ? edge->source : edge->destination;
+		bool		batch_vcheck = index_only &&
+			!store->identities &&
+			store->vertex_filter == NULL &&
+			target_vertex->quals == NULL &&
+			RelationIsUstoreFormat(target_vertex->rel) &&
+			target_vertex->key.index != NULL &&
+			RelationIsUBTree(target_vertex->key.index) &&
+			target_vertex->key.type == INT8OID &&
+			list->sample_left == 0 &&
+			list->limit < 0 &&
+			!IsolationIsSerializable();
+		int			start_count = list->count;
+		int64	   *pending_verts = NULL;
+		int			npending = 0;
+		int			pending_cap = 0;
+		int64		pending_stack[64];
+
+		if (batch_vcheck)
+		{
+			pending_verts = pending_stack;
+			pending_cap = 64;
+		}
 
 		if (indexed)
-		{
-			probe->scan->xs_want_itup = index_only;
-			start_probe(probe, id);
-		}
+			start_probe(probe, id, index_only);
 		else
 			heap = tableam_scan_begin(edge->rel, store->snapshot, 0, NULL);
 		for (;;)
@@ -815,14 +1199,15 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 					break;
 				if (!probe->scan->xs_recheck_itup && probe->scan->xs_itup != NULL)
 					from_itup = true;
-				else if (!graph_index_fetch_heap(probe->scan, slot))
+				else if (!graph_index_fetch_heap(probe->scan, ensure_element_slot(store, edge)))
 					continue;
 			}
 			else
 			{
+				TupleTableSlot *eslot = ensure_element_slot(store, edge);
 				bool		got = indexed ?
-					graph_index_getnext_slot(probe->scan, ForwardScanDirection, slot) :
-					graph_table_scan_getnextslot(heap, ForwardScanDirection, slot);
+					graph_index_getnext_slot(probe->scan, ForwardScanDirection, eslot) :
+					graph_table_scan_getnextslot(heap, ForwardScanDirection, eslot);
 
 				if (!got)
 					break;
@@ -838,22 +1223,40 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 			}
 			if (from_itup)
 			{
+				IndexTuple	itup = probe->scan->xs_itup;
 				Oid			other_type = incoming ? edge->src.type : edge->dst.type;
 
-				value = index_getattr(probe->scan->xs_itup, probe->other_index_attno, idxdesc, &isnull);
-				if (isnull)
+				if (edge->quals && !element_matches_itup(store, edge, incoming, idxdesc, itup))
 					continue;
-				neighbor = GgcIntegerKeyValue(value, other_type);
+				if (likely(!IndexTupleHasNulls(itup) && probe->other_index_offset >= 0 && probe->other_is_int8))
+				{
+					memcpy(&neighbor, (char *) itup + MAXALIGN(sizeof(IndexTupleData)) + probe->other_index_offset, sizeof(neighbor));
+				}
+				else
+				{
+					value = index_getattr(itup, probe->other_index_attno, idxdesc, &isnull);
+					if (isnull)
+						continue;
+					neighbor = GgcIntegerKeyValue(value, other_type);
+				}
 				if (pass == 1 && neighbor == id)
 					continue;
 				vertex = incoming ? edge->source : edge->destination;
-				value = index_getattr(probe->scan->xs_itup, probe->key_index_attno, idxdesc, &isnull);
-				if (isnull)
-					elog(ERROR, "null graph edge identity");
-				edge_id = GgcIntegerKeyValue(value, edge->key.type);
+				if (likely(!IndexTupleHasNulls(itup) && probe->key_index_offset >= 0 && probe->key_is_int8))
+				{
+					memcpy(&edge_id, (char *) itup + MAXALIGN(sizeof(IndexTupleData)) + probe->key_index_offset, sizeof(edge_id));
+				}
+				else
+				{
+					value = index_getattr(itup, probe->key_index_attno, idxdesc, &isnull);
+					if (isnull)
+						elog(ERROR, "null graph edge identity");
+					edge_id = GgcIntegerKeyValue(value, edge->key.type);
+				}
 			}
 			else
 			{
+				TupleTableSlot *slot = ensure_element_slot(store, edge);
 				value = slot_getattr(slot, edge->src.attno, &isnull);
 				if (isnull)
 					continue;
@@ -892,8 +1295,37 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 				if (store->edge_filter &&
 					!hash_search(store->edge_filter, &edge_id, HASH_FIND, NULL))
 					continue;
-				if (neighbor != id && !GgcTraverseVertexExists(store, neighbor))
-					continue;
+				if (neighbor != id)
+				{
+					if (batch_vcheck)
+					{
+						bool cached = false;
+						if (store->visible)
+						{
+							VisibleVertex *e = &store->visible[murmurhash64(neighbor) & (store->nvisible - 1)];
+							if (e->valid && e->id == neighbor)
+								cached = true;
+						}
+						if (!cached)
+						{
+							if (npending == pending_cap)
+							{
+								int new_cap = pending_cap * 2;
+								if (pending_verts == pending_stack)
+								{
+									pending_verts = palloc_array(int64, new_cap);
+									memcpy(pending_verts, pending_stack, sizeof(int64) * npending);
+								}
+								else
+									pending_verts = repalloc_array(pending_verts, int64, new_cap);
+								pending_cap = new_cap;
+							}
+							pending_verts[npending++] = neighbor;
+						}
+					}
+					else if (!GgcTraverseVertexExists(store, neighbor))
+						continue;
+				}
 			}
 			if (list->count == list->limit)
 			{
@@ -922,12 +1354,13 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 				}
 			}
 			if (list->weights)
-				(*list->weights)[list->count] = edge_weight(store, slot);
+				(*list->weights)[list->count] = edge_weight(store, ensure_element_slot(store, edge));
 			if (store->identities)
 				edge_id = lookup_identity(store, edge, edge_id, true)->token;
 			list->items[list->count++] = (GgcNeighbor) {neighbor, edge_id};
 		}
-		ExecClearTuple(slot);
+		if (edge->slot)
+			ExecClearTuple(edge->slot);
 		if (indexed)
 		{
 			probe->scan->xs_want_itup = false;
@@ -935,6 +1368,77 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 		}
 		else
 			tableam_scan_end(heap);
+
+		if (batch_vcheck && npending > 0)
+		{
+			if (npending < 4)
+			{
+				bool any_missing = false;
+				for (int i = 0; i < npending; i++)
+				{
+					if (!GgcTraverseVertexExists(store, pending_verts[i]))
+						any_missing = true;
+				}
+				if (unlikely(any_missing))
+				{
+					int dst_i = start_count;
+					for (int i = start_count; i < list->count; i++)
+					{
+						int64 nid = list->items[i].vertex;
+						if (nid == id || GgcTraverseVertexExists(store, nid))
+							list->items[dst_i++] = list->items[i];
+					}
+					list->count = dst_i;
+				}
+			}
+			else
+			{
+				int64	   *uniq = NULL;
+				bool	   *vfound = NULL;
+				int			nuniq = 0;
+
+				if (!batch_verify_vertices(store, target_vertex, pending_verts, npending,
+										   &uniq, &vfound, &nuniq))
+				{
+					/* Rare dangling-edge compaction preserving exact original edge order. */
+					int dst_i = start_count;
+					for (int i = start_count; i < list->count; i++)
+					{
+						int64 nid = list->items[i].vertex;
+						bool keep = (nid == id);
+						if (!keep)
+						{
+							int lo = 0, hi = nuniq - 1;
+							bool in_uniq = false;
+							while (lo <= hi)
+							{
+								int mid = (lo + hi) >> 1;
+								if (uniq[mid] == nid)
+								{
+									in_uniq = true;
+									keep = vfound[mid];
+									break;
+								}
+								if (uniq[mid] < nid)
+									lo = mid + 1;
+								else
+									hi = mid - 1;
+							}
+							if (!in_uniq)
+								keep = true; /* was already cached visible before scan */
+						}
+						if (keep)
+							list->items[dst_i++] = list->items[i];
+					}
+					list->count = dst_i;
+					pfree(uniq);
+					pfree(vfound);
+				}
+			}
+		}
+		if (pending_verts != NULL && pending_verts != pending_stack)
+			pfree(pending_verts);
+
 		if (!complete)
 			return false;
 	}
@@ -1073,7 +1577,8 @@ GgcTraverseClose(GgcTraverseStore *store)
 	{
 		TraverseElement *edge = &store->edges[i];
 
-		ExecDropSingleTupleTableSlot(edge->slot);
+		if (edge->slot)
+			ExecDropSingleTupleTableSlot(edge->slot);
 		close_probe(&edge->src);
 		close_probe(&edge->dst);
 		table_close(edge->rel, NoLock);
@@ -1082,7 +1587,8 @@ GgcTraverseClose(GgcTraverseStore *store)
 	{
 		TraverseElement *vertex = &store->vertices[i];
 
-		ExecDropSingleTupleTableSlot(vertex->slot);
+		if (vertex->slot)
+			ExecDropSingleTupleTableSlot(vertex->slot);
 		close_probe(&vertex->key);
 		table_close(vertex->rel, NoLock);
 	}

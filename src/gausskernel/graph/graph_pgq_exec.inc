@@ -595,6 +595,9 @@ pgq_begin_fixed(GraphExpandState *node, EState *estate, int eflags)
 	{
 		options.max_parent_batch = Max(options.max_parent_batch, graph_endpoint_batch_size);
 		options.batch_budget.max_endpoints = graph_endpoint_batch_size;
+		options.batch_budget.max_candidates = Max(options.batch_budget.max_candidates, 128U);
+		options.batch_budget.max_candidate_bytes = mul_size(
+			options.batch_budget.max_candidates, sizeof(GgcAdjItemV2));
 	}
 	/* Prepared plans may have been made with the optional AGE route off.
 	 * B-tree direction support must not silently widen that route's audited

@@ -52,6 +52,11 @@ struct GgcAdjScanV2
     uint64      array_scans;
     bool        lease_active;
     uint32      lease_capacity;
+    ScanKeyData cached_eq_key;
+    ScanKeyData cached_ge_key;
+    ScanKeyData cached_le_key;
+    bool        cached_eq_ready;
+    bool        cached_range_ready;
 };
 
 /* P6 UBTree (RCR & PCR) hot-path batch hooks */
@@ -303,10 +308,16 @@ prime_scan(GgcAdjScanV2 *scan)
     if (scan->range_probe)
     {
         Assert(scan->array_probe);
-        GgcIntegerScanKey(&scan_keys[0], scan->index->rd_opcintype[0], BTGreaterEqualStrategyNumber,
-            scan->request.requests[0].key);
-        GgcIntegerScanKey(&scan_keys[1], scan->index->rd_opcintype[0], BTLessEqualStrategyNumber,
-            scan->request.requests[scan->request.request_count - 1].key);
+        if (unlikely(!scan->cached_range_ready))
+        {
+            GgcIntegerScanKey(&scan->cached_ge_key, scan->index->rd_opcintype[0], BTGreaterEqualStrategyNumber, (Datum) 0);
+            GgcIntegerScanKey(&scan->cached_le_key, scan->index->rd_opcintype[0], BTLessEqualStrategyNumber, (Datum) 0);
+            scan->cached_range_ready = true;
+        }
+        scan_keys[0] = scan->cached_ge_key;
+        scan_keys[0].sk_argument = scan->request.requests[0].key;
+        scan_keys[1] = scan->cached_le_key;
+        scan_keys[1].sk_argument = scan->request.requests[scan->request.request_count - 1].key;
     }
     else if (scan->array_probe)
     {
@@ -320,13 +331,27 @@ prime_scan(GgcAdjScanV2 *scan)
                                 sizeof(int64), FLOAT8PASSBYVAL, TYPALIGN_DOUBLE);
         pfree(keys);
         MemoryContextSwitchTo(old);
-        GgcIntegerScanKey(&scan_keys[0], scan->index->rd_opcintype[0],
-            BTEqualStrategyNumber, PointerGetDatum(array));
+        if (likely(scan->cached_eq_ready))
+        {
+            scan_keys[0] = scan->cached_eq_key;
+            scan_keys[0].sk_argument = PointerGetDatum(array);
+        }
+        else
+            GgcIntegerScanKey(&scan_keys[0], scan->index->rd_opcintype[0],
+                BTEqualStrategyNumber, PointerGetDatum(array));
         scan_keys[0].sk_flags |= SK_SEARCHARRAY;
     }
     else
-        GgcIntegerScanKey(&scan_keys[0], scan->index->rd_opcintype[0], BTEqualStrategyNumber,
-                    scan->request.requests[scan->endpoint].key);
+    {
+        if (likely(scan->cached_eq_ready))
+        {
+            scan_keys[0] = scan->cached_eq_key;
+            scan_keys[0].sk_argument = scan->request.requests[scan->endpoint].key;
+        }
+        else
+            GgcIntegerScanKey(&scan_keys[0], scan->index->rd_opcintype[0], BTEqualStrategyNumber,
+                        scan->request.requests[scan->endpoint].key);
+    }
     index_rescan(scan->index_scan, scan_keys, nkeys, NULL, 0);
     if (scan->array_probe)
         scan->array_scans++;
@@ -351,6 +376,9 @@ open_scan(GgcAdjScanV2 *scan, const GgcOpenRequestV2 *r)
     op_oid = get_opfamily_member(r->endpoint_opfamily, scan->index->rd_opcintype[0], INT8OID,
                                  BTEqualStrategyNumber);
     scan->equality_function = get_opcode(op_oid);
+    GgcIntegerScanKey(&scan->cached_eq_key, scan->index->rd_opcintype[0], BTEqualStrategyNumber, (Datum) 0);
+    scan->cached_eq_ready = true;
+    scan->cached_range_ready = false;
     scan->index_scan = index_beginscan(scan->edge, scan->index, r->snapshot, 1, 0);
     MemoryContextSwitchTo(old);
     check_memory(scan);
@@ -368,13 +396,13 @@ btree_begin(const GgcOpenRequestV2 *r)
                 (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                  errmsg("B-tree graph provider rejected request (%d)", reason)));
     context = AllocSetContextCreate(r->scan_context, "B-tree graph provider",
-                                    ALLOCSET_DEFAULT_SIZES);
+                                    ALLOCSET_SMALL_SIZES);
     scan = (GgcAdjScanV2 *) MemoryContextAllocZero(context, sizeof(*scan));
     scan->context = context;
     scan->am_context = AllocSetContextCreate(context, "B-tree graph AM",
-                                             ALLOCSET_DEFAULT_SIZES);
+                                             ALLOCSET_SMALL_SIZES);
     scan->request_context = AllocSetContextCreate(context, "B-tree graph requests",
-                                                  ALLOCSET_DEFAULT_SIZES);
+                                                  ALLOCSET_SMALL_SIZES);
     open_scan(scan, r);
     return scan;
 }
@@ -491,7 +519,7 @@ btree_begin_lease(GgcAdjScanV2 *scan, uint32 capacity, bool want_index_tuple,
     Size limit;
 
     if (!lease || !capacity || scan->lease_active ||
-        (scan->request.request_count != 1 && !array_probe_compatible(scan)) ||
+        (scan->request.request_count != 1 && !scan->primed && !array_probe_compatible(scan)) ||
         scan->request.budget.preserve_order)
         elog(ERROR, "invalid B-tree graph index lease request");
     if (!scope_valid(&scan->request, &reason))

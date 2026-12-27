@@ -41,6 +41,7 @@
 #include "utils/timestamp.h"
 
 #define GGC_FIXED_VIEW_BATCH_SIZE 32U
+#define GGC_ENDPOINT_CHUNK_MAX 128U
 #define GGC_ENDPOINT_BATCH_MAX 128U
 #define GGC_FACTOR_BUCKETS 64U
 #define GGC_ENDPOINT_NODES_PER_CHUNK 64U
@@ -155,6 +156,10 @@ typedef struct GgcOwnedFixedStage
 	bool		vertex_index_only;
 	bool		array_index_eligible;
 	AttrNumber cover_index[2]; /* opposite endpoint, edge identity; zero = absent */
+	int16		cover_offset[2]; /* fixed byte offset past MAXALIGN(IndexTupleData), -1 if dynamic */
+	bool		cover_int8[2];
+	ScanKeyData vertex_eq_key;
+	bool		vertex_eq_key_ready;
 } GgcOwnedFixedStage;
 
 typedef struct GgcResolvedFixedAccess
@@ -407,7 +412,7 @@ static inline Size
 fixed_context_bytes(MemoryContext context)
 {
 	return context->firstchild ? MemoryContextMemAllocated(context, true) :
-		GetMemoryTotalSpace(context, false);
+		MemoryContextMemAllocated(context, false);
 }
 
 /* GRAPH_WORK_MEM limits materialized bindings/frontiers, independently of the
@@ -436,7 +441,7 @@ static void
 check_endpoint_memory(GgcFixedState *state)
 {
 	MemoryContext context = state->endpoint_context;
-	Size bytes = GetMemoryTotalSpace(context, false);
+	Size bytes = MemoryContextMemAllocated(context, false);
 
 	/* Only the two live frontier contexts are normally children here.  Do
 	 * not walk the context tree for every inserted endpoint, but still count
@@ -827,12 +832,27 @@ open_vertex_check(GgcFixedState *state, GgcOwnedFixedStage *owned)
 			GetUserId(), ACL_SELECT) != ACLCHECK_OK)
 		aclcheck_error(ACLCHECK_NO_PRIV, ACL_KIND_CLASS, RelationGetRelationName(rel));
 	old = MemoryContextSwitchTo(state->context);
-	owned->vertex_slot = graph_slot_create(rel, NULL);
+	owned->vertex_slot = NULL;
 	/* VM is a heap contract. Other TableAMs and non-MVCC snapshots retain
 	 * the ordinary table fetch path. This probe returns existence, no data. */
 	owned->vertex_index_only = graph_rel_is_row_table(rel) &&
 		IsMVCCSnapshot(state->startup_snapshot);
+	GgcIntegerScanKey(&owned->vertex_eq_key, idx->rd_opcintype[0],
+		BTEqualStrategyNumber, (Datum) 0);
+	owned->vertex_eq_key_ready = true;
 	MemoryContextSwitchTo(old);
+}
+
+static inline TupleTableSlot *
+ensure_vertex_slot(GgcFixedState *state, GgcOwnedFixedStage *owned)
+{
+	if (unlikely(owned->vertex_slot == NULL))
+	{
+		MemoryContext old = MemoryContextSwitchTo(state->context);
+		owned->vertex_slot = graph_slot_create(owned->vertex_relation, NULL);
+		MemoryContextSwitchTo(old);
+	}
+	return owned->vertex_slot;
 }
 
 /* Scalar, array and range probes share scan ownership and the VM pin contract.
@@ -848,7 +868,8 @@ rescan_vertex(GgcFixedState *state, uint32 stage_index, ScanKey keys,
 	Assert(owned != NULL);
 	if (owned->vertex_scan && owned->vertex_scan->numberOfKeys != nkeys)
 	{
-		ExecClearTuple(owned->vertex_slot);
+		if (owned->vertex_slot)
+			ExecClearTuple(owned->vertex_slot);
 		index_endscan(owned->vertex_scan);
 		owned->vertex_scan = NULL;
 	}
@@ -874,7 +895,8 @@ release_vertex_scan(GgcOwnedFixedStage *owned)
 {
 	/* Retain the allocation, but never a heap/index pin across a result or
 	 * edge batch. Invalidate the old position before changing scan mode. */
-	ExecClearTuple(owned->vertex_slot);
+	if (owned->vertex_slot)
+		ExecClearTuple(owned->vertex_slot);
 	index_rescan(owned->vertex_scan, NULL, owned->vertex_scan->numberOfKeys, NULL, 0);
 	owned->vertex_scan->xs_want_itup = false;
 }
@@ -893,8 +915,14 @@ vertex_visible(GgcFixedState *state, uint32 stage_index, Datum key)
 	if (!owned)
 		return true;
 	instr->vertex_probes++;
-	GgcIntegerScanKey(&scan_key, owned->vertex_index->rd_opcintype[0],
-		BTEqualStrategyNumber, key);
+	if (likely(owned->vertex_eq_key_ready))
+	{
+		scan_key = owned->vertex_eq_key;
+		scan_key.sk_argument = key;
+	}
+	else
+		GgcIntegerScanKey(&scan_key, owned->vertex_index->rd_opcintype[0],
+			BTEqualStrategyNumber, key);
 	/* VM proves existence, not values; a predicate requires the real row. */
 	index_only = owned->vertex_index_only && filter->vertex == NULL;
 	old = MemoryContextSwitchTo(state->context);
@@ -918,14 +946,15 @@ vertex_visible(GgcFixedState *state, uint32 stage_index, Datum key)
 			{
 				/* Same ordering and SSI contract as IndexOnlyNext: acquire the
 				 * TID from the index BEFORE observing the VM bit. */
-				PredicateLockPage(owned->vertex_relation,
-					ItemPointerGetBlockNumber(tid), state->startup_snapshot);
+				if (unlikely(IsolationIsSerializable()))
+					PredicateLockPage(owned->vertex_relation,
+						ItemPointerGetBlockNumber(tid), state->startup_snapshot);
 				instr->vertex_index_only++;
 				found = true;
 				break;
 			}
 			instr->vertex_heap_fetches++;
-			if (graph_index_fetch_heap(owned->vertex_scan, owned->vertex_slot))
+			if (graph_index_fetch_heap(owned->vertex_scan, ensure_vertex_slot(state, owned)))
 			{
 				found = true;
 				break;
@@ -936,7 +965,7 @@ vertex_visible(GgcFixedState *state, uint32 stage_index, Datum key)
 	{
 		instr->vertex_heap_fetches++;
 		found = graph_index_getnext_slot(owned->vertex_scan, ForwardScanDirection,
-			owned->vertex_slot);
+			ensure_vertex_slot(state, owned));
 	}
 	MemoryContextSwitchTo(old);
 	if (found && filter->vertex)
@@ -1081,12 +1110,37 @@ resolve_stage(GgcFixedState *state, GgcOwnedFixedStage *owned,
 			plan->direction == GGC_OUT ? plan->destination_attnum : plan->source_attnum,
 			plan->edge_identity_attnum};
 
+		owned->cover_offset[0] = -1;
+		owned->cover_offset[1] = -1;
 		for (int i = 0; i < 2; i++)
 			for (int j = 0; j < index->rd_index->indnatts; j++)
 				if (wanted[i] > 0 && index->rd_index->indkey.values[j] == wanted[i] &&
 					GgcIntegerKeyType(TupleDescAttr(RelationGetDescr(index), j)->atttypid) &&
 					index_can_return(index))
+				{
+					TupleDesc idesc = RelationGetDescr(index);
+					int off = 0;
+					bool fixed = true;
+
 					owned->cover_index[i] = j + 1;
+					owned->cover_int8[i] = (TupleDescAttr(idesc, j)->atttypid == INT8OID);
+					for (int k = 0; k < j; k++)
+					{
+						Form_pg_attribute a = TupleDescAttr(idesc, k);
+						if (a->attlen <= 0)
+						{
+							fixed = false;
+							break;
+						}
+						off = att_align_nominal(off, a->attalign) + a->attlen;
+					}
+					if (fixed)
+					{
+						off = att_align_nominal(off, TupleDescAttr(idesc, j)->attalign);
+						if (off >= 0 && off <= PG_INT16_MAX)
+							owned->cover_offset[i] = (int16) off;
+					}
+				}
 	}
 	/* Keep only the selected index's DDL lock through query execution. */
 	index_close(selected->index_relation, NoLock);
@@ -1144,6 +1198,8 @@ reuse_startup_metadata(GgcFixedState *state, GgcOwnedFixedStage *owned,
 	owned->opposite_type = previous->opposite_type;
 	owned->array_index_eligible = previous->array_index_eligible;
 	memcpy(owned->cover_index, previous->cover_index, sizeof(owned->cover_index));
+	memcpy(owned->cover_offset, previous->cover_offset, sizeof(owned->cover_offset));
+	memcpy(owned->cover_int8, previous->cover_int8, sizeof(owned->cover_int8));
 	owned->payload_type = previous->payload_type;
 	owned->payload_typlen = previous->payload_typlen;
 	owned->payload_typbyval = previous->payload_typbyval;
@@ -1497,7 +1553,7 @@ start_direct_reader(GgcFixedState *state, uint32 stage, GgcFactorNode *parent,
 
 		finish_direct_reader(state);
 		context = AllocSetContextCreate(state->context, "fixed factor index reader",
-			ALLOCSET_DEFAULT_SIZES);
+			ALLOCSET_SMALL_SIZES);
 		direct = (GgcFixedDirect *) MemoryContextAllocZero(context, sizeof(*direct));
 		direct->context = context;
 		direct->provider = provider;
@@ -1767,6 +1823,20 @@ next_heap_stream_row(GgcFixedState *state, GgcFactorRow *row)
 	return found;
 }
 
+static inline int64
+graph_itup_get_int64_fast(IndexTuple tuple, TupleDesc desc, AttrNumber attnum,
+						  int16 fixed_off, bool is_int8, Oid type, bool *isnull)
+{
+	if (likely(!IndexTupleHasNulls(tuple) && fixed_off >= 0 && is_int8))
+	{
+		int64 val;
+		memcpy(&val, (char *) tuple + MAXALIGN(sizeof(IndexTupleData)) + fixed_off, sizeof(val));
+		*isnull = false;
+		return val;
+	}
+	return GgcIntegerKeyValue(index_getattr(tuple, attnum, desc, isnull), type);
+}
+
 /* The B-tree returns these keys in ascending order. A single heap
  * block can cover several keys from the same array request. */
 static inline void
@@ -1775,17 +1845,23 @@ match_array_parent(GgcFixedDirect *direct, IndexScanDesc scan, IndexTuple tuple)
 	bool		isnull;
 	int64		key;
 
-	if (!tuple)
+	if (unlikely(!tuple))
 		elog(ERROR, "multi-key graph lease returned no index tuple");
-	key = GgcIntegerKeyValue(index_getattr(tuple, 1, scan->xs_itupdesc, &isnull),
-							 scan->indexRelation->rd_opcintype[0]);
-	if (isnull)
+	if (likely(!IndexTupleHasNulls(tuple) && scan->indexRelation->rd_opcintype[0] == INT8OID))
+	{
+		memcpy(&key, (char *) tuple + MAXALIGN(sizeof(IndexTupleData)), sizeof(key));
+		isnull = false;
+	}
+	else
+		key = GgcIntegerKeyValue(index_getattr(tuple, 1, scan->xs_itupdesc, &isnull),
+								 scan->indexRelation->rd_opcintype[0]);
+	if (unlikely(isnull))
 		elog(ERROR, "multi-key graph lease returned a null key");
 	while (direct->array_pos < direct->array_count &&
 		   direct->array_parents[direct->array_pos]->endpoint < key)
 		direct->array_pos++;
-	if (direct->array_pos == direct->array_count ||
-		direct->array_parents[direct->array_pos]->endpoint != key)
+	if (unlikely(direct->array_pos == direct->array_count ||
+		   direct->array_parents[direct->array_pos]->endpoint != key))
 		elog(ERROR, "multi-key graph lease returned an unexpected key");
 	direct->parent = direct->array_parents[direct->array_pos];
 }
@@ -1821,8 +1897,10 @@ read_direct_rows(GgcFixedState *state, GgcFactorRow *row,
 	const AttrNumber opposite_attnum = direct->request.direction == GGC_OUT ?
 		direct->request.destination_attnum : direct->request.source_attnum;
 	const Oid opposite_type = stage->opposite_type;
-	const uint32 capacity = endpoints || state->active_stage + 1 < state->stage_count ?
-		Min(direct->request.budget.max_candidates, GGC_FIXED_VIEW_BATCH_SIZE) : 1;
+	const uint32 capacity = endpoints ?
+		Min(direct->request.budget.max_candidates, GGC_ENDPOINT_CHUNK_MAX) :
+		(state->active_stage + 1 < state->stage_count ?
+			Min(direct->request.budget.max_candidates, GGC_FIXED_VIEW_BATCH_SIZE) : 1);
 
 	if (!direct->ops)
 		return next_heap_stream_row(state, row);
@@ -1830,7 +1908,8 @@ read_direct_rows(GgcFixedState *state, GgcFactorRow *row,
 		return false;
 	if (state->timing)
 		INSTR_TIME_SET_CURRENT_FAST(started);
-	if (endpoints && (!state->endpoint_set || !direct->multi_key ||
+	if (endpoints && (!state->endpoint_set ||
+		(!direct->multi_key && !direct->cover_eligible) ||
 		!btree_value_provider(direct->provider) || !max_values))
 		elog(ERROR, "invalid graph endpoint chunk request");
 	instr->direct_calls++;
@@ -1919,7 +1998,7 @@ read_direct_rows(GgcFixedState *state, GgcFactorRow *row,
 			direct->cover_slot = MakeSingleTupleTableSlot(
 				RelationGetDescr(scan->heapRelation), false, TableAmHeap);
 		}
-		if (!direct->slot)
+		if (!direct->cover_eligible && !direct->slot)
 		{
 			MemoryContextSwitchTo(direct->context);
 			direct->slot = graph_slot_create(scan->heapRelation, NULL);
@@ -1975,8 +2054,9 @@ read_direct_rows(GgcFixedState *state, GgcFactorRow *row,
 				/* Index TID first, VM second, matching IndexOnlyNext. Updates
 				 * clear VM before publishing their index changes. SSI still
 				 * needs the heap-page predicate lock when no heap is read. */
-				PredicateLockPage(scan->heapRelation, ItemPointerGetBlockNumber(&root),
-					scan->xs_snapshot);
+				if (unlikely(IsolationIsSerializable()))
+					PredicateLockPage(scan->heapRelation, ItemPointerGetBlockNumber(&root),
+						scan->xs_snapshot);
 				instr->edge_index_only++;
 				found = true;
 			}
@@ -1988,6 +2068,13 @@ read_direct_rows(GgcFixedState *state, GgcFactorRow *row,
 					ReleaseBuffer(direct->cover_vm);
 					direct->cover_vm = InvalidBuffer;
 				}
+				if (unlikely(!direct->slot))
+				{
+					MemoryContext prev = MemoryContextSwitchTo(direct->context);
+					direct->slot = graph_slot_create(scan->heapRelation, NULL);
+					MemoryContextSwitchTo(prev);
+					visible = direct->slot;
+				}
 				stats->tableam_fetches++;
 				instr->edge_heap_fetches++;
 				stats->heap_page_groups++;
@@ -1997,27 +2084,35 @@ read_direct_rows(GgcFixedState *state, GgcFactorRow *row,
 				elog(ERROR, "singleton factor reader requires one MVCC tuple per TID");
 			if (found)
 			{
+				int64		opp_val;
+
 				if (visible)
+				{
 					opposite = slot_getattr(visible, opposite_attnum, &isnull);
+					if (unlikely(isnull))
+						elog(ERROR, "visible graph edge has a null opposite endpoint");
+					opp_val = GgcIntegerKeyValue(opposite, opposite_type);
+				}
 				else
 				{
 					Assert(endpoints && direct->cover_eligible);
-					opposite = index_getattr(scan->xs_itup, stage->cover_index[0],
-						scan->xs_itupdesc, &isnull);
-					if (IndexTupleHasNulls(scan->xs_itup))
+					opp_val = graph_itup_get_int64_fast(scan->xs_itup, scan->xs_itupdesc,
+						stage->cover_index[0], stage->cover_offset[0], stage->cover_int8[0],
+						opposite_type, &isnull);
+					if (unlikely(isnull))
+						elog(ERROR, "visible graph edge has a null opposite endpoint");
+					if (unlikely(IndexTupleHasNulls(scan->xs_itup)))
 						(void) index_getattr(scan->xs_itup, stage->cover_index[1],
 							scan->xs_itupdesc, &identity_isnull);
 				}
-				if (isnull)
-					elog(ERROR, "visible graph edge has a null opposite endpoint");
 				row->parent = direct->parent;
-				row->opposite = GgcIntegerKeyValue(opposite, opposite_type);
+				row->opposite = opp_val;
 				row->opposite_handle = NULL;
 				row->slot = visible;
 				if (visible && visible != direct->cover_slot) { ItemPointerData _tid = graph_slot_get_tid(visible); if (!ItemPointerEquals(&root, &_tid)) stats->hot_redirects++; }
 				if (endpoints && !visible && !identity_isnull)
 				{
-					IndexTuple	items[GGC_FIXED_VIEW_BATCH_SIZE];
+					IndexTuple	items[GGC_ENDPOINT_CHUNK_MAX];
 					int			room = Min(lease->capacity - direct->lease_consumed,
 										   max_values - delivered) - 1;
 					int			more;
@@ -2028,25 +2123,29 @@ read_direct_rows(GgcFixedState *state, GgcFactorRow *row,
 					/* The first TID has passed VM and SSI checks. The additional
 					 * matches were copied under the very same index leaf pin
 					 * before observing that VM bit. No heap or AM allocation. */
-					Assert(room >= 0 && room < GGC_FIXED_VIEW_BATCH_SIZE);
+					Assert(room >= 0 && room < GGC_ENDPOINT_CHUNK_MAX);
 					more = graph_bt_next_block(scan, ItemPointerGetBlockNumber(&root),
 											items, room);
+					const int16 cov_off = stage->cover_offset[0];
+					const bool cov_i8 = stage->cover_int8[0];
 					for (int i = 0; i < more; i++)
 					{
-						match_array_parent(direct, scan, items[i]);
-						opposite = index_getattr(items[i], stage->cover_index[0],
-												scan->xs_itupdesc, &isnull);
-						if (isnull)
+						IndexTuple it = items[i];
+						if (direct->multi_key)
+							match_array_parent(direct, scan, it);
+						opp_val = graph_itup_get_int64_fast(it, scan->xs_itupdesc,
+							stage->cover_index[0], cov_off, cov_i8, opposite_type, &isnull);
+						if (unlikely(isnull))
 							elog(ERROR, "visible graph edge has a null opposite endpoint");
-						if (IndexTupleHasNulls(items[i]))
+						if (unlikely(IndexTupleHasNulls(it)))
 						{
-							(void) index_getattr(items[i], stage->cover_index[1],
+							(void) index_getattr(it, stage->cover_index[1],
 												scan->xs_itupdesc, &isnull);
 							if (isnull)
 								ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 												errmsg("visible graph edge has a null identity")));
 						}
-						endpoints[delivered + 1 + i] = GgcIntegerKeyValue(opposite, opposite_type);
+						endpoints[delivered + 1 + i] = opp_val;
 					}
 					consumed += more;
 					instr->edge_index_only += more;
@@ -3236,8 +3335,14 @@ flush_pending_vertices(GgcFixedState *state, uint32 depth,
 		{
 			array = construct_array(keys, nkeys, INT8OID,
 				sizeof(int64), FLOAT8PASSBYVAL, TYPALIGN_DOUBLE);
-			GgcIntegerScanKey(&scan_keys[0], owned->vertex_index->rd_opcintype[0],
-				BTEqualStrategyNumber, PointerGetDatum(array));
+			if (likely(owned->vertex_eq_key_ready))
+			{
+				scan_keys[0] = owned->vertex_eq_key;
+				scan_keys[0].sk_argument = PointerGetDatum(array);
+			}
+			else
+				GgcIntegerScanKey(&scan_keys[0], owned->vertex_index->rd_opcintype[0],
+					BTEqualStrategyNumber, PointerGetDatum(array));
 			scan_keys[0].sk_flags |= SK_SEARCHARRAY;
 		}
 		/* The returned key and the subsequent VM check both require the
@@ -3248,34 +3353,68 @@ flush_pending_vertices(GgcFixedState *state, uint32 depth,
 		if (state->btree_batch_route || state->btree_int8_compare)
 			graph_bt_batch_opts(owned->vertex_scan, state->btree_batch_route,
 							 state->btree_int8_compare);
-		while ((tid = index_getnext_tid(owned->vertex_scan, ForwardScanDirection)))
 		{
-			bool isnull;
-			int64 actual;
+			bool is_int8 = (owned->vertex_index->rd_opcintype[0] == INT8OID);
+			bool is_ustore = RelationIsUstoreFormat(owned->vertex_relation);
+			IndexTuple extra[GGC_ENDPOINT_BATCH_MAX];
 
-			CHECK_FOR_INTERRUPTS();
-			if (owned->vertex_scan->xs_recheck || !owned->vertex_scan->xs_itup)
-				elog(ERROR, "invalid graph vertex array index result");
-			actual = GgcIntegerKeyValue(index_getattr(owned->vertex_scan->xs_itup, 1,
-				owned->vertex_scan->xs_itupdesc, &isnull), owned->vertex_index->rd_opcintype[0]);
-			while (pos < nkeys && DatumGetInt64(keys[pos]) < actual)
-				pos++;
-			if (isnull || pos == nkeys || DatumGetInt64(keys[pos]) != actual)
-				elog(ERROR, "unexpected graph vertex array key");
-			if (graph_index_tuple_visible_index_only(owned->vertex_scan,
-					ItemPointerGetBlockNumber(tid), &owned->vertex_vm_buffer))
+			while ((tid = index_getnext_tid(owned->vertex_scan, ForwardScanDirection)))
 			{
-				PredicateLockPage(owned->vertex_relation,
-					ItemPointerGetBlockNumber(tid), state->startup_snapshot);
-				instr->vertex_index_only++;
-				visible[pos] = true;
-			}
-			else
-			{
-				instr->vertex_heap_fetches++;
-				if (graph_index_fetch_heap(owned->vertex_scan, owned->vertex_slot))
+				IndexTuple	itup = owned->vertex_scan->xs_itup;
+				bool		isnull = false;
+				int64		actual;
+
+				CHECK_FOR_INTERRUPTS();
+				if (unlikely(owned->vertex_scan->xs_recheck || !itup))
+					elog(ERROR, "invalid graph vertex array index result");
+				if (likely(!IndexTupleHasNulls(itup) && is_int8))
+					memcpy(&actual, (char *) itup + MAXALIGN(sizeof(IndexTupleData)), sizeof(actual));
+				else
+					actual = GgcIntegerKeyValue(index_getattr(itup, 1,
+						owned->vertex_scan->xs_itupdesc, &isnull), owned->vertex_index->rd_opcintype[0]);
+				while (pos < nkeys && DatumGetInt64(keys[pos]) < actual)
+					pos++;
+				if (unlikely(isnull || pos == nkeys || DatumGetInt64(keys[pos]) != actual))
+					elog(ERROR, "unexpected graph vertex array key");
+				if (graph_index_tuple_visible_index_only(owned->vertex_scan,
+						ItemPointerGetBlockNumber(tid), &owned->vertex_vm_buffer))
+				{
+					if (unlikely(IsolationIsSerializable()))
+						PredicateLockPage(owned->vertex_relation,
+							ItemPointerGetBlockNumber(tid), state->startup_snapshot);
+					instr->vertex_index_only++;
 					visible[pos] = true;
-				ExecClearTuple(owned->vertex_slot);
+					/* Drain remaining visible tuples on this pinned UBTree leaf page. */
+					if (likely(is_ustore && !IsolationIsSerializable()))
+					{
+						int more = graph_bt_next_block(owned->vertex_scan,
+							ItemPointerGetBlockNumber(tid), extra, GGC_ENDPOINT_BATCH_MAX);
+						for (int m = 0; m < more; m++)
+						{
+							IndexTuple eit = extra[m];
+							isnull = false;
+							if (likely(!IndexTupleHasNulls(eit) && is_int8))
+								memcpy(&actual, (char *) eit + MAXALIGN(sizeof(IndexTupleData)), sizeof(actual));
+							else
+								actual = GgcIntegerKeyValue(index_getattr(eit, 1,
+									owned->vertex_scan->xs_itupdesc, &isnull), owned->vertex_index->rd_opcintype[0]);
+							while (pos < nkeys && DatumGetInt64(keys[pos]) < actual)
+								pos++;
+							if (unlikely(isnull || pos == nkeys || DatumGetInt64(keys[pos]) != actual))
+								elog(ERROR, "unexpected graph vertex array key");
+							visible[pos] = true;
+						}
+						instr->vertex_index_only += more;
+					}
+				}
+				else
+				{
+					TupleTableSlot *vslot = ensure_vertex_slot(state, owned);
+					instr->vertex_heap_fetches++;
+					if (graph_index_fetch_heap(owned->vertex_scan, vslot))
+						visible[pos] = true;
+					ExecClearTuple(vslot);
+				}
 			}
 		}
 		release_vertex_scan(owned);
@@ -3509,50 +3648,111 @@ build_vertex_mask(GgcFixedState *state, uint32 depth, uint32 parents, bool *fail
 	mask = (GgcVertexMask *) factor_alloc(state, sizeof(*mask), true);
 	old = MemoryContextSwitchTo(state->context);
 	rescan_vertex(state, depth, NULL, 0, true);
-	while ((tid = index_getnext_tid(owned->vertex_scan, ForwardScanDirection)))
 	{
-		BlockNumber blk = ItemPointerGetBlockNumber(tid);
-		bool		isnull;
-		Datum		value;
-		uint64		key;
-		uint64	   *word;
+		bool is_int8 = (owned->vertex_index->rd_opcintype[0] == INT8OID);
+		bool is_ustore = RelationIsUstoreFormat(owned->vertex_relation);
+		IndexTuple extra[GGC_ENDPOINT_CHUNK_MAX];
 
-		CHECK_FOR_INTERRUPTS();
-		if (++scanned > GGC_MASK_SCAN_LIMIT || scanned > state->factor_capacity / 128)
+		while ((tid = index_getnext_tid(owned->vertex_scan, ForwardScanDirection)))
 		{
-			*failed = true;
-			break;
-		}
-		if (owned->vertex_scan->xs_recheck || !owned->vertex_scan->xs_itup)
-			elog(ERROR, "invalid graph vertex bitmap index result");
-		value = index_getattr(owned->vertex_scan->xs_itup, 1,
-							  owned->vertex_scan->xs_itupdesc, &isnull);
-		/* A unique index can predate SET NOT NULL. Dead NULL entries
-		 * cannot match any endpoint and have no integer Datum to decode. */
-		if (isnull)
-			continue;
-		key = (uint64) GgcIntegerKeyValue(value, owned->vertex_index->rd_opcintype[0]);
-		if (graph_index_tuple_visible_index_only(owned->vertex_scan, blk, &owned->vertex_vm_buffer))
-		{
-			PredicateLockPage(owned->vertex_relation, blk, state->startup_snapshot);
-			instr->vertex_index_only++;
-		}
-		else
-		{
-			bool visible = graph_index_fetch_heap(owned->vertex_scan, owned->vertex_slot);
+			BlockNumber blk = ItemPointerGetBlockNumber(tid);
+			IndexTuple	itup = owned->vertex_scan->xs_itup;
+			bool		isnull;
+			Datum		value;
+			uint64		key;
+			uint64	   *word;
 
-			instr->vertex_heap_fetches++;
-			ExecClearTuple(owned->vertex_slot);
-			if (!visible)
-				continue;
+			CHECK_FOR_INTERRUPTS();
+			if (++scanned > GGC_MASK_SCAN_LIMIT || scanned > state->factor_capacity / 128)
+			{
+				*failed = true;
+				break;
+			}
+			if (unlikely(owned->vertex_scan->xs_recheck || !itup))
+				elog(ERROR, "invalid graph vertex bitmap index result");
+			if (likely(!IndexTupleHasNulls(itup) && is_int8))
+			{
+				int64 v;
+				memcpy(&v, (char *) itup + MAXALIGN(sizeof(IndexTupleData)), sizeof(v));
+				key = (uint64) v;
+			}
+			else
+			{
+				value = index_getattr(itup, 1, owned->vertex_scan->xs_itupdesc, &isnull);
+				/* A unique index can predate SET NOT NULL. Dead NULL entries
+				 * cannot match any endpoint and have no integer Datum to decode. */
+				if (isnull)
+					continue;
+				key = (uint64) GgcIntegerKeyValue(value, owned->vertex_index->rd_opcintype[0]);
+			}
+			if (graph_index_tuple_visible_index_only(owned->vertex_scan, blk, &owned->vertex_vm_buffer))
+			{
+				instr->vertex_index_only++;
+				word = vertex_mask_word(mask, key, true);
+				if (unlikely(!word))
+				{
+					*failed = true;
+					break;
+				}
+				*word |= UINT64CONST(1) << (key & 63);
+
+				/* On Ustore+UBTree, drain remaining visible tuples on this pinned leaf page directly. */
+				if (likely(is_ustore))
+				{
+					uint32 limit_left = Min(GGC_MASK_SCAN_LIMIT, (uint32) (state->factor_capacity / 128)) - scanned;
+					int room = (int) Min((uint32) GGC_ENDPOINT_CHUNK_MAX, limit_left);
+					if (room > 0)
+					{
+						int more = graph_bt_next_block(owned->vertex_scan, blk, extra, room);
+						for (int i = 0; i < more; i++)
+						{
+							IndexTuple eit = extra[i];
+							if (likely(!IndexTupleHasNulls(eit) && is_int8))
+							{
+								int64 v;
+								memcpy(&v, (char *) eit + MAXALIGN(sizeof(IndexTupleData)), sizeof(v));
+								key = (uint64) v;
+							}
+							else
+							{
+								value = index_getattr(eit, 1, owned->vertex_scan->xs_itupdesc, &isnull);
+								if (isnull)
+									continue;
+								key = (uint64) GgcIntegerKeyValue(value, owned->vertex_index->rd_opcintype[0]);
+							}
+							word = vertex_mask_word(mask, key, true);
+							if (unlikely(!word))
+							{
+								*failed = true;
+								break;
+							}
+							*word |= UINT64CONST(1) << (key & 63);
+						}
+						scanned += more;
+						instr->vertex_index_only += more;
+						if (unlikely(*failed))
+							break;
+					}
+				}
+			}
+			else
+			{
+				TupleTableSlot *vslot = ensure_vertex_slot(state, owned);
+				bool visible = graph_index_fetch_heap(owned->vertex_scan, vslot);
+
+				instr->vertex_heap_fetches++;
+				ExecClearTuple(vslot);
+				if (!visible)
+					continue;
+				word = vertex_mask_word(mask, key, true);
+				if (unlikely(!word))
+				{
+					*failed = true;
+					break;
+				}
+				*word |= UINT64CONST(1) << (key & 63);
+			}
 		}
-		word = vertex_mask_word(mask, key, true);
-		if (!word)
-		{
-			*failed = true;
-			break;
-		}
-		*word |= UINT64CONST(1) << (key & 63);
 	}
 	release_vertex_scan(owned);
 	MemoryContextSwitchTo(old);
@@ -3615,11 +3815,13 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 		GgcPendingVertex *pending = NULL;
 		GgcFactorLayer *accum = NULL;
 		GgcVertexMask *mask = NULL;
+		GgcVertexMask *mask_template = NULL;
+		GgcOwnedFixedStage *mask_template_owner = NULL;
 		bool		mask_failed = false;
 		GgcFactorNode *stop = NULL;
 		bool		repeated;
 		int64 *chunk = NULL;
-		uint32 chunk_capacity = Min(GGC_FIXED_VIEW_BATCH_SIZE,
+		uint32 chunk_capacity = Min(GGC_ENDPOINT_CHUNK_MAX,
 			state->options.batch_budget.max_candidates);
 
 		CHECK_FOR_INTERRUPTS();
@@ -3684,9 +3886,31 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 			uint32 pending_count = 0;
 
 			/* Only a proven growing frontier keeps its consumed bits.
-			 * Otherwise each depth starts with a fresh membership set. */
+			 * Otherwise each depth starts with a fresh membership set, reusing
+			 * the same-snapshot read-only template for the same vertex owner. */
 			if (!accum && repeated && !mask_failed)
-				mask = build_vertex_mask(state, depth, input->nodes, &mask_failed);
+			{
+				GgcOwnedFixedStage *vowner = state->stages[depth].vertex_owner;
+				if (mask_template != NULL && mask_template_owner == vowner &&
+					input->nodes >= 1024 && state->factor_peak <= state->factor_capacity / 2)
+				{
+					mask = (GgcVertexMask *) factor_alloc(state, sizeof(*mask), false);
+					memcpy(mask, mask_template, sizeof(*mask));
+					state->vertex_mask_scans++;
+				}
+				else
+				{
+					mask = build_vertex_mask(state, depth, input->nodes, &mask_failed);
+					if (mask != NULL && mask_template == NULL &&
+						depth + 1 < state->stage_count &&
+						state->factor_peak <= state->factor_capacity / 2)
+					{
+						mask_template = (GgcVertexMask *) factor_alloc(state, sizeof(*mask_template), false);
+						memcpy(mask_template, mask, sizeof(*mask_template));
+						mask_template_owner = vowner;
+					}
+				}
+			}
 			if (mask)
 				order_masked_parents(state, input, stop);
 			state->instrumentation.peak_frontier_bindings = Max(
@@ -3697,7 +3921,8 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 				GgcFactorRow row;
 
 				cursor = factor_start_batch(state, depth, cursor, stop);
-				if (state->endpoint_pipeline && state->direct && state->direct->multi_key &&
+				if (state->endpoint_pipeline && state->direct &&
+					(state->direct->multi_key || state->direct->cover_eligible) &&
 					btree_value_provider(state->direct->provider))
 				{
 					uint32 count;
@@ -3705,14 +3930,37 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 					if (!chunk)
 						chunk = (int64 *) factor_alloc(state, chunk_capacity * sizeof(int64), false);
 					while ((count = read_direct_rows(state, &row, chunk, chunk_capacity)))
-						for (uint32 i = 0; i < count; i++)
+					{
+						if (unlikely(!mask && !mask_failed && depth > 0 &&
+									 output->nodes >= 512 && !state->factor_handles &&
+									 IsMVCCSnapshot(state->startup_snapshot) &&
+									 !IsolationIsSerializable()))
 						{
-							if (mask)
+							flush_pending_vertices(state, depth, output, pending, pending_count);
+							pending_count = 0;
+							mask = build_vertex_mask(state, depth, Max(input->nodes, 2048U), &mask_failed);
+							if (mask != NULL)
+							{
+								for (GgcFactorNode *n = output->head; n; n = n->next)
+								{
+									uint64 *w = vertex_mask_word(mask, (uint64) n->endpoint, false);
+									if (w)
+										*w &= ~(UINT64CONST(1) << ((uint64) n->endpoint & 63));
+								}
+							}
+						}
+						if (mask)
+						{
+							for (uint32 i = 0; i < count; i++)
 								admit_masked_key(state, output, mask, chunk[i]);
-							else
+						}
+						else
+						{
+							for (uint32 i = 0; i < count; i++)
 								consume_endpoint_key(state, depth, output, pending,
 													 &pending_count, chunk[i], NULL);
 						}
+					}
 					continue;
 				}
 				while (factor_read_row(state, &row))
@@ -3793,6 +4041,8 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 		}
 		if (mask)
 			pfree(mask);
+		if (mask_template)
+			pfree(mask_template);
 		state->factor_cursor = accum ? accum->head :
 			state->factor_layers[state->stage_count % 2].head;
 		/* No pin/lease or borrowed heap slot is exposed to the scalar sink. */

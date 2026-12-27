@@ -360,11 +360,27 @@ graph_prevpower2_32(uint32 num)
 #define pg_prevpower2_32(n) graph_prevpower2_32(n)
 #endif
 
-/* MemoryContext total bytes accounting (1:1 map to openGauss GetMemoryTotalSpace) */
+/* Lockless totalSpace accounting for private MemoryContexts (avoids PG_TRY/sigsetjmp in GetMemoryTotalSpace) */
 static inline Size
 graph_mcxt_mem_allocated(MemoryContext context, bool recurse)
 {
-    return GetMemoryTotalSpace(context, recurse);
+    if (unlikely(context == NULL)) {
+        return 0;
+    }
+    if (unlikely(MemoryContextIsShared(context))) {
+        return GetMemoryTotalSpace(context, recurse);
+    }
+#ifndef ENABLE_MEMORY_CHECK
+    Size total = ((AllocSet) context)->totalSpace;
+#else
+    Size total = ((AsanSet) context)->totalSpace;
+#endif
+    if (recurse) {
+        for (MemoryContext child = context->firstchild; child != NULL; child = child->nextchild) {
+            total += graph_mcxt_mem_allocated(child, true);
+        }
+    }
+    return total;
 }
 
 #ifndef MemoryContextMemAllocated

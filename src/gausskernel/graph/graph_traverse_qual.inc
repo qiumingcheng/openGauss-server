@@ -19,6 +19,12 @@ typedef struct TraverseQual
 	TraverseComparison op;
 	Datum		value;
 	int			integer_tie;
+	AttrNumber	src_idx_attno;
+	int16		src_idx_off;
+	bool		src_idx_int8;
+	AttrNumber	dst_idx_attno;
+	int16		dst_idx_off;
+	bool		dst_idx_int8;
 } TraverseQual;
 
 /*
@@ -224,6 +230,25 @@ bind_qual(GgcTraverseStore *store, JsonbSuperHeader obj)
 	qual->type = attr->atttypid;
 	qual->collation = attr->attcollation;
 	qual->op = op;
+	qual->src_idx_off = -1;
+	qual->dst_idx_off = -1;
+	if (element->source != NULL)
+	{
+		if (element->src.index != NULL && RelationIsUBTree(element->src.index))
+		{
+			qual->src_idx_attno = index_find_attno(element->src.index, qual->attno);
+			if (qual->src_idx_attno > 0)
+				qual->src_idx_off = compute_fixed_index_offset(element->src.index,
+					qual->src_idx_attno, &qual->src_idx_int8);
+		}
+		if (element->dst.index != NULL && RelationIsUBTree(element->dst.index))
+		{
+			qual->dst_idx_attno = index_find_attno(element->dst.index, qual->attno);
+			if (qual->dst_idx_attno > 0)
+				qual->dst_idx_off = compute_fixed_index_offset(element->dst.index,
+					qual->dst_idx_attno, &qual->dst_idx_int8);
+		}
+	}
 	qual->next = element->quals;
 	element->quals = qual;
 	if (op == TR_IS_NULL || op == TR_NOT_NULL)
@@ -317,13 +342,20 @@ GgcTraverseSetQuals(GgcTraverseStore *store, Jsonb *filters, Size budget)
 		for (int i = 0; i < store->nvertices; i++)
 			store->vertices[i].quals = NULL;
 		for (int i = 0; i < store->nedges; i++)
+		{
 			store->edges[i].quals = NULL;
+			store->edges[i].src_quals_covered = false;
+			store->edges[i].dst_quals_covered = false;
+		}
 		MemoryContextDelete(store->qual_context);
 		store->qual_context = NULL;
 	}
 	/* Existing bindings retain their tokens, not their visibility answers. */
 	if (store->visible)
+	{
 		MemSet(store->visible, 0, store->nvisible * sizeof(VisibleVertex));
+		store->visible_count = 0;
+	}
 	for (uint32 i = 0; i < store->ntokens; i++)
 		store->tokens[i]->visible = false;
 	store->weight_validated = false;
@@ -357,6 +389,22 @@ GgcTraverseSetQuals(GgcTraverseStore *store, Jsonb *filters, Size budget)
 					 errmsg("each graph filter must be a JSON object")));
 		bind_qual(store, item->binary.data);
 		MemoryContextReset(store->qual_scratch);
+	}
+	for (int i = 0; i < store->nedges; i++)
+	{
+		TraverseElement *edge = &store->edges[i];
+		bool src_ok = (edge->src.index != NULL && RelationIsUBTree(edge->src.index));
+		bool dst_ok = (edge->dst.index != NULL && RelationIsUBTree(edge->dst.index));
+
+		for (TraverseQual *q = edge->quals; q; q = q->next)
+		{
+			if (q->src_idx_attno <= 0)
+				src_ok = false;
+			if (q->dst_idx_attno <= 0)
+				dst_ok = false;
+		}
+		edge->src_quals_covered = src_ok;
+		edge->dst_quals_covered = dst_ok;
 	}
 	MemoryContextSwitchTo(old);
 }
@@ -412,6 +460,58 @@ property_compare(GgcTraverseStore *store, const TraverseQual *qual, Datum value)
 			elog(ERROR, "unexpected graph comparison type");
 	}
 	pg_unreachable();
+}
+
+static bool
+element_matches_itup(GgcTraverseStore *store, TraverseElement *element,
+					 bool incoming, TupleDesc idxdesc, IndexTuple itup)
+{
+	bool has_nulls = IndexTupleHasNulls(itup);
+
+	for (TraverseQual *qual = element->quals; qual; qual = qual->next)
+	{
+		AttrNumber	idx_attno = incoming ? qual->dst_idx_attno : qual->src_idx_attno;
+		int16		idx_off = incoming ? qual->dst_idx_off : qual->src_idx_off;
+		bool		idx_int8 = incoming ? qual->dst_idx_int8 : qual->src_idx_int8;
+		bool		isnull;
+		Datum		value;
+		int			cmp;
+
+		if (likely(!has_nulls && idx_off >= 0 && idx_int8))
+		{
+			int64 a;
+			int64 b;
+
+			if (qual->op == TR_IS_NULL)
+				return false;
+			if (qual->op == TR_NOT_NULL)
+				continue;
+			memcpy(&a, (char *) itup + MAXALIGN(sizeof(IndexTupleData)) + idx_off, sizeof(a));
+			b = DatumGetInt64(qual->value);
+			cmp = a < b ? -1 : a > b ? 1 : qual->integer_tie;
+		}
+		else
+		{
+			value = index_getattr(itup, idx_attno, idxdesc, &isnull);
+			if (qual->op == TR_IS_NULL || qual->op == TR_NOT_NULL)
+			{
+				if (isnull != (qual->op == TR_IS_NULL))
+					return false;
+				continue;
+			}
+			if (isnull)
+				return false;
+			cmp = property_compare(store, qual, value);
+		}
+		if ((qual->op == TR_EQ && cmp != 0) ||
+			(qual->op == TR_NE && cmp == 0) ||
+			(qual->op == TR_LT && cmp >= 0) ||
+			(qual->op == TR_LE && cmp > 0) ||
+			(qual->op == TR_GT && cmp <= 0) ||
+			(qual->op == TR_GE && cmp < 0))
+			return false;
+	}
+	return true;
 }
 
 static bool
@@ -514,7 +614,7 @@ static void
 validate_weights(GgcTraverseStore *store)
 {
 	TraverseElement *edge = store->edges;
-	TupleTableSlot *slot = edge->slot;
+	TupleTableSlot *slot = ensure_element_slot(store, edge);
 	MemoryContext old = MemoryContextSwitchTo(store->context);
 	TableScanDesc scan = tableam_scan_begin(edge->rel, store->snapshot, 0, NULL);
 

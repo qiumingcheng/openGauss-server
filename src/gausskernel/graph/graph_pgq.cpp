@@ -259,8 +259,8 @@ get_graph_opt_state(void)
         s->graph_btree_seek_hint = true;
         s->graph_btree_batch_route = true;
         s->graph_btree_int8_compare = true;
-        s->graph_endpoint_batch_size = 8;
-        s->graph_vertex_batch_size = 32;
+        s->graph_endpoint_batch_size = 32;
+        s->graph_vertex_batch_size = 128;
         u_sess->opt_cxt.graph_opt_cxt = s;
         MemoryContextSwitchTo(old);
     }
@@ -2191,6 +2191,20 @@ pgq_select_btree_index(PlannerInfo *root, Index rti, AttrNumber key,
 			 pgq_index_returns_attribute(candidate, identity)));
 		cost = pgq_btree_lookup_cost(root, rti, candidate, value,
 			input_rti, probes, indexonly, batch_size, cache);
+		/*
+		 * For dense Ustore+UBTree vertex visibility checks (probes >= 1024),
+		 * the executor uses a sorted SAOP batch or a single sequential leaf
+		 * scan (vertex bitmap mask), so total vertex-check work cannot exceed
+		 * a full sequential scan of the covering UBTree index itself.
+		 */
+		if (vertex && indexonly && probes >= 1024.0 &&
+			candidate->relam == UBTREE_AM_OID && candidate->pages > 0)
+		{
+			Cost full_scan = (Cost) candidate->pages * u_sess->attr.attr_sql.seq_page_cost +
+				(Cost) candidate->tuples * u_sess->attr.attr_sql.cpu_index_tuple_cost;
+			if (full_scan < cost)
+				cost = full_scan;
+		}
 		if (!OidIsValid(chosen) || cost < best ||
 			(cost == best && candidate->indexoid < chosen))
 		{

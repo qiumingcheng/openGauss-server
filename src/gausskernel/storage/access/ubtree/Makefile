@@ -1,6 +1,7 @@
 subdir = src/gausskernel/storage/access/ubtree
 top_builddir = ../../../../..
 include $(top_builddir)/src/Makefile.global
+override CXXFLAGS += -O3 -fexpensive-optimizations -faggressive-loop-optimizations
 
 ifneq "$(MAKECMDGOALS)" "clean"
   ifneq "$(MAKECMDGOALS)" "distclean"
