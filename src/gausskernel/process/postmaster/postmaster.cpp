@@ -438,6 +438,7 @@ static void PostmasterStateMachine(void);
 static void BackendInitialize(Port* port);
 static int BackendRun(Port* port);
 static int ServerLoop(void);
+extern "C" void og_dstore_init_inproc(void);
 static int BackendStartup(Port* port, bool isConnectHaPort);
 static void processCancelRequest(Port* port, void* pkt);
 static void processStopRequest(Port* port, void* pkt);
@@ -7528,6 +7529,7 @@ static void reaper(SIGNAL_ARGS)
             if ((IS_EXRTO_STANDBY_READ) && (g_instance.pid_cxt.UndoRecyclerPID!= 0)) {
                 signal_child(g_instance.pid_cxt.UndoRecyclerPID, SIGTERM);
             }
+            og_dstore_init_inproc();
             pmState = PM_RUN;
 
             if (t_thrd.postmaster_cxt.HaShmData && (t_thrd.postmaster_cxt.HaShmData->current_mode == STANDBY_MODE ||
@@ -9554,6 +9556,7 @@ static void PostmasterStateMachine(void)
         ereport(LOG, (errmsg("all server processes terminated; reinitializing")));
 
         if (SS_DISASTER_STANDBY_CLUSTER && g_instance.dms_cxt.SSClusterState == NODESTATE_PROMOTE_APPROVE) {
+            og_dstore_init_inproc();
             pmState = PM_RUN;
             return;
         }
@@ -10313,6 +10316,9 @@ extern void HLLT_Coverage_SaveCoverageData();
  *
  * Do NOT call exit() directly --- always go through here!
  */
+extern "C" void og_dstore_init_inproc(void);
+extern "C" void og_dstore_shutdown_inproc(void);
+
 void ExitPostmaster(int status)
 {
     /* should cleanup shared memory and kill all backends */
@@ -10351,6 +10357,9 @@ void ExitPostmaster(int status)
         TermMOT();  /* shutdown memory engine before codegen is destroyed */
     }
 #endif
+    if (g_instance.status != ImmediateShutdown) {
+        og_dstore_shutdown_inproc();
+    }
 
     if (ENABLE_THREAD_POOL_DN_LOGICCONN) {
         ProcessCommLogicTearDown();

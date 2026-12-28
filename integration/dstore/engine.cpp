@@ -38,11 +38,21 @@
 #include "index/dstore_index_interface.h"
 #include "table/dstore_table_interface.h"
 #include "transaction/dstore_transaction.h"
+#include "tuple/dstore_heap_tuple.h"
+#include "heap/dstore_heap_update.h"
+#include "heap/dstore_heap_scan.h"
+#include "index/dstore_index_handler.h"
 using namespace DSTORE;
 namespace tx = TransactionInterface;
 namespace heap = HeapInterface;
 
 static bool g_trace = false;
+static std::string g_storeDir = ".";
+
+static std::string storePath(const char *name)
+{
+    return g_storeDir + "/" + name;
+}
 
 static void require(bool test, const char *message)
 {
@@ -80,7 +90,7 @@ static void startEngine(bool bootstrap, const char *config)
     guc.foldPeriod = 20;
     guc.foldThreshold = 10;
     guc.foldLevel = 5;
-    guc.csnAssignmentIncrement = 1000;
+    guc.csnAssignmentIncrement = 1000000ULL;
     guc.lockHashTableSize = 256;
     guc.lockTablePartitionNum = 256;
     guc.enableLazyLock = (getenv("OG_DSTORE_LAZY_LOCK") != nullptr && getenv("OG_DSTORE_LAZY_LOCK")[0] == '1');
@@ -173,6 +183,11 @@ static void startEngine(bool bootstrap, const char *config)
         instance->BootstrapResDestroy();
     } else {
         CHECK_DS(instance->StartupInstance(&guc));
+        if (DSTORE::CsnMgr *cm = DSTORE::g_storageInstance ? DSTORE::g_storageInstance->GetCsnMgr() : nullptr) {
+            DSTORE::CommitSeqNo curCsn = 0;
+            if (cm->GetNextCsn(curCsn, false) == DSTORE::DSTORE_SUCC)
+                (void)cm->UpdateMaxReservedCsnIfNecessary(curCsn);
+        }
         CHECK_DS(sessionThread->InitStorageContext(g_defaultPdbId));
         CHECK_DS(sessionThread->InitTransactionRuntime(g_defaultPdbId, nullptr, nullptr));
     }
@@ -197,17 +212,18 @@ static void openHeap(bool create, StorageRelationData &target, SysClassTupDef &m
 {
     auto space = static_cast<TablespaceId>(TBS_ID::DEFAULT_TABLE_SPACE_ID);
     PageId segment;
+    std::string path = storePath(name);
     if (create) {
         CHECK_DS(tx::StartTrxCommand());
         CHECK_DS(tx::SetSnapShot());
         segment = TableSpace_Interface::AllocSegment(g_defaultPdbId, space, SegmentType::HEAP_SEGMENT_TYPE);
         require(segment.m_fileId != INVALID_VFS_FILE_ID, "allocate DStore heap segment");
         CHECK_DS(tx::CommitTrxCommand());
-        int fd = open(name, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        int fd = open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
         require(fd >= 0 && write(fd, &segment, sizeof(segment)) == sizeof(segment) &&
                 fsync(fd) == 0 && close(fd) == 0, "save heap root");
     } else {
-        int fd = open(name, O_RDONLY);
+        int fd = open(path.c_str(), O_RDONLY);
         require(fd >= 0 && read(fd, &segment, sizeof(segment)) == sizeof(segment) && close(fd) == 0,
                 "load heap root");
     }

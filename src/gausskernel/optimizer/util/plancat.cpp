@@ -897,7 +897,9 @@ void get_relation_info(PlannerInfo* root, RangeTblEntry* rte, RelOptInfo* rel)
                 } else {
 #endif
                     if (!RelationIsPartitioned(indexRelation)) { /* non-partitioned index */
-                        if (RELATION_CREATE_BUCKET(indexRelation)) {
+                        if (indexRelation->rd_node.spcNode == OgDstore::ROW_SPACE) {
+                            info->pages = indexRelation->rd_rel->relpages;
+                        } else if (RELATION_CREATE_BUCKET(indexRelation)) {
                             info->pages = RelationGetNumberOfBlocksInFork(indexRelation, MAIN_FORKNUM, true); 
                         } else {
                             info->pages = RelationGetNumberOfBlocks(indexRelation);
@@ -1481,6 +1483,8 @@ void estimate_rel_size(Relation rel, int32* attr_widths, RelPageType* pages, dou
                  * strongly recommanding to run ANALYZE command before submitting a
                  * query with partitioned HDFS tables.
                  */
+                curpages = rel->rd_rel->relpages;
+            } else if (rel->rd_node.spcNode == OgDstore::ROW_SPACE) {
                 curpages = rel->rd_rel->relpages;
             } else {
 #ifdef ENABLE_MULTIPLE_NODES

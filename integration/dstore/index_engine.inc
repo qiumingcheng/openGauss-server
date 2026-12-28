@@ -17,6 +17,7 @@ struct TableHeapEntry {
     uint64_t key;
     uint32_t dstoreRelId;
     PageId segment;
+    bool isFreshEmpty{false};
     StorageRelationData relData{};
     SysClassTupDef meta{};
     TupleDescData desc{};
@@ -42,6 +43,7 @@ struct CatMeta {
     uint64_t key;
     uint32_t dstoreRelId;
     PageId segment;
+    bool hasCommittedData{true};
 };
 
 static pthread_rwlock_t g_catRwLock = PTHREAD_RWLOCK_INITIALIZER;
@@ -135,7 +137,7 @@ static void initTableHeapEntry(TableHeapEntry *e)
     e->attr.attnotnull = true;
     e->attr.attlen = -1;
     e->attr.attalign = 'i';
-    e->attr.attcacheoff = -1;
+    e->attr.attcacheoff = 0;
     e->attr.atttypmod = -1;
     e->attr.attstorage = 'p';
     CHECK_DS(e->relData.Construct(g_defaultPdbId, e->dstoreRelId, &e->meta, &e->desc, DEFAULT_HEAP_FILLFACTOR, space));
@@ -168,7 +170,7 @@ static void initIndexTreeEntry(IndexTreeEntry *e)
     e->attr.attlen = 8;
     e->attr.attnum = 1;
     e->attr.attalign = 'd';
-    e->attr.attcacheoff = -1;
+    e->attr.attcacheoff = 0;
     e->attr.atttypmod = -1;
     e->attr.attstorage = 'p';
     e->buildInfo.indexAttrOffset[0] = 1;
@@ -189,7 +191,7 @@ static void allocatorWorkerMain()
         // Pre-open empty heap for initializing fresh B-trees
         StorageRelationData emptyHeap{};
         SysClassTupDef emptyMeta{};
-        openHeap(access("empty_idx", F_OK) != 0, emptyHeap, emptyMeta, "empty_idx", 16505);
+        openHeap(access(storePath("empty_idx").c_str(), F_OK) != 0, emptyHeap, emptyMeta, "empty_idx", 16505);
         StorageRelation heaps[] = {&emptyHeap};
 
         auto space = static_cast<TablespaceId>(TBS_ID::DEFAULT_TABLE_SPACE_ID);
@@ -279,9 +281,10 @@ static PageId allocateSegmentSafe(bool isTree, uint32_t db, uint32_t rel, uint32
     return req.segment;
 }
 
-static void appendCatalogFile(const char *path, const CatRecord &rec)
+static void appendCatalogFile(const char *name, const CatRecord &rec)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    std::string p = storePath(name);
+    int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     require(fd >= 0 && write(fd, &rec, sizeof(rec)) == sizeof(rec) && fsync(fd) == 0 && close(fd) == 0,
             "persist catalog record");
 }
@@ -290,26 +293,26 @@ static void loadRowCatalogs()
 {
     initInt8StrategyCache();
     // Load immutable POD metadata for dedicated table heaps
-    int fd = open("row_heaps.cat", O_RDONLY | O_CLOEXEC);
+    int fd = open(storePath("row_heaps.cat").c_str(), O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         CatRecord rec;
         while (read(fd, &rec, sizeof(rec)) == sizeof(rec)) {
             uint64_t k = makeRelKey(rec.db, rec.rel);
             if (g_tableHeapMeta.count(k)) continue;
-            g_tableHeapMeta[k] = {k, rec.dstoreRelId, PageId{static_cast<FileId>(rec.fileId), rec.blockId}};
+            g_tableHeapMeta[k] = {k, rec.dstoreRelId, PageId{static_cast<FileId>(rec.fileId), rec.blockId}, true};
             if (rec.dstoreRelId >= g_nextRelId)
                 g_nextRelId = rec.dstoreRelId + 1;
         }
         close(fd);
     }
     // Load immutable POD metadata for dedicated 1-column INT8 index B-trees
-    fd = open("row_trees.cat", O_RDONLY | O_CLOEXEC);
+    fd = open(storePath("row_trees.cat").c_str(), O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         CatRecord rec;
         while (read(fd, &rec, sizeof(rec)) == sizeof(rec)) {
             uint64_t k = makeRelKey(rec.db, rec.rel);
             if (g_indexTreeMeta.count(k)) continue;
-            g_indexTreeMeta[k] = {k, rec.dstoreRelId, PageId{static_cast<FileId>(rec.fileId), rec.blockId}};
+            g_indexTreeMeta[k] = {k, rec.dstoreRelId, PageId{static_cast<FileId>(rec.fileId), rec.blockId}, true};
             if (rec.dstoreRelId >= g_nextRelId)
                 g_nextRelId = rec.dstoreRelId + 1;
         }
@@ -344,6 +347,7 @@ struct ThreadCaches {
         e->key = m.key;
         e->dstoreRelId = m.dstoreRelId;
         e->segment = m.segment;
+        e->isFreshEmpty = !m.hasCommittedData;
         initTableHeapEntry(e);
         allHeaps[m.key] = e;
         return e;
@@ -415,7 +419,7 @@ static TableHeapEntry *getTableHeap(uint32_t db, uint32_t rel, bool createIfMiss
         if (!haveMeta) {
             uint32_t relId = g_nextRelId++;
             PageId seg = allocateSegmentSafe(false, db, rel, relId);
-            meta = {k, relId, seg};
+            meta = {k, relId, seg, false};
             CatRecord rec{db, rel, relId, seg.m_fileId, seg.m_blockId};
             appendCatalogFile("row_heaps.cat", rec);
             pthread_rwlock_wrlock(&g_catRwLock);
@@ -463,7 +467,7 @@ static IndexTreeEntry *getIndexTree(uint32_t db, uint32_t idxRel, bool createIfM
         if (!haveMeta) {
             uint32_t relId = g_nextRelId++;
             PageId seg = allocateSegmentSafe(true, db, idxRel, relId);
-            meta = {k, relId, seg};
+            meta = {k, relId, seg, false};
             CatRecord rec{db, idxRel, relId, seg.m_fileId, seg.m_blockId};
             appendCatalogFile("row_trees.cat", rec);
             pthread_rwlock_wrlock(&g_catRwLock);
@@ -510,6 +514,47 @@ static int applyIndexOp(uint32_t db, uint32_t idxRel, ds::RowOp op, uint64_t raw
     return 0;
 }
 
+#ifdef OG_DSTORE_INPROC
+struct FastBtreeInsert : public BtreeInsert {
+    FastBtreeInsert(StorageRelation indexRel, IndexInfo *indexInfo, ScanKey scanKey)
+        : BtreeInsert(indexRel, indexInfo, scanKey, false)
+    {}
+    void resetForNext(bool isUnique) noexcept
+    {
+        m_indexInfo->isUnique = isUnique;
+        Init();
+        m_retryCount = 0;
+        m_needRetrySearchBtree = false;
+        m_splitBuf = INVALID_BUFFER_DESC;
+        m_newRightBuf = INVALID_BUFFER_DESC;
+        m_oldRightBuf = INVALID_BUFFER_DESC;
+        m_needTruncateHikey = false;
+        m_scanKeyValues.scankeys[0].skFunc.fnMcxt = thrd->GetTransactionMemoryContext();
+    }
+};
+
+struct FastBtreeDelete : public BtreeDelete {
+    FastBtreeDelete(StorageRelation indexRel, IndexInfo *indexInfo, ScanKey scanKey)
+        : BtreeDelete(indexRel, indexInfo, scanKey)
+    {}
+    void resetForNext() noexcept
+    {
+        m_searchingTarget = nullptr;
+        m_delTuple = nullptr;
+        m_pagePayload = BtreePagePayload();
+        m_delOffset = INVALID_ITEM_OFFSET_NUMBER;
+        m_needRetry = false;
+        m_retryCount = 0;
+        m_needRetrySearchBtree = false;
+        m_splitBuf = INVALID_BUFFER_DESC;
+        m_newRightBuf = INVALID_BUFFER_DESC;
+        m_oldRightBuf = INVALID_BUFFER_DESC;
+        m_needTruncateHikey = false;
+        m_scanKeyValues.scankeys[0].skFunc.fnMcxt = thrd->GetTransactionMemoryContext();
+    }
+};
+#endif
+
 // Within-transaction reusable scan handlers (destroyed before CommitTrxCommand / cid change)
 struct TxScanCache {
     struct IdxSlot {
@@ -517,16 +562,48 @@ struct TxScanCache {
         uint32_t nkeys = 0;
         IndexScanHandler *scan = nullptr;
         uint64_t snapGen = 0;
+        bool isUnique = false;
     };
     struct HeapSlot {
         uint64_t heapKey = 0;
         HeapScanHandler *scan = nullptr;
         uint64_t snapGen = 0;
+        bool begun = false;
+#ifdef OG_DSTORE_INPROC
+        alignas(HeapScanHandler) unsigned char storage[sizeof(HeapScanHandler)];
+#endif
     };
+#ifdef OG_DSTORE_INPROC
+    struct UpdSlot {
+        uint64_t heapKey = 0;
+        HeapUpdateHandler *handler = nullptr;
+        alignas(HeapUpdateHandler) unsigned char storage[sizeof(HeapUpdateHandler)];
+    };
+    struct BtrInsSlot {
+        uint64_t idxKey = 0;
+        IndexInfo info{};
+        FastBtreeInsert *handler = nullptr;
+        alignas(FastBtreeInsert) unsigned char storage[sizeof(FastBtreeInsert)];
+    };
+    struct BtrDelSlot {
+        uint64_t idxKey = 0;
+        IndexInfo info{};
+        FastBtreeDelete *handler = nullptr;
+        alignas(FastBtreeDelete) unsigned char storage[sizeof(FastBtreeDelete)];
+    };
+#endif
     static constexpr int N = 4;
     IdxSlot idxs[N]{};
     HeapSlot heaps[N]{};
+#ifdef OG_DSTORE_INPROC
+    UpdSlot upds[N]{};
+    BtrInsSlot btrIns[N]{};
+    BtrDelSlot btrDel[N]{};
+#endif
     HeapInsertHandler *insertHandler = nullptr;
+#ifdef OG_DSTORE_INPROC
+    alignas(HeapInsertHandler) unsigned char insStorage[sizeof(HeapInsertHandler)];
+#endif
     uint64_t curSnapGen = 1;
 
     HeapInsertHandler *getInsertHandler()
@@ -536,6 +613,158 @@ struct TxScanCache {
         return insertHandler;
     }
 
+#ifdef OG_DSTORE_INPROC
+    // Persistent session-level insert/update/delete handlers: placement-new in session memory
+    // (never allocated in TopTransactionMemoryContext, so 100% safe across commits!)
+    HeapInsertHandler *getPersistInsertHandler()
+    {
+        if (!insertHandler) {
+            insertHandler = new (static_cast<void *>(insStorage), __FILE__, __LINE__, std::nothrow)
+                HeapInsertHandler(g_storageInstance, thrd, nullptr, false, false);
+        }
+        return insertHandler;
+    }
+
+    HeapUpdateHandler *getUpdateHandler(TableHeapEntry *he)
+    {
+        for (int i = 0; i < N; ++i) {
+            if (upds[i].handler && upds[i].heapKey == he->key)
+                return upds[i].handler;
+        }
+        int slot = static_cast<int>(he->key & (N - 1));
+        if (upds[slot].handler) {
+            upds[slot].handler->~HeapUpdateHandler();
+            upds[slot].handler = nullptr;
+        }
+        auto *uh = new (static_cast<void *>(upds[slot].storage), __FILE__, __LINE__, std::nothrow)
+            HeapUpdateHandler(g_storageInstance, thrd, &he->relData, false);
+        upds[slot].heapKey = he->key;
+        upds[slot].handler = uh;
+        return uh;
+    }
+
+    inline bool hasOpenHeapScan() const
+    {
+        for (int i = 0; i < N; ++i) {
+            if (heaps[i].scan && heaps[i].begun)
+                return true;
+        }
+        return false;
+    }
+
+    void releaseForTxEnd()
+    {
+        for (int i = 0; i < N; ++i) {
+            if (heaps[i].scan && heaps[i].begun) {
+                heap::EndScan(heaps[i].scan);
+                heaps[i].begun = false;
+            }
+        }
+        ++curSnapGen;
+    }
+
+    void destroyPersistHandlers()
+    {
+        AutoMemCxtSwitch smgrScope(thrd->GetSessionMemoryCtx());
+        for (int i = 0; i < N; ++i) {
+            if (idxs[i].scan) {
+                (void)IndexInterface::ScanEnd(idxs[i].scan);
+                idxs[i].scan = nullptr;
+                idxs[i].idxKey = 0;
+            }
+            if (heaps[i].scan) {
+                if (heaps[i].begun) {
+                    heap::EndScan(heaps[i].scan);
+                    heaps[i].begun = false;
+                }
+                heaps[i].scan->~HeapScanHandler();
+                heaps[i].scan = nullptr;
+                heaps[i].heapKey = 0;
+            }
+        }
+        if (insertHandler) {
+            insertHandler->~HeapInsertHandler();
+            insertHandler = nullptr;
+        }
+        for (int i = 0; i < N; ++i) {
+            if (upds[i].handler) {
+                upds[i].handler->~HeapUpdateHandler();
+                upds[i].handler = nullptr;
+                upds[i].heapKey = 0;
+            }
+            if (btrIns[i].handler) {
+                btrIns[i].handler->~FastBtreeInsert();
+                btrIns[i].handler = nullptr;
+                btrIns[i].idxKey = 0;
+            }
+            if (btrDel[i].handler) {
+                btrDel[i].handler->~FastBtreeDelete();
+                btrDel[i].handler = nullptr;
+                btrDel[i].idxKey = 0;
+            }
+        }
+    }
+
+    FastBtreeInsert *getBtreeInsert(IndexTreeEntry *e, bool isUnique)
+    {
+        for (int i = 0; i < N; ++i) {
+            if (btrIns[i].handler && btrIns[i].idxKey == e->key) {
+                btrIns[i].handler->resetForNext(isUnique);
+                return btrIns[i].handler;
+            }
+        }
+        int slot = static_cast<int>(e->key & (N - 1));
+        if (btrIns[slot].handler) {
+            btrIns[slot].handler->~FastBtreeInsert();
+            btrIns[slot].handler = nullptr;
+        }
+        AutoMemCxtSwitch smgrScope(thrd->GetSessionMemoryCtx());
+        btrIns[slot].info = e->buildInfo.baseInfo;
+        btrIns[slot].info.isUnique = isUnique;
+        ScanKeyData cmp[1] = {e->cmpKey};
+        cmp[0].skFunc.fnMcxt = thrd->GetTransactionMemoryContext();
+        auto *bi = new (static_cast<void *>(btrIns[slot].storage), __FILE__, __LINE__, std::nothrow)
+            FastBtreeInsert(&e->tree, &btrIns[slot].info, cmp);
+        require(bi != nullptr, "cached btree insert create");
+        btrIns[slot].idxKey = e->key;
+        btrIns[slot].handler = bi;
+        return bi;
+    }
+
+    void execBtreeDeleteFast(IndexTreeEntry *e, int64_t key, bool isNull, uint64_t rawTid, CommandId curCid)
+    {
+        FastBtreeDelete *bd = nullptr;
+        for (int i = 0; i < N; ++i) {
+            if (btrDel[i].handler && btrDel[i].idxKey == e->key) {
+                bd = btrDel[i].handler;
+                bd->resetForNext();
+                break;
+            }
+        }
+        if (!bd) {
+            int slot = static_cast<int>(e->key & (N - 1));
+            if (btrDel[slot].handler) {
+                btrDel[slot].handler->~FastBtreeDelete();
+                btrDel[slot].handler = nullptr;
+            }
+            AutoMemCxtSwitch smgrScope(thrd->GetSessionMemoryCtx());
+            btrDel[slot].info = e->buildInfo.baseInfo;
+            ScanKeyData cmp[1] = {e->cmpKey};
+            cmp[0].skFunc.fnMcxt = thrd->GetTransactionMemoryContext();
+            bd = new (static_cast<void *>(btrDel[slot].storage), __FILE__, __LINE__, std::nothrow)
+                FastBtreeDelete(&e->tree, &btrDel[slot].info, cmp);
+            require(bd != nullptr, "cached btree delete create");
+            btrDel[slot].idxKey = e->key;
+            btrDel[slot].handler = bd;
+        }
+        Datum values[1] = {static_cast<Datum>(key)};
+        bool nulls[1] = {isNull};
+        ItemPointerData tid(rawTid);
+        RetStatus res = bd->DeleteTuple(values, nulls, &tid, curCid);
+        CHECK_DS(res);
+    }
+#endif
+
     void bumpSnapshot()
     {
         ++curSnapGen;
@@ -543,8 +772,9 @@ struct TxScanCache {
 
     IndexScanHandler *getIdx(IndexTreeEntry *te, uint32_t nkeys, Snapshot snap)
     {
+        bool wantUniq = te->buildInfo.baseInfo.isUnique;
         for (int i = 0; i < N; ++i) {
-            if (idxs[i].scan && idxs[i].idxKey == te->key && idxs[i].nkeys == nkeys) {
+            if (idxs[i].scan && idxs[i].idxKey == te->key && idxs[i].nkeys == nkeys && idxs[i].isUnique == wantUniq) {
                 if (idxs[i].snapGen != curSnapGen) {
                     IndexInterface::IndexScanSetSnapshot(idxs[i].scan, snap);
                     idxs[i].snapGen = curSnapGen;
@@ -553,15 +783,27 @@ struct TxScanCache {
             }
         }
         int slot = static_cast<int>((te->key ^ nkeys) & (N - 1));
+#ifdef OG_DSTORE_INPROC
+        AutoMemCxtSwitch smgrScope(thrd->GetSessionMemoryCtx());
         if (idxs[slot].scan) {
             (void)IndexInterface::ScanEnd(idxs[slot].scan);
             idxs[slot].scan = nullptr;
         }
-        auto base = te->buildInfo.baseInfo;
-        IndexScanHandler *sc = IndexInterface::ScanBegin(&te->tree, &base, static_cast<int>(nkeys), 0);
+        IndexScanHandler *sc = IndexScanHandler::Create(&te->tree, &te->buildInfo.baseInfo,
+                                                        static_cast<int>(nkeys), 0, false, false);
+        require(sc != nullptr, "cached index scan create");
+        sc->SetStorageRelOid(te->dstoreRelId);
+        CHECK_DS(sc->BeginScan());
+#else
+        if (idxs[slot].scan) {
+            (void)IndexInterface::ScanEnd(idxs[slot].scan);
+            idxs[slot].scan = nullptr;
+        }
+        IndexScanHandler *sc = IndexInterface::ScanBegin(&te->tree, &te->buildInfo.baseInfo, static_cast<int>(nkeys), 0);
         require(sc != nullptr, "cached index scan begin");
+#endif
         IndexInterface::IndexScanSetSnapshot(sc, snap);
-        idxs[slot] = {te->key, nkeys, sc, curSnapGen};
+        idxs[slot] = {te->key, nkeys, sc, curSnapGen, wantUniq};
         return sc;
     }
 
@@ -569,29 +811,57 @@ struct TxScanCache {
     {
         for (int i = 0; i < N; ++i) {
             if (heaps[i].scan && heaps[i].heapKey == he->key) {
-                if (heaps[i].snapGen != curSnapGen) {
-                    heap::EndScan(heaps[i].scan);
+                if (!heaps[i].begun || heaps[i].snapGen != curSnapGen) {
+                    if (heaps[i].begun)
+                        heap::EndScan(heaps[i].scan);
                     CHECK_DS(heap::BeginScan(heaps[i].scan, snap));
+                    heaps[i].begun = true;
                     heaps[i].snapGen = curSnapGen;
                 }
                 return heaps[i].scan;
             }
         }
         int slot = static_cast<int>(he->key & (N - 1));
+#ifdef OG_DSTORE_INPROC
         if (heaps[slot].scan) {
-            heap::EndScan(heaps[slot].scan);
+            if (heaps[slot].begun) {
+                heap::EndScan(heaps[slot].scan);
+                heaps[slot].begun = false;
+            }
+            heaps[slot].scan->~HeapScanHandler();
+            heaps[slot].scan = nullptr;
+        }
+        AutoMemCxtSwitch smgrScope(thrd->GetSessionMemoryCtx());
+        auto *sc = new (static_cast<void *>(heaps[slot].storage), __FILE__, __LINE__, std::nothrow)
+            HeapScanHandler(g_storageInstance, thrd, &he->relData, false, false);
+        require(sc != nullptr, "cached heap scan placement-new");
+        CHECK_DS(heap::BeginScan(sc, snap));
+        heaps[slot].heapKey = he->key;
+        heaps[slot].scan = sc;
+        heaps[slot].snapGen = curSnapGen;
+        heaps[slot].begun = true;
+        return sc;
+#else
+        if (heaps[slot].scan) {
+            if (heaps[slot].begun)
+                heap::EndScan(heaps[slot].scan);
             heap::DestroyHeapScanHandler(heaps[slot].scan);
             heaps[slot].scan = nullptr;
+            heaps[slot].begun = false;
         }
         HeapScanHandler *sc = heap::CreateHeapScanHandler(&he->relData);
         require(sc != nullptr, "cached heap scan create");
         CHECK_DS(heap::BeginScan(sc, snap));
-        heaps[slot] = {he->key, sc, curSnapGen};
+        heaps[slot] = {he->key, sc, curSnapGen, true};
         return sc;
+#endif
     }
 
     void destroy()
     {
+#ifdef OG_DSTORE_INPROC
+        releaseForTxEnd();
+#else
         if (insertHandler) {
             heap::DestroyHeapInsertHandler(insertHandler);
             insertHandler = nullptr;
@@ -603,12 +873,16 @@ struct TxScanCache {
                 idxs[i].idxKey = 0;
             }
             if (heaps[i].scan) {
-                heap::EndScan(heaps[i].scan);
-                heap::DestroyHeapScanHandler(heaps[i].scan);
+                if (heaps[i].begun) {
+                    heap::EndScan(heaps[i].scan);
+                    heaps[i].begun = false;
+                }
+                heaps[i].scan->~HeapScanHandler();
                 heaps[i].scan = nullptr;
                 heaps[i].heapKey = 0;
             }
         }
+#endif
     }
 };
 
@@ -620,6 +894,7 @@ struct ActiveIdxScan {
     bool heapScanOwned = false;
     bool heapScanBegun = false;
     ScanDirection dir = ScanDirection::FORWARD_SCAN_DIRECTION;
+    ScanKeyData keys[4]{};
     std::vector<uint8_t> overflow;
     void close()
     {
@@ -643,17 +918,41 @@ struct ActiveIdxScan {
 
 static inline uint32_t align8(uint32_t n) { return (n + 7u) & ~7u; }
 
+static inline bool extractCol1Fast(HeapTuple *tuple, const char *&outRaw, uint32_t &outLen)
+{
+#ifdef OG_DSTORE_INPROC
+    HeapDiskTuple *dt = tuple->m_diskTuple;
+    if (__builtin_expect(dt != nullptr &&
+                         !dt->HasNull() && !dt->HasOid() && !dt->IsLinked() &&
+                         dt->m_info.val.m_hasVarwidth &&
+                         !dt->m_info.val.m_hasExternal &&
+                         !dt->m_info.val.m_HasInlineLobValue &&
+                         !dt->m_info.val.m_hasLobOffsetDir, 1)) {
+        // Fast path: 1-col NOT NULL inline varwidth bytea directly at aligned values offset
+        void *val = static_cast<void *>(dt->GetValues());
+        outRaw = static_cast<const char *>(VarDataAny(val));
+        outLen = static_cast<uint32_t>(DSTORE_VARSIZE_ANY_EXHDR(val));
+        return true;
+    }
+#endif
+    bool absent = false;
+    void *val = reinterpret_cast<void *>(TupleInterface::GetHeapAttr(tuple, 1, relation.attr, &absent));
+    if (absent || !val)
+        return false;
+    outRaw = static_cast<const char *>(VarDataAny(val));
+    outLen = static_cast<uint32_t>(DSTORE_VARSIZE_ANY_EXHDR(val));
+    return true;
+}
+
 static bool packHeapTupleIntoBuf(HeapTuple *tuple, uint8_t *buf, uint32_t cap, uint32_t &pos,
                                  std::vector<uint8_t> *overflow = nullptr)
 {
     if (!tuple)
         return true;
-    bool absent = false;
-    void *val = reinterpret_cast<void *>(TupleInterface::GetHeapAttr(tuple, 1, relation.attr, &absent));
-    if (absent || !val)
+    const char *raw = nullptr;
+    uint32_t len = 0;
+    if (!extractCol1Fast(tuple, raw, len))
         return true;
-    const char *raw = static_cast<const char *>(VarDataAny(val));
-    uint32_t len = static_cast<uint32_t>(DSTORE_VARSIZE_ANY_EXHDR(val));
     uint32_t need = sizeof(ds::PackedRowHdr) + align8(len);
     if (pos + need > cap) {
         if (overflow) {
@@ -671,32 +970,45 @@ static bool packHeapTupleIntoBuf(HeapTuple *tuple, uint8_t *buf, uint32_t cap, u
     return true;
 }
 
-static void runIndexLookupRows(ds::ShmChannel *shm, ActiveIdxScan &active, TxScanCache &txCache,
-                               const ds::RowCommand &q, bool allowCache)
+struct RowIOBuf {
+    const uint8_t *req_data;
+    uint32_t req_len;
+    uint8_t *resp_data;
+    uint32_t resp_cap;
+    uint32_t resp_len;
+    uint32_t resp_more;
+    ds::RowReply reply;
+};
+
+static void runIndexLookupRowsIO(RowIOBuf &io, ActiveIdxScan &active, TxScanCache &txCache,
+                                 const ds::RowCommand &q, bool allowCache,
+                                 DstoreMemoryContext scratchCtx = nullptr)
 {
     active.close();
-    require(shm->req_len >= sizeof(ds::LookupRowsHdr), "lookup hdr");
+    require(io.req_len >= sizeof(ds::LookupRowsHdr), "lookup hdr");
     ds::LookupRowsHdr hdr;
-    memcpy(&hdr, shm->data, sizeof(hdr));
+    memcpy(&hdr, io.req_data, sizeof(hdr));
     require(hdr.nkeys <= 4, "lookup nkeys");
 
     IndexTreeEntry *te = getIndexTree(q.db, q.rel, false);
     TableHeapEntry *he = getTableHeap(q.db, hdr.heap_rel, false, nullptr);
     if (!te || !he) {
-        shm->resp_len = 0;
-        shm->resp_more = 0;
-        shm->reply = {0, 0, 0};
+        io.resp_len = 0;
+        io.resp_more = 0;
+        io.reply = {0, 0, 0};
         return;
     }
+    if ((q.param & ds::FLAG_UNIQUE_IDX) != 0)
+        te->buildInfo.baseInfo.isUnique = true;
 
-    ScanKeyData keys[4]{};
     for (uint32_t i = 0; i < hdr.nkeys; ++i) {
-        keys[i].skAttno = 1;
-        keys[i].skArgument = static_cast<Datum>(hdr.keys[i].value);
-        keys[i].skStrategy = static_cast<uint16_t>(hdr.keys[i].strategy);
-        if (hdr.keys[i].flags & 0x200)
-            keys[i].skFlags = SCAN_KEY_ISNULL | SCAN_KEY_SEARCHNULL;
-        initTreeFunc(keys[i], keys[i].skStrategy);
+        active.keys[i].skFlags = (hdr.keys[i].flags & 0x200) ? (SCAN_KEY_ISNULL | SCAN_KEY_SEARCHNULL) : 0;
+        active.keys[i].skAttno = 1;
+        active.keys[i].skStrategy = static_cast<uint16_t>(hdr.keys[i].strategy);
+        active.keys[i].skArgument = static_cast<Datum>(hdr.keys[i].value);
+        initTreeFunc(active.keys[i], active.keys[i].skStrategy);
+        if (scratchCtx)
+            active.keys[i].skFunc.fnMcxt = scratchCtx;
     }
 
     auto snap = thrd->GetActiveTransaction()->GetSnapshot();
@@ -707,8 +1019,7 @@ static void runIndexLookupRows(ds::ShmChannel *shm, ActiveIdxScan &active, TxSca
         active.heapScanOwned = false;
         active.heapScanBegun = true;
     } else {
-        auto base = te->buildInfo.baseInfo;
-        active.idxScan = IndexInterface::ScanBegin(&te->tree, &base, static_cast<int>(hdr.nkeys), 0);
+        active.idxScan = IndexInterface::ScanBegin(&te->tree, &te->buildInfo.baseInfo, static_cast<int>(hdr.nkeys), 0);
         require(active.idxScan != nullptr, "index scan begin");
         active.idxScanOwned = true;
         IndexInterface::IndexScanSetSnapshot(active.idxScan, snap);
@@ -718,11 +1029,12 @@ static void runIndexLookupRows(ds::ShmChannel *shm, ActiveIdxScan &active, TxSca
         CHECK_DS(heap::BeginScan(active.heapScan, snap));
         active.heapScanBegun = true;
     }
-    CHECK_DS(IndexInterface::ScanRescan(active.idxScan, hdr.nkeys ? keys : nullptr));
+    CHECK_DS(IndexInterface::ScanRescan(active.idxScan, hdr.nkeys ? active.keys : nullptr));
     active.dir = hdr.backward ? ScanDirection::BACKWARD_SCAN_DIRECTION : ScanDirection::FORWARD_SCAN_DIRECTION;
 
     uint32_t pos = 0;
-    uint32_t maxChunk = ds::SHM_DATA_BYTES;
+    uint32_t maxChunk = io.resp_cap;
+    uint32_t rowCount = 0;
     bool more = false;
     for (;;) {
         bool found = false, recheck = false;
@@ -733,39 +1045,48 @@ static void runIndexLookupRows(ds::ShmChannel *shm, ActiveIdxScan &active, TxSca
         HeapTuple *tup = heap::FetchTuple(active.heapScan, tid);
         if (!tup)
             continue;
-        if (!packHeapTupleIntoBuf(tup, shm->data, maxChunk, pos, &active.overflow)) {
+        if (!packHeapTupleIntoBuf(tup, io.resp_data, maxChunk, pos, &active.overflow)) {
             more = true;
             break;
         }
-        if (pos >= maxChunk - 16384) {
+        ++rowCount;
+        if (scratchCtx && (rowCount & 63u) == 0u)
+            DstoreMemoryContextReset(scratchCtx);
+        if (hdr.max_rows > 0 && rowCount >= hdr.max_rows) {
+            more = true;
+            break;
+        }
+        if (maxChunk > 32768u && pos >= maxChunk - 16384u) {
             more = true;
             break;
         }
     }
     if (!more)
         active.close();
-    shm->resp_len = pos;
-    shm->resp_more = more ? 1u : 0u;
-    shm->reply = {0, pos, 0};
+    io.resp_len = pos;
+    io.resp_more = more ? 1u : 0u;
+    io.reply = {0, pos, 0};
 }
 
-static void runIndexLookupMore(ds::ShmChannel *shm, ActiveIdxScan &active)
+static void runIndexLookupMoreIO(RowIOBuf &io, ActiveIdxScan &active,
+                                 DstoreMemoryContext scratchCtx = nullptr)
 {
     if (!active.idxScan && active.overflow.empty()) {
-        shm->resp_len = 0;
-        shm->resp_more = 0;
-        shm->reply = {0, 0, 0};
+        io.resp_len = 0;
+        io.resp_more = 0;
+        io.reply = {0, 0, 0};
         return;
     }
     uint32_t pos = 0;
-    uint32_t maxChunk = ds::SHM_DATA_BYTES;
+    uint32_t maxChunk = io.resp_cap;
     if (!active.overflow.empty()) {
-        require(active.overflow.size() <= maxChunk, "overflow exceeds shm");
-        memcpy(shm->data, active.overflow.data(), active.overflow.size());
+        require(active.overflow.size() <= maxChunk, "overflow exceeds resp buffer");
+        memcpy(io.resp_data, active.overflow.data(), active.overflow.size());
         pos = static_cast<uint32_t>(active.overflow.size());
         active.overflow.clear();
     }
     bool more = false;
+    uint32_t rowCount = 0;
     while (active.idxScan) {
         bool found = false, recheck = false;
         CHECK_DS(IndexInterface::ScanNext(active.idxScan, active.dir, &found, &recheck));
@@ -775,31 +1096,34 @@ static void runIndexLookupMore(ds::ShmChannel *shm, ActiveIdxScan &active)
         HeapTuple *tup = heap::FetchTuple(active.heapScan, tid);
         if (!tup)
             continue;
-        if (!packHeapTupleIntoBuf(tup, shm->data, maxChunk, pos, &active.overflow)) {
+        if (!packHeapTupleIntoBuf(tup, io.resp_data, maxChunk, pos, &active.overflow)) {
             more = true;
             break;
         }
-        if (pos >= maxChunk - 16384) {
+        ++rowCount;
+        if (scratchCtx && (rowCount & 63u) == 0u)
+            DstoreMemoryContextReset(scratchCtx);
+        if (maxChunk > 32768u && pos >= maxChunk - 16384u) {
             more = true;
             break;
         }
     }
     if (!more)
         active.close();
-    shm->resp_len = pos;
-    shm->resp_more = more ? 1u : 0u;
-    shm->reply = {0, pos, 0};
+    io.resp_len = pos;
+    io.resp_more = more ? 1u : 0u;
+    io.reply = {0, pos, 0};
 }
 
-static void runIndexAddBatch(ds::ShmChannel *shm, const ds::RowCommand &q)
+static void runIndexAddBatchIO(RowIOBuf &io, const ds::RowCommand &q)
 {
-    uint32_t n = shm->req_len / sizeof(ds::BatchIndexEntry);
+    uint32_t n = io.req_len / sizeof(ds::BatchIndexEntry);
     if (n == 0) {
-        shm->resp_len = 0;
-        shm->reply = {0, 0, 0};
+        io.resp_len = 0;
+        io.reply = {0, 0, 0};
         return;
     }
-    const auto *entries = reinterpret_cast<const ds::BatchIndexEntry *>(shm->data);
+    const auto *entries = reinterpret_cast<const ds::BatchIndexEntry *>(io.req_data);
     // Copy & sort by key in RAM so B-tree inserts hit sequential rightmost leaf pages!
     std::vector<ds::BatchIndexEntry> sorted(entries, entries + n);
     std::sort(sorted.begin(), sorted.end(), [](const ds::BatchIndexEntry &a, const ds::BatchIndexEntry &b) {
@@ -825,8 +1149,8 @@ static void runIndexAddBatch(ds::ShmChannel *shm, const ds::RowCommand &q)
         bool unique = true;
         auto res = IndexInterface::Insert(common, false, true, &unique);
         if (!unique) {
-            shm->resp_len = 0;
-            shm->reply = {0, 0, 1};
+            io.resp_len = 0;
+            io.reply = {0, 0, 1};
             return;
         }
         CHECK_DS(res);
@@ -835,8 +1159,8 @@ static void runIndexAddBatch(ds::ShmChannel *shm, const ds::RowCommand &q)
             journal->capture(jc, ent.tid, reinterpret_cast<const char *>(&ent.key), sizeof(ent.key));
         }
     }
-    shm->resp_len = 0;
-    shm->reply = {0, 0, 0};
+    io.resp_len = 0;
+    io.reply = {0, 0, 0};
 }
 
 // Native bottom-up DStore BtreeBuild directly scanning the dedicated table heap.
@@ -847,45 +1171,31 @@ static int execIndexBuildFast(uint32_t db, uint32_t idxRel, const ds::IndexBuild
     outTuples = 0;
     TableHeapEntry *he = getTableHeap(db, hdr.heap_rel, false);
     if (!he) {
-        // Empty table: just ensure an empty B-tree segment exists
-        (void)getIndexTree(db, idxRel, true);
+        // Empty table (e.g. CREATE TABLE ... PRIMARY KEY): defer segment creation so
+        // subsequent bulk-load FLAG_DEFER_IDX -> INDEX_BUILD_FAST sees a clean !haveMeta!
         return 0;
     }
     if (hdr.attcacheoff < 0)
         return 2; // ask client to fall back to INDEX_ADD_BATCH
 
-    // Allocate a brand-new uninitialized INDEX_SEGMENT_TYPE for native bottom-up BtreeBuild.
+    // Always allocate a brand-new uninitialized INDEX_SEGMENT_TYPE for native bottom-up BtreeBuild.
     // Publish into g_indexTreeMeta + row_trees.cat ONLY after build succeeds so fallback stays spotless!
     uint64_t k = makeRelKey(db, idxRel);
     CatMeta meta{};
-    bool newlyCreated = false;
     IndexTreeEntry *e = nullptr;
     {
-        bool haveMeta = false;
-        pthread_rwlock_rdlock(&g_catRwLock);
-        auto it = g_indexTreeMeta.find(k);
-        if (it != g_indexTreeMeta.end()) {
-            meta = it->second;
-            haveMeta = true;
-        }
-        pthread_rwlock_unlock(&g_catRwLock);
-        if (haveMeta) {
-            e = tl_cache->openTreeLocal(meta);
-        } else {
-            std::lock_guard<std::mutex> alk(g_allocMutex);
-            uint32_t relId = g_nextRelId++;
-            PageId seg = allocateSegmentSafe(true, db, idxRel, relId, true);
-            meta = {k, relId, seg};
-            e = new IndexTreeEntry();
-            e->key = k;
-            e->dstoreRelId = relId;
-            e->segment = seg;
-            initIndexTreeEntry(e);
-            newlyCreated = true;
-        }
+        std::lock_guard<std::mutex> alk(g_allocMutex);
+        uint32_t relId = g_nextRelId++;
+        PageId seg = allocateSegmentSafe(true, db, idxRel, relId, true);
+        meta = {k, relId, seg, true};
+        e = new IndexTreeEntry();
+        e->key = k;
+        e->dstoreRelId = relId;
+        e->segment = seg;
+        initIndexTreeEntry(e);
     }
 
-    bool needFallback = false;
+    std::atomic<bool> needFallback{false};
     IndexBuildInfo binfo = e->buildInfo;
     binfo.indexAttrOffset[0] = 0; // Use exprCallback values[0]/isNulls[0] directly!
     binfo.baseInfo.isUnique = (hdr.is_unique != 0);
@@ -900,15 +1210,14 @@ static int execIndexBuildFast(uint32_t db, uint32_t idxRel, const ds::IndexBuild
         auto *tup = reinterpret_cast<HeapTuple *>(fc->prealloc_arg[0]);
         auto *vals = reinterpret_cast<Datum *>(fc->prealloc_arg[1]);
         auto *nulls = reinterpret_cast<bool *>(fc->prealloc_arg[2]);
-        bool absent = false;
-        void *val = reinterpret_cast<void *>(TupleInterface::GetHeapAttr(tup, 1, relation.attr, &absent));
-        if (absent || !val) {
+        const char *rawPtr = nullptr;
+        uint32_t len = 0;
+        if (!extractCol1Fast(tup, rawPtr, len)) {
             nulls[0] = true;
             vals[0] = 0;
             return static_cast<Datum>(DSTORE_SUCC);
         }
-        const uint8_t *raw = reinterpret_cast<const uint8_t *>(VarDataAny(val));
-        uint32_t len = static_cast<uint32_t>(DSTORE_VARSIZE_ANY_EXHDR(val));
+        const uint8_t *raw = reinterpret_cast<const uint8_t *>(rawPtr);
         uint16_t infomask = 0;
         memcpy(&infomask, raw + hdr.off_infomask, sizeof(infomask));
         uint8_t hoff = raw[hdr.off_hoff];
@@ -917,7 +1226,7 @@ static int execIndexBuildFast(uint32_t db, uint32_t idxRel, const ds::IndexBuild
             const uint8_t *bits = raw + hdr.off_bits;
             for (int c = 0; c < attIdx; ++c) {
                 if ((bits[c >> 3] & (1u << (c & 7))) == 0) {
-                    needFallback = true;
+                    needFallback.store(true, std::memory_order_relaxed);
                     return static_cast<Datum>(DSTORE_FAIL);
                 }
             }
@@ -930,20 +1239,20 @@ static int execIndexBuildFast(uint32_t db, uint32_t idxRel, const ds::IndexBuild
         uint32_t pos = static_cast<uint32_t>(hoff) + static_cast<uint32_t>(hdr.attcacheoff);
         int64_t key = 0;
         if (hdr.atttypid == 20u) { // INT8OID
-            if (pos + 8 > len) { needFallback = true; return static_cast<Datum>(DSTORE_FAIL); }
+            if (pos + 8 > len) { needFallback.store(true, std::memory_order_relaxed); return static_cast<Datum>(DSTORE_FAIL); }
             memcpy(&key, raw + pos, 8);
         } else if (hdr.atttypid == 23u) { // INT4OID
-            if (pos + 4 > len) { needFallback = true; return static_cast<Datum>(DSTORE_FAIL); }
+            if (pos + 4 > len) { needFallback.store(true, std::memory_order_relaxed); return static_cast<Datum>(DSTORE_FAIL); }
             int32_t v32 = 0;
             memcpy(&v32, raw + pos, 4);
             key = v32;
         } else if (hdr.atttypid == 21u) { // INT2OID
-            if (pos + 2 > len) { needFallback = true; return static_cast<Datum>(DSTORE_FAIL); }
+            if (pos + 2 > len) { needFallback.store(true, std::memory_order_relaxed); return static_cast<Datum>(DSTORE_FAIL); }
             int16_t v16 = 0;
             memcpy(&v16, raw + pos, 2);
             key = v16;
         } else {
-            needFallback = true;
+            needFallback.store(true, std::memory_order_relaxed);
             return static_cast<Datum>(DSTORE_FAIL);
         }
         nulls[0] = false;
@@ -953,23 +1262,40 @@ static int execIndexBuildFast(uint32_t db, uint32_t idxRel, const ds::IndexBuild
 
     ScanKeyData cmp = e->cmpKey;
     cmp.skFunc.fnMcxt = thrd->GetTransactionMemoryContext();
+#ifdef OG_DSTORE_INPROC
+    static const int kBuildWorkers = []() {
+        const char *env = getenv("OG_DSTORE_BUILD_WORKERS");
+        return env ? atoi(env) : 4;
+    }();
+    RetStatus res = (kBuildWorkers >= 2)
+                        ? IndexInterface::BuildParallel(&e->tree, &cmp, &binfo, kBuildWorkers)
+                        : IndexInterface::Build(&e->tree, &cmp, &binfo);
+#else
     RetStatus res = IndexInterface::Build(&e->tree, &cmp, &binfo);
-    if (needFallback || binfo.duplicateTuple != nullptr || res != DSTORE_SUCC) {
-        if (newlyCreated) {
-            StorageTableInterface::DestroyBtreeSmgr(e->tree.btreeSmgr);
-            delete e;
-        }
-        if (needFallback)
+#endif
+    if (needFallback.load(std::memory_order_relaxed) || binfo.duplicateTuple != nullptr || res != DSTORE_SUCC) {
+        StorageTableInterface::DestroyBtreeSmgr(e->tree.btreeSmgr);
+        delete e;
+        if (needFallback.load(std::memory_order_relaxed))
             return 2;
         return 1;
     }
-    if (newlyCreated) {
+    {
         std::lock_guard<std::mutex> alk(g_allocMutex);
         CatRecord rec{db, idxRel, meta.dstoreRelId, meta.segment.m_fileId, meta.segment.m_blockId};
         appendCatalogFile("row_trees.cat", rec);
         pthread_rwlock_wrlock(&g_catRwLock);
         g_indexTreeMeta[k] = meta;
+        auto hit = g_tableHeapMeta.find(he->key);
+        if (hit != g_tableHeapMeta.end())
+            hit->second.hasCommittedData = true;
         pthread_rwlock_unlock(&g_catRwLock);
+        he->isFreshEmpty = false;
+        auto oldIt = tl_cache->allTrees.find(k);
+        if (oldIt != tl_cache->allTrees.end() && oldIt->second != nullptr) {
+            StorageTableInterface::DestroyBtreeSmgr(oldIt->second->tree.btreeSmgr);
+            delete oldIt->second;
+        }
         tl_cache->allTrees[k] = e;
         int slot = (idxRel ^ (idxRel >> 4)) & (ThreadCaches::N - 1);
         tl_cache->trees[slot] = {k, e};
@@ -982,13 +1308,51 @@ static int execIndexBuildFast(uint32_t db, uint32_t idxRel, const ds::IndexBuild
     return 0;
 }
 
-static void runIndexBuildFast(ds::ShmChannel *shm, const ds::RowCommand &q)
+static void runIndexBuildFastIO(RowIOBuf &io, const ds::RowCommand &q)
 {
-    require(shm->req_len == sizeof(ds::IndexBuildFastHdr), "index build fast hdr");
+    require(io.req_len == sizeof(ds::IndexBuildFastHdr), "index build fast hdr");
     ds::IndexBuildFastHdr hdr;
-    memcpy(&hdr, shm->data, sizeof(hdr));
+    memcpy(&hdr, io.req_data, sizeof(hdr));
     uint64_t tuples = 0;
     int rc = execIndexBuildFast(q.db, q.rel, hdr, true, tuples);
-    shm->resp_len = 0;
-    shm->reply = {tuples, 0, rc};
+    io.resp_len = 0;
+    io.resp_more = 0;
+    io.reply = {tuples, 0, rc};
 }
+
+#ifndef OG_DSTORE_INPROC
+static void runIndexLookupRows(ds::ShmChannel *shm, ActiveIdxScan &active, TxScanCache &txCache,
+                               const ds::RowCommand &q, bool allowCache)
+{
+    RowIOBuf io{shm->data, shm->req_len, shm->data, ds::SHM_DATA_BYTES, 0, 0, {0, 0, 0}};
+    runIndexLookupRowsIO(io, active, txCache, q, allowCache);
+    shm->resp_len = io.resp_len;
+    shm->resp_more = io.resp_more;
+    shm->reply = io.reply;
+}
+
+static void runIndexLookupMore(ds::ShmChannel *shm, ActiveIdxScan &active)
+{
+    RowIOBuf io{shm->data, shm->req_len, shm->data, ds::SHM_DATA_BYTES, 0, 0, {0, 0, 0}};
+    runIndexLookupMoreIO(io, active);
+    shm->resp_len = io.resp_len;
+    shm->resp_more = io.resp_more;
+    shm->reply = io.reply;
+}
+
+static void runIndexAddBatch(ds::ShmChannel *shm, const ds::RowCommand &q)
+{
+    RowIOBuf io{shm->data, shm->req_len, shm->data, ds::SHM_DATA_BYTES, 0, 0, {0, 0, 0}};
+    runIndexAddBatchIO(io, q);
+    shm->resp_len = io.resp_len;
+    shm->reply = io.reply;
+}
+
+static void runIndexBuildFast(ds::ShmChannel *shm, const ds::RowCommand &q)
+{
+    RowIOBuf io{shm->data, shm->req_len, shm->data, ds::SHM_DATA_BYTES, 0, 0, {0, 0, 0}};
+    runIndexBuildFastIO(io, q);
+    shm->resp_len = io.resp_len;
+    shm->reply = io.reply;
+}
+#endif

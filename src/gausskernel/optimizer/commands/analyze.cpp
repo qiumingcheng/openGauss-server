@@ -2649,6 +2649,42 @@ static int64 acquire_sample_rows(
 
     AssertEreport(targrows > 0, MOD_OPT, "Target row number must be greater than 0 when sampling.");
 
+    /* DStore native row tables store rows inside DStore segments (0 local blocks);
+     * sample directly via heap_beginscan/heap_getnext using Vitter reservoir sampling. */
+    if (onerel->rd_node.spcNode == 16238 && onerel->rd_rel->relkind == RELKIND_RELATION) {
+        rstate = anl_init_selection_state(targrows);
+        TableScanDesc dscan = heap_beginscan(onerel, GetLatestSnapshot(), 0, NULL);
+        HeapTuple dtup = NULL;
+        while ((dtup = heap_getnext(dscan, ForwardScanDirection)) != NULL) {
+            CHECK_FOR_INTERRUPTS();
+            liverows += 1;
+            if (numrows < targrows) {
+                if (!estimate_table_rownum)
+                    rows[numrows] = heap_copytuple(dtup);
+                numrows++;
+            } else {
+                if (rowstoskip < 0)
+                    rowstoskip = anl_get_next_S(samplerows, targrows, &rstate);
+                if (rowstoskip <= 0) {
+                    int64 k = (int64)(targrows * anl_random_fract());
+                    if (!estimate_table_rownum) {
+                        heap_freetuple(rows[k]);
+                        rows[k] = heap_copytuple(dtup);
+                    }
+                }
+                rowstoskip -= 1;
+            }
+            samplerows += 1;
+        }
+        heap_endscan(dscan);
+        if (numrows == targrows && !estimate_table_rownum) {
+            qsort((void*)rows, numrows, sizeof(HeapTuple), compare_rows);
+        }
+        *totalrows = liverows;
+        *totaldeadrows = 0;
+        return numrows;
+    }
+
     totalblocks = RelationGetNumberOfBlocks(onerel);
 
     /*
@@ -6316,7 +6352,18 @@ static void update_pages_and_tuples_pgclass(Relation onerel, VacuumStmt* vacstmt
         BlockNumber mapCont = 0;
 
         /* update relpages for column-oriented table */
-        if (RelationIsColStore(onerel)) {
+        if (onerel->rd_node.spcNode == 16238 && onerel->rd_rel->relkind == RELKIND_RELATION) {
+            double avgWidth = 32.0;
+            for (int i = 0; i < attr_cnt; ++i) {
+                if (vacattrstats[i] && vacattrstats[i]->stats_valid && vacattrstats[i]->stawidth > 0)
+                    avgWidth += vacattrstats[i]->stawidth;
+                else
+                    avgWidth += 8.0;
+            }
+            if (avgWidth < 40.0)
+                avgWidth = 40.0;
+            updrelpages = (totalrows > 0.0) ? (BlockNumber)Max(1.0, ceil(totalrows * avgWidth / 7600.0)) : 0;
+        } else if (RelationIsColStore(onerel)) {
             /*
              * for CU format and PAX format, relpages is 0 since RelationGetNumberOfBlocks
              * return 0, so we have to generate relpages from totalrows
@@ -6339,7 +6386,7 @@ static void update_pages_and_tuples_pgclass(Relation onerel, VacuumStmt* vacstmt
         }
 #endif   /* ENABLE_MULTIPLE_NODES */
 
-        if (LakeIsNativeForeignRelation(onerel) || LakeIsExternalFileRelation(onerel) || LakeHasNativePartitionMarker(onerel)) {
+        if (onerel->rd_node.spcNode == 16238 || LakeIsNativeForeignRelation(onerel) || LakeIsExternalFileRelation(onerel) || LakeHasNativePartitionMarker(onerel)) {
             /* Lake data has no authoritative local-heap visibility map. */
             mapCont = 0;
         } else if (RelationIsPartitioned(onerel)) {
@@ -6434,6 +6481,9 @@ static void update_pages_and_tuples_pgclass(Relation onerel, VacuumStmt* vacstmt
                 break;
 
             nblocks = GetOneRelNBlocks(onerel, Irel[ind], vacstmt, totalindexrows);
+            if (onerel->rd_node.spcNode == 16238 && nblocks == 0 && totalindexrows > 0.0) {
+                nblocks = (BlockNumber)Max(1u, estimate_index_blocks(Irel[ind], totalindexrows, 1.0));
+            }
 
             if (part) {
                 Oid partIndexOid = getPartitionIndexOid(RelationGetRelid(Irel[ind]), PartitionGetPartid(part));

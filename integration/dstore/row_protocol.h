@@ -18,7 +18,9 @@ constexpr uint32_t FLAG_SYNC_OFF        = (1u << 28);
 constexpr uint32_t FLAG_PURE_AUTO       = (1u << 27);
 constexpr uint32_t FLAG_AND_COMMIT_PURE = (1u << 26);
 constexpr uint32_t FLAG_SKIP_JOURNAL    = (1u << 25);
-constexpr uint32_t FLAG_MASK_HIGH       = 0xFE000000u;
+constexpr uint32_t FLAG_DEFER_IDX       = (1u << 24);
+constexpr uint32_t FLAG_MASK_HIGH       = 0xFF000000u;
+constexpr uint32_t FLAG_UNIQUE_IDX      = (1u << 23);
 
 enum RowOp : uint32_t {
     OPEN = 100,
@@ -97,7 +99,7 @@ struct LookupRowsHdr {
     uint32_t heap_rel;
     uint32_t nkeys;
     uint32_t backward;
-    uint32_t pad;
+    uint32_t max_rows; // 0 = unlimited, >0 = stop initial chunk after max_rows live tuples
     LookupKeySpec keys[4];
 };
 

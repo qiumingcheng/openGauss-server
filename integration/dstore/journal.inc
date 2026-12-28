@@ -49,13 +49,13 @@ static std::mutex decision;
 
 static void syncDirectory()
 {
-    int fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = open(g_storeDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     require(fd >= 0 && fsync(fd) == 0 && close(fd) == 0, "sync decision directory");
 }
 
 static bool pending()
 {
-    if (access("decision", F_OK) == 0)
+    if (access(storePath("decision").c_str(), F_OK) == 0)
         return true;
     require(errno == ENOENT, "inspect pending transaction");
     return false;
@@ -63,7 +63,7 @@ static bool pending()
 
 static void endDecision()
 {
-    require(unlink("decision") == 0, "remove decision");
+    require(unlink(storePath("decision").c_str()) == 0, "remove decision");
     syncDirectory();
 }
 
@@ -133,12 +133,14 @@ static void stage(uint64_t xid)
             s.append(journal->payload.data() + c.offset, c.len);
     }
     appendNumber(s, checksum(s));
-    int fd = open("decision.next", O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    std::string nextPath = storePath("decision.next");
+    std::string finalPath = storePath("decision");
+    int fd = open(nextPath.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
     require(fd >= 0, "create decision");
     ssize_t n = write(fd, s.data(), s.size());
     bool ok = n == static_cast<ssize_t>(s.size()) && fsync(fd) == 0;
     int ret = close(fd);
-    require(ok && ret == 0 && rename("decision.next", "decision") == 0, "persist decision");
+    require(ok && ret == 0 && rename(nextPath.c_str(), finalPath.c_str()) == 0, "persist decision");
     syncDirectory();
     journal->xid = xid;
     addMarker(xid);
@@ -148,7 +150,7 @@ static void stage(uint64_t xid)
 
 static uint64_t readDecision()
 {
-    int fd = open("decision", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(storePath("decision").c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     require(fd >= 0, "read decision");
     std::string s;
     char buf[8192];

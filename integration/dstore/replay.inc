@@ -53,6 +53,7 @@ static void replayChange(const Change &change)
     }
 }
 
+#ifndef OG_DSTORE_INPROC
 static void resolve(int fd)
 {
     if (!pending())
@@ -88,3 +89,4 @@ static void resolve(int fd)
     ds::RowReply ok{0, 0, 0};
     require(transfer(fd, &ok, sizeof(ok), true), "resolve reply");
 }
+#endif

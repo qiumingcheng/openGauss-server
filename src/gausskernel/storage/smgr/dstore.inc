@@ -8,8 +8,10 @@
 #include <sys/un.h>
 #include "../../../../integration/dstore/protocol.h"
 #include "../../../../integration/dstore/row_protocol.h"
+#include "../../../../integration/dstore/inproc_api.h"
 
 namespace OgDstore {
+extern const OgDstoreInprocApi *getInprocApi();
 static_assert(BLCKSZ == PAGE_BYTES, "DStore requires 8 KiB pages");
 static constexpr int MANAGER = 4;
 
@@ -85,22 +87,29 @@ static Response request(const RelFileNodeBackend &node, ForkNumber forkNum, Oper
     bool ok = false;
     int saved = 0;
 
-    // Retry reconnect once for idempotent read/meta ops if worker restarted cleanly
-    int attempts = (op == WRITE || op == EXTEND) ? 1 : 2;
-    for (int a = 0; a < attempts; ++a) {
-        if (!ensurePageConnected()) {
+    // Fast in-process path (zero Unix socket, zero dstore_worker process)
+    const OgDstoreInprocApi *api = getInprocApi();
+    if (api != NULL) {
+        ok = (api->exec_page(&q, page, &reply) == 0 && reply.magic == MAGIC);
+        saved = ok ? 0 : EIO;
+    } else {
+        // Retry reconnect once for idempotent read/meta ops if worker restarted cleanly
+        int attempts = (op == WRITE || op == EXTEND) ? 1 : 2;
+        for (int a = 0; a < attempts; ++a) {
+            if (!ensurePageConnected()) {
+                saved = errno;
+                continue;
+            }
+            ok = transferBytes(pageFd, (char *)&q, sizeof(q), true) &&
+                 ((op != WRITE && op != EXTEND) || transferBytes(pageFd, page, BLCKSZ, true)) &&
+                 transferBytes(pageFd, (char *)&reply, sizeof(reply), false) && reply.magic == MAGIC &&
+                 (op != READ || reply.error != 0 || transferBytes(pageFd, page, BLCKSZ, false));
             saved = errno;
-            continue;
+            if (ok)
+                break;
+            close(pageFd);
+            pageFd = -1;
         }
-        ok = transferBytes(pageFd, (char *)&q, sizeof(q), true) &&
-             ((op != WRITE && op != EXTEND) || transferBytes(pageFd, page, BLCKSZ, true)) &&
-             transferBytes(pageFd, (char *)&reply, sizeof(reply), false) && reply.magic == MAGIC &&
-             (op != READ || reply.error != 0 || transferBytes(pageFd, page, BLCKSZ, false));
-        saved = errno;
-        if (ok)
-            break;
-        close(pageFd);
-        pageFd = -1;
     }
 
     if (ok && op == WRITE && reply.error == ENOENT && check_unlink_rel_hashtbl(node.node, forkNum))
