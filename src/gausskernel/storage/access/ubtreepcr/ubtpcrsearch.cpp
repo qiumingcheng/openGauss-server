@@ -1762,16 +1762,13 @@ bool UBTreePCRReadPage(IndexScanDesc scan, ScanDirection dir, BTScanInsert inske
 choose_scan_mode:
     if (canUsePCRScanMode) {
         /*
-         * If snapshot supports PCR_SCAN_MODE, first try to find cr page from the cr pool
-         * a) If found, use PCR_SCAN_MODE directly
-         * b) If not find but mustUsePCRScanMode is true, build a new cr page
-         * c) If neither condition above is met, fallback to use PBRCR_SCAN_MODE
+         * If snapshot supports PCR_SCAN_MODE:
+         * a) If mustUsePCRScanMode is true, build localPage first and best-effort
+         *    populate the shared CR pool, releasing the CR buffer pin immediately
+         *    after copying so neither mode switches (goto choose_scan_mode) nor
+         *    errors/interrupts can leak CR buffer pins.
+         * b) Otherwise start in PBRCR_SCAN_MODE without pinning a CR buffer.
          */
-        ereport(DEBUG3, (errmodule(MOD_PCR), (errmsg("ReadCRBuffer begin (%u, %d), "
-            "querycsn %ld, querycid %d", scan->indexRelation->rd_node.relNode,
-            blockNum, snapshot->snapshotcsn, snapshot->curcid))));
-        desc = ReadCRBuffer(scan->indexRelation, BufferGetBlockNumber(so->currPos.buf),
-            snapshot->snapshotcsn, snapshot->curcid);
         if (mustUsePCRScanMode) {
             localPage = (Page)palloc(BLCKSZ);
             ereport(DEBUG5, (errmodule(MOD_PCR), (errmsg("PCR read page from cr pool notfound"))));
@@ -1779,18 +1776,40 @@ choose_scan_mode:
             BuildCRPage(scan, localPage, so->currPos.buf, &page_cid);
             page_cid = page_cid == InvalidCommandId ? snapshot->curcid : page_cid;
             UBTPCRPageOpaque opaque = (UBTPCRPageOpaque)PageGetSpecialPointer(page);
-            if (desc == NULL && !((opaque->btpo_flags & BTP_DELETED) || (opaque->btpo_flags & BTP_HALF_DEAD) ||
+            if (!((opaque->btpo_flags & BTP_DELETED) || (opaque->btpo_flags & BTP_HALF_DEAD) ||
                 (opaque->btpo_flags & BTP_VACUUM_DELETING) || (opaque->btpo_flags & BTP_INCOMPLETE_SPLIT) ||
                 (opaque->btpo_flags & BTP_SPLIT_END))) {
-                ereport(DEBUG3, (errmodule(MOD_PCR), (errmsg("AllocCRBuffer (%u, %d) page_csn %ld, page_cid %d",
-                                                             scan->indexRelation->rd_node.relNode, blockNum,
-                                                             snapshot->snapshotcsn, page_cid))));
-                desc = AllocCRBuffer(scan->indexRelation, MAIN_FORKNUM, BufferGetBlockNumber(so->currPos.buf),
-                                     snapshot->snapshotcsn, page_cid);
-                crPage = CRBufferGetPage(desc->buf_id);
-                errno_t rc = memcpy_sp(crPage, BLCKSZ, (Page)localPage, BLCKSZ);
-                uint64 buf_state = pg_atomic_read_u64(&desc->state);
-                UnlockCRBufHdr(desc, buf_state);
+                ereport(DEBUG3, (errmodule(MOD_PCR), (errmsg("ReadCRBuffer begin (%u, %d), "
+                    "querycsn %ld, querycid %d", scan->indexRelation->rd_node.relNode,
+                    blockNum, snapshot->snapshotcsn, page_cid))));
+                desc = ReadCRBuffer(scan->indexRelation, BufferGetBlockNumber(so->currPos.buf),
+                    snapshot->snapshotcsn, page_cid);
+                errno_t rc = EOK;
+                if (desc == NULL) {
+                    ereport(DEBUG3, (errmodule(MOD_PCR), (errmsg("AllocCRBuffer (%u, %d) page_csn %ld, page_cid %d",
+                                                                 scan->indexRelation->rd_node.relNode, blockNum,
+                                                                 snapshot->snapshotcsn, page_cid))));
+                    desc = AllocCRBuffer(scan->indexRelation, MAIN_FORKNUM, BufferGetBlockNumber(so->currPos.buf),
+                                         snapshot->snapshotcsn, page_cid);
+                    if (desc != NULL) {
+                        crPage = CRBufferGetPage(desc->buf_id);
+                        rc = memcpy_sp(crPage, BLCKSZ, (Page)localPage, BLCKSZ);
+                        uint64 buf_state = pg_atomic_read_u64(&desc->state);
+                        UnlockCRBufHdr(desc, buf_state);
+                    }
+                }
+                if (desc != NULL) {
+                    int relBufId = desc->buf_id;
+                    CommitSeqNo relCsn = desc->csn;
+                    CommandId relCid = desc->cid;
+                    uint64 relRsid = desc->rsid;
+                    ReleaseCRBuffer(relBufId);
+                    desc = NULL;
+                    ereport(DEBUG3, (errmodule(MOD_PCR), (errmsg("release cr buffer (%u, %d), buf_id %d, csn %ld, cid %d, "
+                        "rsid %ld", scan->indexRelation->rd_node.relNode, BufferGetBlockNumber(so->currPos.buf),
+                        relBufId, relCsn, relCid, relRsid))));
+                }
+                securec_check(rc, "\0", "\0");
             }
             so->scanMode = PCR_SCAN_MODE;
             page = localPage;
@@ -1802,6 +1821,18 @@ choose_scan_mode:
             so->scanMode = PCR_SCAN_MODE;
             page = localPage;
             maxoff = UBTreePCRPageGetMaxOffsetNumber(page);
+            if (inskey == NULL) {
+                if (ScanDirectionIsForward(dir)) {
+                    offnum = P_FIRSTDATAKEY((UBTPCRPageOpaque)PageGetSpecialPointer(page));
+                } else {
+                    offnum = maxoff;
+                }
+            } else {
+                offnum = UBTreePCRBinarySearch(scan->indexRelation, inskey, page);
+                if (need_to_go_back) {
+                    offnum = OffsetNumberPrev(offnum);
+                }
+            }
         }
     } else {
         so->scanMode = PBRCR_SCAN_MODE;
@@ -2677,11 +2708,14 @@ loop:
     binaryheap_build(maxHeap);
     
     UBTPCRPageOpaque opaque = (UBTPCRPageOpaque)PageGetSpecialPointer(crPage);
-    IndexTuple firstTuple = UBTreePCRGetIndexTuple(crPage, P_FIRSTDATAKEY(opaque));
-    Size itupsz = IndexTupleSize(firstTuple);
-    IndexTuple firstTupleCopy = (IndexTuple)palloc0(UBTreePCRMaxItemSize(crPage));
-    rc = memcpy_s(firstTupleCopy, itupsz, firstTuple, itupsz);
-    securec_check(rc, "\0", "\0");
+    IndexTuple firstTupleCopy = NULL;
+    if (UBTreePCRPageGetMaxOffsetNumber(crPage) >= P_FIRSTDATAKEY(opaque)) {
+        IndexTuple firstTuple = UBTreePCRGetIndexTuple(crPage, P_FIRSTDATAKEY(opaque));
+        Size itupsz = IndexTupleSize(firstTuple);
+        firstTupleCopy = (IndexTuple)palloc0(UBTreePCRMaxItemSize(crPage));
+        rc = memcpy_s(firstTupleCopy, itupsz, firstTuple, itupsz);
+        securec_check(rc, "\0", "\0");
+    }
 
     uint rollbackCount = 0;
     uint8 tdid;

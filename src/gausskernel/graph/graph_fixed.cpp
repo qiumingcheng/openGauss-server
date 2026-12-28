@@ -2560,9 +2560,6 @@ meet_cover_prepare_scan(GgcFixedState *state, uint32 stage_index)
 			state->startup_snapshot, 1, 0);
 		if (state->btree_seek_hint)
 			graph_bt_seek_hint(mc->scan);
-		if (state->btree_batch_route || state->btree_int8_compare)
-			graph_bt_batch_opts(mc->scan, state->btree_batch_route,
-								state->btree_int8_compare);
 		MemoryContextSwitchTo(old);
 	}
 	return mc;
@@ -2600,6 +2597,9 @@ meet_cover_prime_batch(GgcFixedState *state, GgcMeetCoverScan *mc,
 
 	mc->scan->xs_want_itup = true;
 	index_rescan(mc->scan, &scan_key, 1, NULL, 0);
+	if (state->btree_batch_route || state->btree_int8_compare)
+		graph_bt_batch_opts(mc->scan, state->btree_batch_route,
+							state->btree_int8_compare);
 }
 
 static inline uint32
@@ -2742,6 +2742,9 @@ meet_cover_check_vertices_batch(GgcFixedState *state, uint32 stage_index,
 			rescan_vertex(state, stage_index, &scan_key, 1, true);
 			if (state->btree_seek_hint)
 				graph_bt_seek_hint(owned->vertex_scan);
+			if (state->btree_batch_route || state->btree_int8_compare)
+				graph_bt_batch_opts(owned->vertex_scan, state->btree_batch_route,
+									state->btree_int8_compare);
 			instr->vertex_array_batches++;
 
 			while ((tid = index_getnext_tid(owned->vertex_scan, ForwardScanDirection)) != NULL)

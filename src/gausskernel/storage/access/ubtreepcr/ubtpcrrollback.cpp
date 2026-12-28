@@ -436,7 +436,7 @@ static OffsetNumber RollbackOneUndoRecord(Relation rel, BlockNumber blkno, Page 
                     rel->rd_node.relNode, blkno, urec->Urp())));
                 return offnum;
             } else {
-                return RestorePrunedTuple(rel, page, itup, tdid);
+                offnum = RestorePrunedTuple(rel, page, itup, tdid);
             }
         } else {
             ereport(DEBUG5, (errmsg("pcr rollback skip rollback, tuple not found, rnode[%u,%u,%u], blkno:%u, "

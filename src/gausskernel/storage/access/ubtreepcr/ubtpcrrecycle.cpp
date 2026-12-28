@@ -31,6 +31,17 @@
 #include "storage/predicate.h"
 #include "postmaster/autovacuum.h"
 
+static inline TransactionId UBTreePCRGetSafePruneXid(TransactionId globalFrozenXid)
+{
+    TransactionId globalRecycleXid = pg_atomic_read_u64(&g_instance.undo_cxt.globalRecycleXid);
+    if (u_sess->attr.attr_storage.undo_retention_time > 0 &&
+        TransactionIdIsValid(globalRecycleXid) &&
+        TransactionIdPrecedes(globalRecycleXid, globalFrozenXid)) {
+        return globalRecycleXid;
+    }
+    return globalFrozenXid;
+}
+
 void PruneFirstDataKey(Page page, UBTreeItemId itemid, OffsetNumber offNum,
     bool*frozenTDMap, UBTPCRPruneState* prstate, UndoPersistence upersistence)
 {
@@ -121,8 +132,11 @@ bool UBTreePCRPrunePageOpt(Relation rel, Buffer buf, bool tryDelete, BTStack del
         UBTreePCRPagePrune(rel, buf, globalFrozenXid, NULL, pruneDelete);
 
         Assert(!P_RIGHTMOST(opaque));
-        if (UBTPCRPageGetMaxOffsetNumber(page) == 1) {
-            /* already empty (only HIKEY left), ok to delete */
+        TransactionId safePruneXid = UBTreePCRGetSafePruneXid(globalFrozenXid);
+        if (UBTPCRPageGetMaxOffsetNumber(page) == 1 &&
+            (!TransactionIdIsValid(opaque->last_delete_xid) ||
+             TransactionIdPrecedes(opaque->last_delete_xid, safePruneXid))) {
+            /* already empty (only HIKEY left) and no active snapshot needs it, ok to delete */
             return UBTreePCRPageDel(rel, buf, del_blknos) > 0;
         } else {
             _bt_relbuf(rel, buf);
@@ -154,24 +168,19 @@ bool UBTreePCRPruneItem(Page page, OffsetNumber offNum, UBTreeItemId itemid, Tra
         return false;
     }
 
+    /*
+     * Never physically prune a deleted tuple while its deleting transaction
+     * may still be invisible to an active MVCC/flashback snapshot. Prematurely
+     * pruning such tuples allows a subsequent leaf split (whose left HIKEY uses
+     * lastleft's TID via UBTreeTruncate) or PruneFirstDataKey to create a gap
+     * left.HIKEY < pruned_tuple < right.FIRSTDATAKEY where CheckTupleBelongToThisPage()
+     * rejects the tuple on both siblings, silently losing visible rows in CR pages.
+     */
+    TransactionId safePruneXid = UBTreePCRGetSafePruneXid(globalFrozenXid);
     TransactionId xid = GetXidFromTD(page, itemid, frozenTDMap);
-    if (TransactionIdPrecedes(xid, globalFrozenXid)) {
+    if (TransactionIdPrecedes(xid, safePruneXid)) {
         RecordDeadTuple(prstate, offNum, xid);
         return false;
-    }
-
-    if (pruneDelete) {
-        if (IsUBTreePCRTDReused(itemid)) {
-            RecordDeadTuple(prstate, offNum, xid);
-            return false;
-        }
-
-        if (!UBTreePCRTDIsActive(curTd)) {
-            /* xid is committed, we have done rollback action before
-            to deal with aborted xid. */
-            RecordDeadTuple(prstate, offNum, xid);
-            return false;
-        }
     }
 
     if (IsUBTreePCRTDReused(itemid)) {
@@ -180,7 +189,7 @@ bool UBTreePCRPruneItem(Page page, OffsetNumber offNum, UBTreeItemId itemid, Tra
             * we do not need to find accurate xid.
             */
         xid = opaque->last_commit_xid;
-        if (TransactionIdPrecedes(xid, globalFrozenXid)) {
+        if (TransactionIdPrecedes(xid, safePruneXid)) {
             RecordDeadTuple(prstate, offNum, xid);
             return false;
         }
@@ -193,7 +202,7 @@ bool UBTreePCRPruneItem(Page page, OffsetNumber offNum, UBTreeItemId itemid, Tra
                 uInfo.xid : FrozenTransactionId;
 
         DELETE_EX(urec);
-        if (TransactionIdPrecedes(xid, globalFrozenXid)) {
+        if (TransactionIdPrecedes(xid, safePruneXid)) {
             RecordDeadTuple(prstate, offNum, xid);
             return false;
         }
@@ -250,7 +259,8 @@ bool UBTreePCRPagePrune(Relation rel, Buffer buf, TransactionId globalFrozenXid,
                 if (TransactionIdFollows(curTd->xactid, latestFrozenXid)) {
                     latestFrozenXid = curTd->xactid;
                 }
-            } else if (pruneDelete) {
+            } else if (TransactionIdIsValid(curTd->xactid) &&
+                       TransactionIdPrecedes(curTd->xactid, UBTreePCRGetSafePruneXid(globalFrozenXid))) {
                 UBTreePCRTDClearStatus(curTd, TD_DELETE);
             }
         }
@@ -775,6 +785,11 @@ bool UBTreePCRCanPrune(Relation rel, Buffer buf, TransactionId globalFrozenXid, 
     uint8 ncompletedXactSlots = 0;
     uint8 *completedXactSlots = (uint8 *)palloc0(tdCount *sizeof(uint8));
     TransactionId globalRecycleXid = pg_atomic_read_u64(&g_instance.undo_cxt.globalRecycleXid);
+    TransactionId safePruneXid = UBTreePCRGetSafePruneXid(globalFrozenXid);
+    UBTPCRPageOpaque pageOpaque = (UBTPCRPageOpaque)PageGetSpecialPointer(page);
+    if (P_HAS_GARBAGE(pageOpaque)) {
+        needPrune = true;
+    }
     for (int slot = 0; slot < tdCount; slot++) {
         UBTreeTD curTd = (UBTreeTD)UBTreePCRGetTD(page, slot + 1);
         /* td is unused or frozen */
@@ -792,7 +807,7 @@ bool UBTreePCRCanPrune(Relation rel, Buffer buf, TransactionId globalFrozenXid, 
 
         if (UBTreePCRTDIsCommited(curTd)) {
             Assert(!UBTreePCRTDIsActive(curTd));
-        } else if (TransactionIdPrecedes(curTd->xactid, globalFrozenXid)) {
+        } else if (TransactionIdPrecedes(curTd->xactid, safePruneXid)) {
             UBTreePCRTDClearStatus(curTd, TD_ACTIVE);
             UBTreePCRTDSetStatus(curTd, TD_COMMITED);
             if (UBTreePCRTDIsDelete(curTd)) {
@@ -816,8 +831,17 @@ bool UBTreePCRCanPrune(Relation rel, Buffer buf, TransactionId globalFrozenXid, 
             Assert(UBTreePCRTDIsActive(curTd) && !UBTreePCRTDIsCommited(curTd));
         }
 
-        /* remove commited xid which deleted some tuple */
-        if (pruneDelete && UBTreePCRTDIsDelete(curTd) && UBTreePCRTDIsCommited(curTd)) {
+        /* prune committed xid which deleted some tuple once older than all active snapshots */
+        if (UBTreePCRTDIsDelete(curTd) && UBTreePCRTDIsCommited(curTd) &&
+            TransactionIdPrecedes(curTd->xactid, safePruneXid)) {
+            needPrune = true;
+        }
+    }
+    if (!needPrune && TransactionIdIsValid(pageOpaque->last_commit_xid) &&
+        TransactionIdPrecedes(pageOpaque->last_commit_xid, safePruneXid)) {
+        OffsetNumber maxOff = UBTPCRPageGetMaxOffsetNumber(page);
+        OffsetNumber firstOff = P_FIRSTDATAKEY(pageOpaque);
+        if (maxOff >= firstOff && pageOpaque->activeTupleCount < (int)(maxOff - firstOff + 1)) {
             needPrune = true;
         }
     }

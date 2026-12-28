@@ -30,6 +30,10 @@
 
 typedef struct {
     /* context data for UBTreeChecksplitloc */
+    Page page;               /* page being split */
+    IndexTuple newitem;      /* new item being inserted (NULL for SplitForTD) */
+    OffsetNumber firstdatakey; /* P_FIRSTDATAKEY(opaque) */
+    OffsetNumber maxoff;     /* max offset on page */
     Size newitemsz;          /* size of new item to be inserted */
     int fillfactor;          /* needed when splitting rightmost page */
     bool is_leaf;            /* T if splitting a leaf page */
@@ -43,6 +47,7 @@ typedef struct {
 
     /* these fields valid only if have_split is true */
     bool newitemonleft;      /* new item on left or right of best split */
+    bool best_same_tid;      /* true if best split separates equal-TID tuples */
     OffsetNumber firstright; /* best split point */
     int best_delta;          /* best size delta so far */
 } FindSplitDataForLocation;
@@ -218,6 +223,35 @@ OffsetNumber UBTreePCRFindsplitlocInsertpt(Relation rel, Buffer buf, OffsetNumbe
     BTreeInsertptCollectSplitCandidates(&state, P_FIRSTDATAKEY(opaque), maxoff, newitemoff, UbtpcrInsertptItemSize,
         NULL, sizeof(UBTreeItemIdData), false);
 
+    /*
+     * For PCR leaf splits, never split between two tuples that share the same
+     * heap TID (e.g. a deleted old version and a reused-TID new version with
+     * different INCLUDE payload). Splitting there makes left.HIKEY == right.FIRST,
+     * causing CheckTupleBelongToThisPage() to accept the same undo tuple on both
+     * siblings during CR-page reconstruction and return duplicate rows.
+     */
+    if (state.is_leaf && state.nsplits > 1) {
+        int keep = 0;
+        for (int i = 0; i < state.nsplits; i++) {
+            IndexTuple ll = UbtpcrInsertptSplitLastleft(&state, &state.splits[i]);
+            IndexTuple fr = UbtpcrInsertptSplitFirstright(&state, &state.splits[i]);
+            if (!ItemPointerEquals(&ll->t_tid, &fr->t_tid)) {
+                keep++;
+            }
+        }
+        if (keep > 0 && keep < state.nsplits) {
+            int dst = 0;
+            for (int i = 0; i < state.nsplits; i++) {
+                IndexTuple ll = UbtpcrInsertptSplitLastleft(&state, &state.splits[i]);
+                IndexTuple fr = UbtpcrInsertptSplitFirstright(&state, &state.splits[i]);
+                if (!ItemPointerEquals(&ll->t_tid, &fr->t_tid)) {
+                    state.splits[dst++] = state.splits[i];
+                }
+            }
+            state.nsplits = dst;
+        }
+    }
+
     return BTreeInsertptFinishChooseSplitLocation(&state, blkno, maxoff, newitemoff, leaffillfactor, newitemonleft,
         &ubtpcr_insertpt_ops);
 }
@@ -286,6 +320,42 @@ static void UBTreePCRChecksplitloc(FindSplitDataForLocation* state, OffsetNumber
      */
     if (leftfree >= 0 && rightfree >= 0) {
         int delta;
+        bool same_tid = false;
+
+        if (state->is_leaf) {
+            IndexTuple lastleft = NULL;
+            IndexTuple firstright = NULL;
+
+            if (state->newitem != NULL) {
+                if (newitemonleft && firstoldonright == state->newitemoff) {
+                    lastleft = state->newitem;
+                } else if (firstoldonright > state->firstdatakey) {
+                    UBTreeItemId ll_iid = UBTreePCRGetRowPtr(state->page, OffsetNumberPrev(firstoldonright));
+                    lastleft = (IndexTuple)UBTreePCRGetIndexTupleByItemId(state->page, ll_iid);
+                }
+                if (!newitemonleft && firstoldonright == state->newitemoff) {
+                    firstright = state->newitem;
+                } else if (firstoldonright <= state->maxoff) {
+                    UBTreeItemId fr_iid = UBTreePCRGetRowPtr(state->page, firstoldonright);
+                    firstright = (IndexTuple)UBTreePCRGetIndexTupleByItemId(state->page, fr_iid);
+                }
+            } else {
+                if (firstoldonright > state->firstdatakey) {
+                    UBTreeItemId ll_iid = UBTreePCRGetRowPtr(state->page, OffsetNumberPrev(firstoldonright));
+                    lastleft = (IndexTuple)UBTreePCRGetIndexTupleByItemId(state->page, ll_iid);
+                }
+                if (firstoldonright <= state->maxoff) {
+                    UBTreeItemId fr_iid = UBTreePCRGetRowPtr(state->page, firstoldonright);
+                    firstright = (IndexTuple)UBTreePCRGetIndexTupleByItemId(state->page, fr_iid);
+                }
+            }
+
+            /* Never leave the left page empty (illegal in UBTreePCRSplit) */
+            if (lastleft == NULL || firstright == NULL) {
+                return;
+            }
+            same_tid = ItemPointerEquals(&lastleft->t_tid, &firstright->t_tid);
+        }
 
         if (state->is_rightmost) {
             /*
@@ -301,9 +371,12 @@ static void UBTreePCRChecksplitloc(FindSplitDataForLocation* state, OffsetNumber
         if (delta < 0) {
             delta = -delta;
         }
-        if (!state->have_split || delta < state->best_delta) {
+        if (!state->have_split ||
+            (state->best_same_tid && !same_tid) ||
+            (state->best_same_tid == same_tid && delta < state->best_delta)) {
             state->have_split = true;
             state->newitemonleft = newitemonleft;
+            state->best_same_tid = same_tid;
             state->firstright = firstoldonright;
             state->best_delta = delta;
         }
@@ -337,7 +410,7 @@ static void UBTreePCRChecksplitloc(FindSplitDataForLocation* state, OffsetNumber
  *
  */
 OffsetNumber UBTreePCRFindsplitloc(Relation rel, Buffer buf, OffsetNumber newitemoff, Size newitemsz,
-    bool* newitemonleft)
+    bool* newitemonleft, IndexTuple newitem)
 {
     UBTPCRPageOpaque opaque;
     OffsetNumber offnum;
@@ -349,6 +422,7 @@ OffsetNumber UBTreePCRFindsplitloc(Relation rel, Buffer buf, OffsetNumber newite
     Page page = BufferGetPage(buf);
 
     opaque = (UBTPCRPageOpaque)PageGetSpecialPointer(page);
+    maxoff = UBTreePCRPageGetMaxOffsetNumber(page);
 
     /* Passed-in newitemsz is MAXALIGNED but does not include line pointer */
     newitemsz += sizeof(UBTreeItemIdData);
@@ -367,6 +441,10 @@ OffsetNumber UBTreePCRFindsplitloc(Relation rel, Buffer buf, OffsetNumber newite
     /* Count up total space in data items without actually scanning 'em */
     olddataitemstotal = rightspace - (int)PageGetExactFreeSpace(page);
 
+    state.page = page;
+    state.newitem = newitem;
+    state.firstdatakey = P_FIRSTDATAKEY(opaque);
+    state.maxoff = maxoff;
     state.newitemsz = newitemsz;
     state.is_leaf = (P_ISLEAF(opaque) > 0) ? true : false;
     state.is_rightmost = P_RIGHTMOST(opaque);
@@ -377,6 +455,7 @@ OffsetNumber UBTreePCRFindsplitloc(Relation rel, Buffer buf, OffsetNumber newite
         state.fillfactor = BTREE_NONLEAF_FILLFACTOR;
     }
     state.newitemonleft = false; /* these just to keep compiler quiet */
+    state.best_same_tid = false;
     state.firstright = 0;
     state.best_delta = 0;
     state.leftspace = leftspace;
@@ -401,7 +480,6 @@ OffsetNumber UBTreePCRFindsplitloc(Relation rel, Buffer buf, OffsetNumber newite
      */
     olddataitemstoleft = 0;
     goodenoughfound = false;
-    maxoff = UBTreePCRPageGetMaxOffsetNumber(page);
 
     for (offnum = P_FIRSTDATAKEY(opaque); offnum <= maxoff; offnum = OffsetNumberNext(offnum)) {
         Size itemsz;
@@ -422,8 +500,8 @@ OffsetNumber UBTreePCRFindsplitloc(Relation rel, Buffer buf, OffsetNumber newite
             UBTreePCRChecksplitloc(&state, offnum, false, olddataitemstoleft, itemsz);
         }
 
-        /* Abort scan once we find a good-enough choice */
-        if (state.have_split && state.best_delta <= goodenough) {
+        /* Abort scan once we find a good-enough choice (never early-exit on same-TID split) */
+        if (state.have_split && !state.best_same_tid && state.best_delta <= goodenough) {
             goodenoughfound = true;
             break;
         }

@@ -35,9 +35,21 @@ void UBTreeResetWaitTimeForTDSlot();
 static TransactionId UBTreePCRCheckUnique(Relation rel, IndexTuple itup, Relation heapRel, Buffer buf,
     OffsetNumber offset, BTScanInsert itup_key, IndexUniqueCheck checkUnique, bool* is_unique, GPIScanDesc gpiScan);
 void UBTreePCRFinishSplit(Relation rel, Buffer lbuf, BTStack stack);
+typedef struct UBTreePCRSplitUndoArgs {
+    Oid relOid;
+    Oid partitionOid;
+    UndoPersistence persistence;
+    TransactionId fxid;
+    UndoRecPtr prevTdUndoRecPtr;
+    TransactionId oldXid;
+    UBTreeUndoInfo undoinfo;
+    undo::XlogUndoMeta *xlum;
+} UBTreePCRSplitUndoArgs;
+
 static Buffer UBTreePCRSplit(Relation rel, Buffer buf, Buffer cbuf, OffsetNumber firstrightoff,
     OffsetNumber newitemoff, Size newitemsz, IndexTuple newitem, bool newitemonleft, BTScanInsert itup_key,
-    uint8 tdslot, UndoRecPtr urec, undo::XlogUndoMeta *meta, bool noinsert);
+    uint8 tdslot, UndoRecPtr urec, undo::XlogUndoMeta *meta, bool noinsert,
+    const UBTreePCRSplitUndoArgs *splitUndoArgs = NULL);
 static void UBTreePCRSplitForTD(Relation rel, Buffer buf, BTScanInsert itup_key, BTStack stack);
 void UBTreePCROrWaitForTDSlot(TransactionId xWait, bool isInsert);
 static Buffer UBTreePCRNewRoot(Relation rel, Buffer lbuf, Buffer rbuf);
@@ -47,7 +59,7 @@ bool UBTPCRIsNormalInsert(Relation rel, Buffer& pbuf, OffsetNumber& offnum, Inde
     BTScanInsert itupKey, BTStack stack);
 static bool UBTreePCRInsertOnPage(Relation rel, BTScanInsert itup_key, Buffer buf, Buffer cbuf, BTStack stack,
     IndexTuple itup, OffsetNumber newitemoff, bool splitonlypage, int tdslot, UndoRecPtr urecptr,
-    undo::XlogUndoMeta *xlum);
+    undo::XlogUndoMeta *xlum, const UBTreePCRSplitUndoArgs *splitUndoArgs = NULL);
 static void UBTreePCRDupInsertOnPage(Relation rel, Buffer buf, OffsetNumber offnum, int tdSlot,
     UndoRecPtr urecptr, undo::XlogUndoMeta *xlum);
 uint8 PreparePCRDelete(Relation rel, Buffer buf, OffsetNumber offnum, UBTreeUndoInfo undoInfo, TransactionId* minXid,
@@ -332,17 +344,39 @@ top:
         Oid relOid = RelationIsPartition(rel) ? GetBaseRelOidOfParition(rel) : RelationGetRelid(rel);
         Oid partitionOid = RelationIsPartition(rel) ? RelationGetRelid(rel) : InvalidOid;
         undoinfo.prev_td_id = prevSlot;
+        TransactionId oldXid = (prevTd.xactid == fxid ? fxid : FrozenTransactionId);
         UndoRecPtr urecPtr = INVALID_UNDO_REC_PTR;
-        urecPtr = UBTreePCRPrepareUndoInsert(relOid, partitionOid, RelationGetRelFileNode(rel),
-            RelationGetRnodeSpace(rel), persistence, fxid, GetCurrentCommandId(true),
-            prevTd.undoRecPtr, INVALID_UNDO_REC_PTR, InvalidBlockNumber, NULL, &xlum, offset, InvalidBuffer,
-            (prevTd.xactid == fxid ? fxid : FrozenTransactionId), &undoinfo, itup);
-        
-        if (isNormalInsert) {
-            split = UBTreePCRInsertOnPage(rel, itupKey, buf, InvalidBuffer, stack, itup,
-                                          offset, false, tdSlot, urecPtr, &xlum);
+        Size insertItemSz = MAXALIGN(IndexTupleDSize(*itup));
+        bool willSplit = isNormalInsert && (PageGetFreeSpace(page) < insertItemSz);
+
+        if (!willSplit) {
+            urecPtr = UBTreePCRPrepareUndoInsert(relOid, partitionOid, RelationGetRelFileNode(rel),
+                RelationGetRnodeSpace(rel), persistence, fxid, GetCurrentCommandId(true),
+                prevTd.undoRecPtr, INVALID_UNDO_REC_PTR, InvalidBlockNumber, NULL, &xlum, offset, InvalidBuffer,
+                oldXid, &undoinfo, itup);
+            if (isNormalInsert) {
+                split = UBTreePCRInsertOnPage(rel, itupKey, buf, InvalidBuffer, stack, itup,
+                                              offset, false, tdSlot, urecPtr, &xlum);
+            } else {
+                UBTreePCRDupInsertOnPage(rel, buf, offset, tdSlot, urecPtr, &xlum);
+            }
         } else {
-            UBTreePCRDupInsertOnPage(rel, buf, offset, tdSlot, urecPtr, &xlum);
+            /*
+             * Defer PrepareUndoRecord into UBTreePCRSplit until after rbuf and the
+             * old right sibling sbuf have been locked, preserving IndexPage -> UndoBuffer
+             * lock ordering against concurrent PCR readers.
+             */
+            UBTreePCRSplitUndoArgs splitUndoArgs;
+            splitUndoArgs.relOid = relOid;
+            splitUndoArgs.partitionOid = partitionOid;
+            splitUndoArgs.persistence = persistence;
+            splitUndoArgs.fxid = fxid;
+            splitUndoArgs.prevTdUndoRecPtr = prevTd.undoRecPtr;
+            splitUndoArgs.oldXid = oldXid;
+            splitUndoArgs.undoinfo = &undoinfo;
+            splitUndoArgs.xlum = &xlum;
+            split = UBTreePCRInsertOnPage(rel, itupKey, buf, InvalidBuffer, stack, itup,
+                                          offset, false, tdSlot, INVALID_UNDO_REC_PTR, &xlum, &splitUndoArgs);
         }
     } else {
         /* just release the buffer */
@@ -445,9 +479,20 @@ DELETE_RETRY:
         INVALID_UNDO_REC_PTR, pageItup, InvalidBlockNumber, NULL, &xlum, &undoInfo);
 
     /* STEP3: mark xmax for the target tuple */
-    UBTreePCRDeleteOnPage(rel, buf, offset, isRollbackIndex, tdslot, urecPtr, &xlum);
+    BlockNumber delBlkno = BufferGetBlockNumber(buf);
+    TransactionId lastDeleteXid = InvalidTransactionId;
+    bool needRecordEmpty = UBTreePCRDeleteOnPage(rel, buf, offset, isRollbackIndex, tdslot,
+        urecPtr, &xlum, &lastDeleteXid);
 
     UHeapResetPreparedUndo();
+    if (needRecordEmpty) {
+        /*
+         * Record empty hint and try to recycle empty pages only after
+         * releasing prepared undo buffer locks.
+         */
+        UBTreeRecordEmptyPage(rel, delBlkno, lastDeleteXid);
+        UBTreePCRTryRecycleEmptyPage(rel);
+    }
     /* be tidy */
     pfree(itupKey);
     return found;
@@ -516,7 +561,7 @@ void LogInsertOrDelete(UBTree3WalInfo *walInfo, uint8 opt)
  */
 static bool UBTreePCRInsertOnPage(Relation rel, BTScanInsert itup_key, Buffer buf, Buffer cbuf, BTStack stack,
     IndexTuple itup, OffsetNumber newitemoff, bool splitonlypage, int tdslot, UndoRecPtr urecptr,
-    undo::XlogUndoMeta *xlum)
+    undo::XlogUndoMeta *xlum, const UBTreePCRSplitUndoArgs *splitUndoArgs)
 {
     Page page;
     UBTPCRPageOpaque lpageop;
@@ -570,12 +615,13 @@ static bool UBTreePCRInsertOnPage(Relation rel, BTScanInsert itup_key, Buffer bu
             /* Choose the split point */
             firstright = UBTreePCRFindsplitlocInsertpt(rel, buf, newitemoff, itemsz, &newitemonleft, itup);
         } else {
-            firstright = UBTreePCRFindsplitloc(rel, buf, newitemoff, itemsz, &newitemonleft);
+            firstright = UBTreePCRFindsplitloc(rel, buf, newitemoff, itemsz, &newitemonleft, itup);
         }
 
+        bool isLeaf = P_ISLEAF(lpageop) > 0 ? true : false;
         /* split the buffer into left and right halves */
         rbuf = UBTreePCRSplit(rel, buf, cbuf, firstright, newitemoff, itemsz, itup, newitemonleft,
-            itup_key, tdslot, urecptr, xlum, false);
+            itup_key, tdslot, urecptr, xlum, false, splitUndoArgs);
         PredicateLockPageSplit(rel, BufferGetBlockNumber(buf), BufferGetBlockNumber(rbuf));
 
         /* ----------
@@ -596,8 +642,13 @@ static bool UBTreePCRInsertOnPage(Relation rel, BTScanInsert itup_key, Buffer bu
          */
         UBTreePCRInsertParent(rel, buf, rbuf, stack, isRoot, isOnly);
 
-        /* ubtree will try to recycle one page after allocate one page */
-        UBTreePCRTryRecycleEmptyPage(rel);
+        /*
+         * For leaf splits, UBTreePCRDoInsert calls UBTreePCRTryRecycleEmptyPage()
+         * right after UHeapResetPreparedUndo(); only internal splits need it here.
+         */
+        if (!isLeaf) {
+            UBTreePCRTryRecycleEmptyPage(rel);
+        }
         return true;
     }
     Buffer metabuf = InvalidBuffer;
@@ -1443,6 +1494,7 @@ loop:
             return true;
         }
         buf = UBTPCRGetNextPage(rel, buf, stack);
+        page = BufferGetPage(buf);
         opaque = (UBTPCRPageOpaque)PageGetSpecialPointer(page);
         offnum = P_FIRSTDATAKEY(opaque);
         pbuf = buf;
@@ -1721,7 +1773,7 @@ void UBTreePCRCopyTDSlot(Page origin, Page target)
  */
 static Buffer UBTreePCRSplit(Relation rel, Buffer buf, Buffer cbuf, OffsetNumber firstrightoff, OffsetNumber newitemoff,
     Size newitemsz, IndexTuple newitem, bool newitemonleft, BTScanInsert itup_key, uint8 tdslot, UndoRecPtr urec,
-    undo::XlogUndoMeta *meta, bool noinsert)
+    undo::XlogUndoMeta *meta, bool noinsert, const UBTreePCRSplitUndoArgs *splitUndoArgs)
 {
     Buffer rbuf;
     Page origpage;
@@ -2106,32 +2158,10 @@ static Buffer UBTreePCRSplit(Relation rel, Buffer buf, Buffer cbuf, OffsetNumber
         }
     }
 
-    if (isleaf && !noinsert) {
-        Page page = newitemonleft ? leftpage : rightpage;
-        OffsetNumber offset = newitemonleft ? leftoff : rightoff;
-        BlockNumber blkno = newitemonleft ? BufferGetBlockNumber(buf) : BufferGetBlockNumber(rbuf);
-        TransactionId fxid = GetTopTransactionId();
-        UBTreeTD td = UBTreePCRGetTD(page, tdslot);
-        td->setInfo(fxid, urec);
-        UndoRecord *undorec = (*t_thrd.ustore_cxt.urecvec)[0];
-        undorec->SetOffset(offset);
-        undorec->SetBlkno(blkno);
-
-        UndoPersistence persistence = UndoPersistenceForRelation(rel);
-            /* Insert the Undo record into the undo store */
-        InsertPreparedUndo(t_thrd.ustore_cxt.urecvec);
-        SetCurrentTransactionUndoRecPtr(urec, persistence);
-        undo::PrepareUndoMeta(meta, persistence, t_thrd.ustore_cxt.urecvec->LastRecord(),
-            t_thrd.ustore_cxt.urecvec->LastRecordSize());
-        undo::UpdateTransactionSlot(fxid, meta, t_thrd.ustore_cxt.urecvec->FirstRecord(), persistence);
-    }
-
     /*
-     * We have to grab the right sibling (if any) and fix the prev pointer
-     * there. We are guaranteed that this is deadlock-free since no other
-     * writer will be holding a lock on that page and trying to move left, and
-     * all readers release locks on a page before trying to fetch its
-     * neighbors.
+     * Acquire the old right sibling write lock BEFORE preparing/locking undo
+     * buffers so lock order stays strictly IndexPage (buf -> rbuf -> sbuf) ->
+     * UndoBuffer, matching concurrent PCR readers (IndexPage -> UndoBuffer).
      */
     if (!P_RIGHTMOST(oopaque)) {
         sbuf = _bt_getbuf(rel, oopaque->btpo_next, BT_WRITE);
@@ -2163,6 +2193,33 @@ static Buffer UBTreePCRSplit(Relation rel, Buffer buf, Buffer cbuf, OffsetNumber
         if (!noinsert && sopaque->btpo_cycleid != ropaque->btpo_cycleid) {
             ropaque->btpo_flags |= BTP_SPLIT_END;
         }
+    }
+
+    if (isleaf && !noinsert) {
+        Page page = newitemonleft ? leftpage : rightpage;
+        OffsetNumber offset = newitemonleft ? leftoff : rightoff;
+        BlockNumber blkno = newitemonleft ? BufferGetBlockNumber(buf) : BufferGetBlockNumber(rbuf);
+        TransactionId fxid = GetTopTransactionId();
+        if (splitUndoArgs != NULL && !IS_VALID_UNDO_REC_PTR(urec)) {
+            urec = UBTreePCRPrepareUndoInsert(splitUndoArgs->relOid, splitUndoArgs->partitionOid,
+                RelationGetRelFileNode(rel), RelationGetRnodeSpace(rel), splitUndoArgs->persistence,
+                splitUndoArgs->fxid, GetCurrentCommandId(true), splitUndoArgs->prevTdUndoRecPtr,
+                INVALID_UNDO_REC_PTR, InvalidBlockNumber, NULL, splitUndoArgs->xlum, newitemoff,
+                InvalidBuffer, splitUndoArgs->oldXid, splitUndoArgs->undoinfo, newitem);
+        }
+        UBTreeTD td = UBTreePCRGetTD(page, tdslot);
+        td->setInfo(fxid, urec);
+        UndoRecord *undorec = (*t_thrd.ustore_cxt.urecvec)[0];
+        undorec->SetOffset(offset);
+        undorec->SetBlkno(blkno);
+
+        UndoPersistence persistence = UndoPersistenceForRelation(rel);
+        /* Insert the Undo record into the undo store */
+        InsertPreparedUndo(t_thrd.ustore_cxt.urecvec);
+        SetCurrentTransactionUndoRecPtr(urec, persistence);
+        undo::PrepareUndoMeta(meta, persistence, t_thrd.ustore_cxt.urecvec->LastRecord(),
+            t_thrd.ustore_cxt.urecvec->LastRecordSize());
+        undo::UpdateTransactionSlot(fxid, meta, t_thrd.ustore_cxt.urecvec->FirstRecord(), persistence);
     }
 
     /*
@@ -2257,6 +2314,14 @@ static Buffer UBTreePCRSplit(Relation rel, Buffer buf, Buffer cbuf, OffsetNumber
         undo::FinishUndoMeta(UndoPersistenceForRelation(rel));
     }
     END_CRIT_SECTION();
+
+    /*
+     * Unlock prepared undo buffers immediately after WAL/LSN update and before
+     * acquiring any recycle queue or parent/metapage buffer locks.
+     */
+    if (isleaf && !noinsert) {
+        UHeapResetPreparedUndo();
+    }
 
     /* discard this page from the Recycle Queue */
     UBTreeRecordUsedPage(rel, addr);

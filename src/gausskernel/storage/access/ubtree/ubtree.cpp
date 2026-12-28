@@ -1170,11 +1170,17 @@ restart:
 
         /* prune and freeze this index page */
         TransactionId globalFrozenXid = pg_atomic_read_u64(&g_instance.undo_cxt.globalFrozenXid);
+        TransactionId globalRecycleXid = pg_atomic_read_u64(&g_instance.undo_cxt.globalRecycleXid);
+        TransactionId safePruneXid = (u_sess->attr.attr_storage.undo_retention_time > 0 &&
+            TransactionIdIsValid(globalRecycleXid) && TransactionIdPrecedes(globalRecycleXid, globalFrozenXid))
+            ? globalRecycleXid : globalFrozenXid;
         UBTreePCRCanPrune(rel, buf, globalFrozenXid, true);
         UBTreePCRPagePrune(rel, buf, globalFrozenXid, invisibleParts, true);
 
-        if (!P_RIGHTMOST(opaque) && UBTPCRPageGetMaxOffsetNumber(page) == 1) {
-            /* already empty (only HIKEY left), ok to delete */
+        if (!P_RIGHTMOST(opaque) && UBTPCRPageGetMaxOffsetNumber(page) == 1 &&
+            (!TransactionIdIsValid(opaque->last_delete_xid) ||
+             TransactionIdPrecedes(opaque->last_delete_xid, safePruneXid))) {
+            /* already empty (only HIKEY left) and no active snapshot needs it, ok to delete */
             deleteNow = true;
         }
 

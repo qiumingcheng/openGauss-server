@@ -346,8 +346,8 @@ extern void UBTreePCRPageInit(Page page, Size size);
 extern void UBTreePCRInitMetaPage(Page page, BlockNumber rootbknum, uint32 level);
 extern Buffer UBTreePCRGetRoot(Relation rel, int access);
 extern bool UBTreePCRPageRecyclable(Page page);
-extern void UBTreePCRDeleteOnPage(Relation rel, Buffer buf, OffsetNumber offset, bool isRollbackIndex, int tdslot,
-    UndoRecPtr urecPtr, undo::XlogUndoMeta *xlumPtr);
+extern bool UBTreePCRDeleteOnPage(Relation rel, Buffer buf, OffsetNumber offset, bool isRollbackIndex, int tdslot,
+    UndoRecPtr urecPtr, undo::XlogUndoMeta *xlumPtr, TransactionId *lastDeleteXid = NULL);
 extern bool UBTreePCRCheckNatts(const Relation index, bool heapkeyspace, Page page, OffsetNumber offnum);
 
 /*
@@ -420,7 +420,7 @@ extern bool UBTreePCRPageAddTuple(Page page, Size itemsize, UBTreeItemId iid, In
  * prototypes for functions in ubtpcrsplitloc.cpp
  */
 extern OffsetNumber UBTreePCRFindsplitloc(Relation rel, Buffer buf, OffsetNumber newitemoff,
-    Size newitemsz, bool* newitemonleft);
+    Size newitemsz, bool* newitemonleft, IndexTuple newitem = NULL);
 extern OffsetNumber UBTreePCRFindsplitlocInsertpt(Relation rel, Buffer buf, OffsetNumber newitemoff, Size newitemsz,
     bool *newitemonleft, IndexTuple newitem);
 

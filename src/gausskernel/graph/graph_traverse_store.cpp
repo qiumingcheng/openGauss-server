@@ -1161,6 +1161,8 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 			target_vertex->key.index != NULL &&
 			RelationIsUBTree(target_vertex->key.index) &&
 			target_vertex->key.type == INT8OID &&
+			graph_index_nkeyatts(target_vertex->key.index) == 1 &&
+			(target_vertex->key.index->rd_indoption[0] & INDOPTION_DESC) == 0 &&
 			list->sample_left == 0 &&
 			list->limit < 0 &&
 			!IsolationIsSerializable();
@@ -1198,7 +1200,11 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 				if (tid == NULL)
 					break;
 				if (!probe->scan->xs_recheck_itup && probe->scan->xs_itup != NULL)
+				{
+					if (unlikely(IsolationIsSerializable()))
+						PredicateLockPage(edge->rel, ItemPointerGetBlockNumber(tid), store->snapshot);
 					from_itup = true;
+				}
 				else if (!graph_index_fetch_heap(probe->scan, ensure_element_slot(store, edge)))
 					continue;
 			}

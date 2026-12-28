@@ -349,8 +349,8 @@ bool UBTreePCRPageRecyclable(Page page)
     return P_ISDELETED(opaque) && TransactionIdPrecedes(((UBTPCRPageOpaque)opaque)->last_delete_xid, oldestXmin);
 }
 
-void UBTreePCRDeleteOnPage(Relation rel, Buffer buf, OffsetNumber offset, bool isRollbackIndex, int tdslot,
-    UndoRecPtr urecPtr, undo::XlogUndoMeta *xlumPtr)
+bool UBTreePCRDeleteOnPage(Relation rel, Buffer buf, OffsetNumber offset, bool isRollbackIndex, int tdslot,
+    UndoRecPtr urecPtr, undo::XlogUndoMeta *xlumPtr, TransactionId *lastDeleteXid)
 {
     Page page = BufferGetPage(buf);
     UBTPCRPageOpaque opaque = (UBTPCRPageOpaque)PageGetSpecialPointer(page);
@@ -446,20 +446,18 @@ void UBTreePCRDeleteOnPage(Relation rel, Buffer buf, OffsetNumber offset, bool i
     END_CRIT_SECTION();
 
     bool needRecordEmpty = (opaque->activeTupleCount == 0);
-    if (needRecordEmpty) {
-        /*
-        * This delete operation deleted the last tuple in the page, This page is likely
-        * to be empty later, so record this empty hint into a queue.
-        */
-        UBTreeRecordEmptyPage(rel, BufferGetBlockNumber(buf), opaque->last_delete_xid);
-        /* release buffer */
-        _bt_relbuf(rel, buf);
-        /* at the same time, try to recycle an empty page already exists */
-        UBTreePCRTryRecycleEmptyPage(rel);
-    } else {
-        /* just release buffer */
-        _bt_relbuf(rel, buf);
+    if (needRecordEmpty && lastDeleteXid != NULL) {
+        *lastDeleteXid = opaque->last_delete_xid;
     }
+    /*
+     * Release the leaf buffer now, but defer UBTreeRecordEmptyPage and
+     * UBTreePCRTryRecycleEmptyPage to the caller AFTER UHeapResetPreparedUndo()
+     * unlocks the undo buffer(s). Acquiring recycle queue or index page locks
+     * while holding an exclusive undo buffer lock violates IndexPage -> UndoBuffer
+     * lock ordering and deadlocks against concurrent PCR readers.
+     */
+    _bt_relbuf(rel, buf);
+    return needRecordEmpty;
 }
 
 /*

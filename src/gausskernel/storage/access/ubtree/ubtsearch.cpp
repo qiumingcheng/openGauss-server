@@ -1706,6 +1706,9 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
                         }
                         bool needRecheck = false;
                         (void)UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
+                        if (continuescan) {
+                            offnum = OffsetNumberNext(offnum);
+                        }
                         break;
                     }
                     itup = (IndexTuple)PageGetItem(page, iid);
@@ -1764,7 +1767,8 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
                 /* cur_val is completely finished on this leaf page. Try next ascending array key on same page. */
                 if (array->cur_elem + 1 < array->num_elems &&
                     itemIndex < MaxIndexTuplesPerPage &&
-                    (!scan->xs_want_itup || so->currPos.nextTupleOffset + 256 < BLCKSZ)) {
+                    (!scan->xs_want_itup ||
+                     so->currPos.nextTupleOffset + (int)UBTDefaultMaxItemSize < BLCKSZ)) {
                     int64 next_val = DatumGetInt64(array->elem_values[array->cur_elem + 1]);
                     if (next_val > cur_val && (!has_hikey || next_val <= hikey_val)) {
                         array->cur_elem++;

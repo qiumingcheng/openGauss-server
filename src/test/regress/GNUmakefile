@@ -341,7 +341,7 @@ fastcheck: all tablespace-setup
 	export LD_LIBRARY_PATH=$(SSL_LIB_PATH):$(LD_LIBRARY_PATH) && \
 	$(pg_regress_check) $(REGRESS_OPTS) -d 1 -c 0 -p $(p) -r $(runtest) -b $(dir) -n $(n) --abs_gausshome=$(abs_gausshome) --single_node --schedule=$(srcdir)/parallel_schedule$(PART) -w --keep_last_data=${keep_last_data} $(MAXCONNOPT) --temp-config=$(srcdir)/make_fastcheck_postgresql.conf $(EXTRA_TESTS) $(REG_CONF)
 
-# Run the complete Ustore + UBTree native graph B-tree regression suite (46 tests).
+# Run the complete Ustore + UBTree native graph B-tree regression suite (49 tests).
 graph_ustorecheck: all tablespace-setup
 	$(MAKE) -C $(top_builddir)/contrib/test_graph_core install && \
 	export LD_LIBRARY_PATH=$(SSL_LIB_PATH):$(LD_LIBRARY_PATH) && \

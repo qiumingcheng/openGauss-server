@@ -16,6 +16,7 @@
  */
 #include "postgres.h"
 #include "knl/knl_variable.h"
+#include "miscadmin.h"
 
 #include "storage/buf/bufmgr.h"
 #include "storage/buf/buf_internals.h"
@@ -561,14 +562,24 @@ void CRBufLruRefresh(CRBufferDesc *buff_desc)
 CRBufferDesc *CRBufferRecycle()
 {
     Buffer lru_last = InvalidBuffer;
+    Buffer first_skipped = InvalidBuffer;
     CRBufferDesc *buff_desc = NULL;
     CRBufferDesc *removed_buff_desc = NULL;
+    int scanned = 0;
 
     LWLockAcquire(g_instance.crbuf_cxt.cr_buf_lru_lock, LW_EXCLUSIVE);
     lru_last = g_instance.crbuf_cxt.cr_lru_last;
     while (lru_last != InvalidBuffer) {
+        if (lru_last == first_skipped || scanned >= g_instance.crbuf_cxt.capacity) {
+            lru_last = InvalidBuffer;
+            break;
+        }
+        scanned++;
         buff_desc = GetCRBufferDescriptor(lru_last);
         if (CRBUF_STATE_GET_REFCOUNT(buff_desc->state) > 0) {
+            if (first_skipped == InvalidBuffer) {
+                first_skipped = lru_last;
+            }
             lru_last = buff_desc->lru_prev;
             CRBufLruRefresh(buff_desc);
             continue;
@@ -580,6 +591,9 @@ CRBufferDesc *CRBufferRecycle()
 
         if (CRBUF_STATE_GET_REFCOUNT(buff_desc->state) > 0) {
             LWLockRelease(hashbucket_lock);
+            if (first_skipped == InvalidBuffer) {
+                first_skipped = lru_last;
+            }
             lru_last = buff_desc->lru_prev;
             continue;
         }
@@ -607,8 +621,9 @@ CRBufferDesc *CRBufferRecycle()
 CRBufferDesc *CRBufferAllocOrRecycle(void)
 {
     CRBufferDesc *buff_desc = NULL;
+    const int max_retries = 32;
 
-    for (;;) {
+    for (int attempt = 0; attempt < max_retries; attempt++) {
         buff_desc = CRBufferAllocHwm();
         if (buff_desc != NULL) {
             break;
@@ -618,6 +633,7 @@ CRBufferDesc *CRBufferAllocOrRecycle(void)
         if (buff_desc != NULL) {
             break;
         }
+        CHECK_FOR_INTERRUPTS();
         SPIN_DELAY();
     }
     return buff_desc;
@@ -676,7 +692,9 @@ CRBufferDesc *AllocCRBuffer(Relation reln, ForkNumber forkNum, BlockNumber block
     LWLockRelease(hashbucket_lock);
     /* Alloc CR buffer from SHM or recycle */
     CRBufferDesc *new_buf_desc = CRBufferAllocOrRecycle();
-    Assert(new_buf_desc != NULL);
+    if (new_buf_desc == NULL) {
+        return NULL;
+    }
     Assert(CRBUF_STATE_GET_REFCOUNT(new_buf_desc->state) == 0);
 
     ereport(DEBUG3, (errmodule(MOD_PCR),

@@ -2,11 +2,11 @@
 # src/test/regress/parallel_schedule.graph_ustore
 #
 # Complete openGauss Ustore + UBTree (RCR & PCR) native graph B-tree regression
-# suite (46 tests):
+# suite (49 tests):
 #   - 3 SQL/PGQ core DDL, query rewrite, and RLS tests
 #   - 16 C-helper & graph statistics/cost/lifecycle/plan contract tests
 #   - 23 PG19 graph B-tree execution, IDP, meet, route, traverse & stats tests
-#   - 4 Ustore + UBTree (RCR & PCR) specialized suites (QA42, Semantics29, Agg56, MVCC)
+#   - 7 Ustore + UBTree (RCR & PCR) specialized & P8 suites (QA42, Semantics29, Agg56, MVCC, P8 M6/Traverse/DDL)
 #
 # Each test creates and drops its own isolated PG-compatible database with
 # enable_default_ustore_table = on, so entries run serially to avoid template1
@@ -63,8 +63,11 @@ test: graph_stats_cost
 test: graph_stats_path
 test: graph_auto_stats
 
-# --- 5. Ustore + UBTree (RCR & PCR) Specialized Regression Suites (4) ---
+# --- 5. Ustore + UBTree (RCR & PCR) Specialized Regression Suites (7) ---
 test: graph_ustore_qa42
 test: graph_ustore_semantics29
 test: graph_ustore_agg56
 test: graph_ustore_mvcc
+test: graph_ustore_p8_m6_matrix
+test: graph_ustore_p8_traverse_store
+test: graph_ustore_p8_diff_ddl
