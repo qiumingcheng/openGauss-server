@@ -1,5 +1,7 @@
-// Single-node DStore backend for openGauss. A separate process owns DStore's
-// working directory, signal handlers, thread-local state, WAL and buffer pool.
+// Single-node DStore backend for openGauss (Wave 1 High-Performance Engine).
+// Owns DStore's working directory, buffer pool, WAL, per-table heaps, and
+// per-index 1-column INT8 B-trees; serves openGauss backends over persistent
+// memfd shared-memory channels (~1us RTT) and persistent page sockets.
 #include <atomic>
 #include <thread>
 #include <mutex>
@@ -39,6 +41,9 @@
 using namespace DSTORE;
 namespace tx = TransactionInterface;
 namespace heap = HeapInterface;
+
+static bool g_trace = false;
+
 static void require(bool test, const char *message)
 {
     if (!test) throw std::runtime_error(message);
@@ -58,15 +63,17 @@ static char bindPolicy[] = "nobind";
 
 static void startEngine(bool bootstrap, const char *config)
 {
+    g_trace = (getenv("OG_DSTORE_TRACE") != nullptr && getenv("OG_DSTORE_TRACE")[0] == '1');
     require(getcwd(root, sizeof(root)) != nullptr, "getcwd");
     CHECK_DS(TenantConfigInterface::GetTenantConfig(config, &tenant));
     SetDefaultPdbId(PDB_TEMPLATE1_ID);
     guc.dataDir = root;
     guc.tenantConfig = &tenant;
     guc.selfNodeId = 1;
-    guc.buffer = 16384;
+    // Match openGauss shared_buffers=256MB fairly (32768 * 8KB = 256MB)
+    guc.buffer = 32768;
     guc.bufferLruPartition = 16;
-    guc.checkpointTimeout = 60;
+    guc.checkpointTimeout = 600;
     guc.maintenanceWorkMem = 65536;
     guc.ncores = 128;
     guc.logMinMessages = 3;
@@ -76,6 +83,7 @@ static void startEngine(bool bootstrap, const char *config)
     guc.csnAssignmentIncrement = 1000;
     guc.lockHashTableSize = 256;
     guc.lockTablePartitionNum = 256;
+    guc.enableLazyLock = (getenv("OG_DSTORE_LAZY_LOCK") != nullptr && getenv("OG_DSTORE_LAZY_LOCK")[0] == '1');
     guc.updateCsnMinInterval = 500000;
     guc.numObjSpaceMgrWorkers = 1;
     guc.recoveryWorkerNum = 1;
@@ -105,17 +113,17 @@ static void startEngine(bool bootstrap, const char *config)
     guc.gclockOverlapWaitTimeOptimization = true;
     guc.enableQuickStartUp = true;
     guc.enableHeapCrFastSkip = true;
+    guc.enableWalFlushPipeline = (getenv("OG_DSTORE_WAL_PIPE") == nullptr || getenv("OG_DSTORE_WAL_PIPE")[0] != '0');
     guc.defaultHeartbeatTimeoutInterval = 1;
     guc.defaultWalSizeThreshold = 1;
     guc.bgDiskWriterSlaveNum = 1;
     guc.bgPageWriterSleepMilliSecond = 2000;
     guc.walThrottlingSize = 1048576;
     guc.maxIoCapacityKb = 512000;
-    guc.bgWalWriterMinBytes = 51200;
+    guc.bgWalWriterMinBytes = getenv("OG_DSTORE_WAL_MIN") ? std::stoull(getenv("OG_DSTORE_WAL_MIN")) : 4096ULL;
+    guc.walFlushTimeout = getenv("OG_DSTORE_WAL_TIMEOUT") ? std::stoi(getenv("OG_DSTORE_WAL_TIMEOUT")) : 0;
     guc.walEachWriteLenghthLimit = 524288;
 
-    // Acquire VFS before the logger, otherwise stopping the logger also
-    // tears down the static VFS while engine files are still in use.
     require(VfsInterface::ModuleInitialize(), "vfs init");
     if (bootstrap) {
         std::string path = std::string(root) + "/" + BASE_DIR + "/";
@@ -131,9 +139,6 @@ static void startEngine(bool bootstrap, const char *config)
     instance = StorageInstanceInterface::Create(StorageInstanceType::SINGLE);
     require(instance != nullptr, "create instance");
     instance->InitWorkingVersionNum(&version);
-    // DStore calls this before registering its own undo worker. The adapter
-    // has no SQL TLS or PostgreSQL memory context in this process. Comparison
-    // functions for the integer tree are provided by DStore itself.
     instance->RegisterDstoreInternalThreadCallback([](SQLThrdInitCtx *ctx) {
         if (!ctx || !ctx->sqlThrd) return false;
         *ctx->sqlThrd = nullptr;
@@ -142,6 +147,12 @@ static void startEngine(bool bootstrap, const char *config)
     instance->RegisterReportSendBgwriterCallback([](GsStatMsgBgWriter *report) {
         if (report != nullptr) reportedBuffers.fetch_add(report->m_bufWrittenCheckpoints);
     });
+    static IndexGetFuncCb g_idxCb{};
+    g_idxCb.commonCb = [](CallbackFunc fn, FunctionCallInfo fcinfo, Datum *result) -> RetStatus {
+        *result = fn(fcinfo);
+        return DSTORE_SUCC;
+    };
+    instance->RegisterIndexCallbacks(&g_idxCb);
     sessionThread = ThreadContextInterface::Create();
     require(sessionThread != nullptr, "create thread");
     CHECK_DS(sessionThread->InitializeBasic());
@@ -170,7 +181,6 @@ static void startEngine(bool bootstrap, const char *config)
 static void stopEngine(bool bootstrap)
 {
     if (!bootstrap) {
-        // Release the logger's static VFS handle before CloseAllPdb exits VFS.
         StorageLogInterface::StopLogAdapterInstance();
         sessionThread->DetachSessionFromThread();
         instance->ShutdownInstance();
@@ -183,8 +193,6 @@ static void stopEngine(bool bootstrap)
 
 static StorageRelationData relation{};
 static SysClassTupDef sys{};
-static StorageRelationData rows{};
-static SysClassTupDef rowSys{};
 static void openHeap(bool create, StorageRelationData &target, SysClassTupDef &meta, const char *name, Oid relid)
 {
     auto space = static_cast<TablespaceId>(TBS_ID::DEFAULT_TABLE_SPACE_ID);
@@ -216,13 +224,16 @@ static void openHeap(bool create, StorageRelationData &target, SysClassTupDef &m
     meta.rellobfileid = INVALID_VFS_FILE_ID;
     meta.rellobblknum = DSTORE_INVALID_BLOCK_NUMBER;
     strcpy(meta.relname.data, name);
-    static TupleDescData descs[3]{};
-    auto &desc = descs[relid-16500];
-    static SysAttributeTupDef attributes[3]{};
-    auto &attr = attributes[relid-16500];
-    static SysAttributeTupDef *attrs[] = {attributes, attributes + 1, attributes + 2};
+    int idx = static_cast<int>(relid) - 16500;
+    require(idx >= 0 && idx < 8, "openHeap static relid range");
+    static TupleDescData descs[8]{};
+    auto &desc = descs[idx];
+    static SysAttributeTupDef attributes[8]{};
+    auto &attr = attributes[idx];
+    static SysAttributeTupDef *attrs[8]{};
+    attrs[idx] = &attr;
     desc.natts = 1;
-    desc.attrs = &attrs[relid-16500];
+    desc.attrs = &attrs[idx];
     desc.tdtypeid = RECORDOID;
     desc.tdtypmod = -1;
     desc.tdrefcount = -1;
@@ -237,7 +248,8 @@ static void openHeap(bool create, StorageRelationData &target, SysClassTupDef &m
     attr.attstorage = 'p';
     CHECK_DS(target.Construct(g_defaultPdbId, relid, &meta, &desc, DEFAULT_HEAP_FILLFACTOR, space));
     target.rel = &meta;
-    fprintf(stderr, "DStore session ready, heap segment %u/%u\n", meta.relfileid, meta.relblknum);
+    if (g_trace || relid == 16500)
+        fprintf(stderr, "DStore session ready, heap segment %u/%u\n", meta.relfileid, meta.relblknum);
 }
 
 static void begin()
@@ -246,16 +258,30 @@ static void begin()
     CHECK_DS(tx::SetSnapShot());
 }
 
-static HeapTuple *form(const std::string &record)
+// Fast stack-buffered varlena tuple formation (avoids heap std::vector alloc for rows <= 4KB!)
+static HeapTuple *formRaw(const char *data, size_t len)
 {
-    std::vector<char> value(VARHDRSZ + record.size());
-    DstoreSetVarSize(value.data(), value.size());
-    memcpy(value.data() + VARHDRSZ, record.data(), record.size());
-    Datum cells[] = {reinterpret_cast<Datum>(value.data())};
+    alignas(8) char stackBuf[4096];
+    std::vector<char> dynBuf;
+    char *buf = stackBuf;
+    size_t total = VARHDRSZ + len;
+    if (total > sizeof(stackBuf)) {
+        dynBuf.resize(total);
+        buf = dynBuf.data();
+    }
+    DstoreSetVarSize(buf, total);
+    if (len)
+        memcpy(buf + VARHDRSZ, data, len);
+    Datum cells[] = {reinterpret_cast<Datum>(buf)};
     bool nulls[] = {false};
     auto tuple = TupleInterface::FormHeapTuple(relation.attr, cells, nulls, nullptr);
     require(tuple != nullptr, "form tuple");
     return tuple;
+}
+
+static HeapTuple *form(const std::string &record)
+{
+    return formRaw(record.data(), record.size());
 }
 
 static std::string decode(HeapTuple *tuple)
@@ -341,11 +367,9 @@ int main(int argc, char **argv)
         if (!init) {
             openHeap(op == "create", relation, sys, "segment", 16500);
             if (op == "serve") {
-                openHeap(access("rows", F_OK) != 0 && errno == ENOENT, rows, rowSys, "rows", 16501);
-                openTree();
+                openHeap(access("markers", F_OK) != 0 && errno == ENOENT, markersHeap, markersSys, "markers", 16504);
                 serve(argv[4]);
-                StorageTableInterface::DestroyBtreeSmgr(tree.btreeSmgr);
-                rows.Destroy();
+                markersHeap.Destroy();
             }
             if (op == "smoke") smoke();
             if (op == "scan" || op == "smoke") inspect();

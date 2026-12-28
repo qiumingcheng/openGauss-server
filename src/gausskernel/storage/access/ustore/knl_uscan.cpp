@@ -15,6 +15,9 @@
  */
 
 #include "miscadmin.h"
+namespace OgDstore {
+extern void noteLocalRead();
+}
 #include "commands/verify.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
@@ -698,6 +701,10 @@ get_next_page:
 TableScanDesc UHeapBeginScan(Relation relation, Snapshot snapshot, int nkeys, ParallelHeapScanDesc parallel_scan)
 {
     UHeapScanDesc uscan;
+
+    if (relation->rd_id >= FirstNormalObjectId) {
+        OgDstore::noteLocalRead();
+    }
 
     /*
      * If the table is a partition table, the current scan must be used by

@@ -2002,10 +2002,12 @@ TableScanDesc heap_beginscan_internal(Relation relation, Snapshot snapshot, int 
         if (parallel_scan || (flags & (SO_TYPE_BITMAPSCAN | SO_TYPE_SAMPLESCAN)))
             ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("unsupported DStore row scan mode")));
         scan = (HeapScanDesc)palloc0(sizeof(HeapScanDescData) + sizeof(OgDstore::RowScan));
-        OgDstore::RowScan *rows = OgDstore::rowScan((TableScanDesc)scan);
-        rows->memory = AllocSetContextCreate(CurrentMemoryContext, "DStore rows", ALLOCSET_DEFAULT_SIZES);
-    } else
+        OgDstore::rowScan((TableScanDesc)scan)->cxt = CurrentMemoryContext;
+    } else {
+        if (relation->rd_id >= FirstNormalObjectId)
+            OgDstore::noteLocalRead();
         scan = (HeapScanDesc)palloc(SizeofHeapScanDescData + MaxHeapTupleSize);
+    }
 
     scan->rs_base.rs_rd = relation;
     scan->rs_tupdesc = RelationGetDescr(relation);
@@ -2073,11 +2075,7 @@ TableScanDesc heap_beginscan_internal(Relation relation, Snapshot snapshot, int 
 void heap_rescan(TableScanDesc sscan, ScanKey key)
 {
     if (OgDstore::rowTable(sscan->rs_rd)) {
-        OgDstore::RowScan *rows = OgDstore::rowScan(sscan);
-        MemoryContextReset(rows->memory);
-        rows->tuples = NIL;
-        rows->next = NULL;
-        rows->started = false;
+        OgDstore::rowScanReset(sscan, false);
     }
     HeapScanDesc scan = (HeapScanDesc) sscan;
     /*
@@ -2103,7 +2101,7 @@ void heap_rescan(TableScanDesc sscan, ScanKey key)
 void heap_endscan(TableScanDesc sscan)
 {
     if (OgDstore::rowTable(sscan->rs_rd))
-        MemoryContextDelete((OgDstore::rowScan(sscan))->memory);
+        OgDstore::rowScanReset(sscan, true);
     /* Note: no locking manipulations needed
      *
      *  unpin scan buffers
@@ -2432,6 +2430,8 @@ bool heap_fetch(
         *userbuf = InvalidBuffer;
         return OgDstore::rowFetch(relation, tuple);
     }
+    if (relation->rd_id >= FirstNormalObjectId)
+        OgDstore::noteLocalRead();
     ItemPointer tid = &(tuple->t_self);
     ItemId lp;
     Buffer buffer;
@@ -6551,11 +6551,12 @@ TM_Result heap_lock_tuple(Relation relation, HeapTuple tuple, Buffer* buffer,
 {
     if (OgDstore::rowTable(relation)) {
         *buffer = InvalidBuffer;
-        TM_Result status = OgDstore::rowModify(relation, OgDstore::LOCK_ROW, &tuple->t_self, NULL,
+        tuple->t_data = NULL;
+        TM_Result status = OgDstore::rowModify(relation, OgDstore::LOCK_ROW, &tuple->t_self, tuple,
                                                  tmfd, waitPolicy != LockWaitBlock);
         if (status != TM_Ok)
             return status;
-        if (!OgDstore::rowFetch(relation, tuple))
+        if (tuple->t_data == NULL && !OgDstore::rowFetch(relation, tuple))
             return TM_Deleted;
         if (OgDstore::state.fresh)
             OgDstore::rowRemember(tuple);
@@ -10641,6 +10642,8 @@ HeapTuple heapam_index_fetch_tuple(IndexScanDesc scan, bool *all_dead, bool* has
         scan->xs_continue_hot = false;
         return OgDstore::rowFetch(scan->heapRelation, &scan->xs_ctup) ? &scan->xs_ctup : NULL;
     }
+    if (scan->heapRelation->rd_id >= FirstNormalObjectId)
+        OgDstore::noteLocalRead();
     ItemPointer tid = &scan->xs_ctup.t_self;
     bool got_heap_tuple = false;
 

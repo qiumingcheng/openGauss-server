@@ -65,6 +65,9 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+namespace OgDstore {
+extern void noteLocalRead();
+}
 #include "knl/knl_variable.h"
 
 #include "access/relscan.h"
@@ -326,6 +329,11 @@ IndexScanDesc index_beginscan(
     ParallelIndexScanDesc pscan, int dop, int nodeid)
 {
     IndexScanDesc scan;
+
+    if (heap_relation && heap_relation->rd_id >= FirstNormalObjectId &&
+        heap_relation->rd_node.spcNode != 16238) {
+        OgDstore::noteLocalRead();
+    }
 
     scan = index_beginscan_internal(index_relation, nkeys, norderbys, snapshot, pscan);
 

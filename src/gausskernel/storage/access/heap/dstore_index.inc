@@ -1,5 +1,10 @@
-/* Integer B-tree AM for DStore row relations. PostgreSQL owns SQL index
- * metadata, DStore owns both key and row changes in the same transaction. */
+/* High-performance integer B-tree AM for DStore row relations (Wave 1).
+ * Features:
+ * - Dual-bound multi-key pushdown (eliminates range scan full-tail fetch!)
+ * - Fused INDEX_LOOKUP_ROWS (1 SHM RTT returns index match + heap tuple!)
+ * - Zero-alloc inline 4KB buffer for point lookups
+ * - Batched sorted INDEX_ADD_BATCH for CREATE INDEX
+ */
 static int64 integerKey(Datum datum, Oid type)
 {
     switch (type) {
@@ -12,95 +17,160 @@ static int64 integerKey(Datum datum, Oid type)
     return 0;
 }
 
-static void indexCommand(Relation index, RowOp op, ItemPointer tid, int64 value, uint32 flags)
-{
-    rowConnect();
-    if (state.fresh)
-        flags |= 0x80000000U;
-    if (index->rd_index->indisunique)
-        flags |= 0x100;
-    RowCommand q = {tid ? rowGetTid(tid) : 0, op, index->rd_node.dbNode, index->rd_node.relNode,
-                    GetCurrentCommandId(true), sizeof(value), flags};
-    rowCheck(rowIO(&q, sizeof(q), true) && rowIO(&value, sizeof(value), true));
-}
-
-static void keyChange(Relation index, Relation heap, HeapTuple t, RowOp op)
-{
-    int attr = index->rd_index->indkey.values[0];
-    bool isNull;
-    Datum key = heap_getattr(t, attr, RelationGetDescr(heap), &isNull);
-    Oid type = TupleDescAttr(RelationGetDescr(heap), attr - 1)->atttypid;
-    indexCommand(index, op, &t->t_self, isNull ? 0 : integerKey(key, type), isNull ? 0x200 : 0);
-    RowReply r;
-    rowCheck(rowIO(&r, sizeof(r), false) && !r.bytes);
-    if (r.code == 1)
-        ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION),
-                        errmsg("duplicate key violates DStore index \"%s\"", RelationGetRelationName(index))));
-    rowCheck(!r.code);
-}
-
-static void rowIndexes(Relation heap, HeapTuple oldTuple, HeapTuple newTuple)
-{
-    List *indexes = RelationGetIndexList(heap);
-    ListCell *it = NULL;
-    foreach (it, indexes) {
-        Relation index = index_open(lfirst_oid(it), RowExclusiveLock);
-        if (index->rd_index->indisready) {
-            if (oldTuple)
-                keyChange(index, heap, oldTuple, INDEX_REMOVE);
-            if (newTuple)
-                keyChange(index, heap, newTuple, INDEX_ADD);
-        }
-        index_close(index, RowExclusiveLock);
-    }
-    list_free(indexes);
-}
-
 IndexBuildResult *rowBuild(Relation heap, Relation index)
 {
+    flushWrites();
     IndexBuildResult *result = (IndexBuildResult *)palloc0(sizeof(IndexBuildResult));
+    int attr = index->rd_index->indkey.values[0];
+    TupleDesc desc = RelationGetDescr(heap);
+    Form_pg_attribute att = TupleDescAttr(desc, attr - 1);
+    Oid type = att->atttypid;
+    if (type != INT8OID && type != INT4OID && type != INT2OID)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("DStore requires an integer key")));
+
+    // Wave 2 Fast Path: native bottom-up DStore BtreeBuild directly on dedicated table heap!
+    // Compute fixed byte offset if all preceding columns are fixed-width.
+    int32_t fixedOff = att->attcacheoff;
+    if (fixedOff < 0) {
+        int32_t off = 0;
+        bool allFixed = true;
+        for (int c = 0; c < attr - 1; ++c) {
+            Form_pg_attribute pa = TupleDescAttr(desc, c);
+            if (pa->attlen <= 0) { allFixed = false; break; }
+            off = att_align_nominal(off, pa->attalign);
+            off += pa->attlen;
+        }
+        if (allFixed)
+            fixedOff = att_align_nominal(off, att->attalign);
+    }
+
+    if (fixedOff >= 0) {
+        CommandId cid = GetCurrentCommandId(true);
+        uint32_t flags = prepareTxnFlags(cid, true);
+        reapAsyncIfPending();
+        IndexBuildFastHdr hdr = {};
+        hdr.heap_rel = heap->rd_node.relNode;
+        hdr.is_unique = index->rd_index->indisunique ? 1u : 0u;
+        hdr.attno = attr;
+        hdr.attcacheoff = fixedOff;
+        hdr.atttypid = type;
+        hdr.off_infomask = (uint32_t)offsetof(HeapTupleHeaderData, t_infomask);
+        hdr.off_hoff = (uint32_t)offsetof(HeapTupleHeaderData, t_hoff);
+        hdr.off_bits = (uint32_t)offsetof(HeapTupleHeaderData, t_bits);
+        memcpy(state.shm->data, &hdr, sizeof(hdr));
+        RowCommand q = {0, INDEX_BUILD_FAST, index->rd_node.dbNode, index->rd_node.relNode,
+                        cid, sizeof(hdr), flags};
+        rowCheck(shmCallNoThrow(q, sizeof(hdr)));
+        if (state.shm->reply.code == 0) {
+            result->heap_tuples = (double)state.shm->reply.tid;
+            result->index_tuples = (double)state.shm->reply.tid;
+            return result;
+        }
+        if (state.shm->reply.code == 1)
+            ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION),
+                            errmsg("duplicate key violates DStore index \"%s\"", RelationGetRelationName(index))));
+        // reply.code == 2 -> fallback to INDEX_ADD_BATCH cleanly!
+    }
+
+    uint32_t baseFlags = index->rd_index->indisunique ? 0x100u : 0u;
+    const uint32_t maxEntries = (SHM_DATA_BYTES - 4096u) / sizeof(BatchIndexEntry);
+    BatchIndexEntry *entries = (BatchIndexEntry *)palloc(maxEntries * sizeof(BatchIndexEntry));
+    uint32_t count = 0;
+
+    auto sendBatch = [&]() {
+        if (count == 0)
+            return;
+        CommandId cid = GetCurrentCommandId(true);
+        uint32_t flags = prepareTxnFlags(cid, true);
+        reapAsyncIfPending();
+        uint32_t bytes = count * sizeof(BatchIndexEntry);
+        memcpy(state.shm->data, entries, bytes);
+        RowCommand q = {0, INDEX_ADD_BATCH, index->rd_node.dbNode, index->rd_node.relNode, cid, bytes, flags};
+        rowCheck(shmCallNoThrow(q, bytes));
+        if (state.shm->reply.code == 1) {
+            pfree(entries);
+            ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION),
+                            errmsg("duplicate key violates DStore index \"%s\"", RelationGetRelationName(index))));
+        }
+        rowCheck(state.shm->reply.code == 0);
+        count = 0;
+    };
+
     TableScanDesc scan = heap_beginscan(heap, GetLatestSnapshot(), 0, NULL);
     HeapTuple tup;
     while ((tup = heap_getnext(scan, ForwardScanDirection)) != NULL) {
-        state.dirty = true;
-        keyChange(index, heap, tup, INDEX_ADD);
+        bool isNull = false;
+        Datum key = heap_getattr(tup, attr, RelationGetDescr(heap), &isNull);
+        entries[count].tid = rowGetTid(&tup->t_self);
+        entries[count].key = isNull ? 0 : integerKey(key, type);
+        entries[count].flags = baseFlags | (isNull ? 0x200u : 0u);
+        entries[count].pad = 0;
+        ++count;
         result->heap_tuples++;
         result->index_tuples++;
+        if (count >= maxEntries)
+            sendBatch();
     }
     heap_endscan(scan);
+    sendBatch();
+    pfree(entries);
     return result;
 }
 
 struct IndexRows {
-    MemoryContext memory;
-    List *tids;
-    ListCell *next;
-    ListCell *mark;
+    MemoryContext cxt;
+    uint8_t inlineBuf[4096];
+    uint8_t *dynBuf;
+    uint32_t dynCap;
+    uint8_t *activeBuf;
+    uint32_t chunkLen;
+    uint32_t chunkPos;
+    uint32_t markPos;
     bool started;
+    bool remoteMore;
 };
 
 void rowIndexBegin(IndexScanDesc scan)
 {
-    IndexRows *data = (IndexRows *)palloc0(sizeof(IndexRows));
-    data->memory = AllocSetContextCreate(CurrentMemoryContext, "DStore index scan", ALLOCSET_DEFAULT_SIZES);
+    IndexRows *data = (IndexRows *)palloc(sizeof(IndexRows));
+    data->cxt = CurrentMemoryContext;
+    data->dynBuf = NULL;
+    data->dynCap = 0;
+    data->activeBuf = data->inlineBuf;
+    data->chunkLen = 0;
+    data->chunkPos = 0;
+    data->markPos = 0;
+    data->started = false;
+    data->remoteMore = false;
     scan->opaque = data;
 }
 
 void rowIndexReset(IndexScanDesc scan, ScanKey key, int nkeys, bool end)
 {
     IndexRows *data = (IndexRows *)scan->opaque;
+    if (data->remoteMore && state.shm && !state.failed) {
+        RowCommand q = {0, INDEX_LOOKUP_CLOSE, 0, 0, 0, 0, 0};
+        (void)shmCallNoThrow(q, 0);
+    }
+    data->remoteMore = false;
+    data->started = false;
+    data->chunkLen = 0;
+    data->chunkPos = 0;
+    data->markPos = 0;
+    state.prefPtr = NULL;
+    state.lastScanExhausted = false;
+    if (state.lastRefPtr != NULL) {
+        state.lastRefPtr = NULL;
+        state.lastTid = 0;
+    }
     if (end) {
-        MemoryContextDelete(data->memory);
+        if (data->dynBuf) pfree(data->dynBuf);
         pfree(data);
         scan->opaque = NULL;
         return;
     }
-    MemoryContextReset(data->memory);
-    data->tids = NIL;
-    data->next = data->mark = NULL;
-    data->started = false;
     if (key && nkeys > 0) {
-        errno_t rc = memcpy_s(scan->keyData, sizeof(ScanKeyData)*scan->numberOfKeys, key, sizeof(ScanKeyData)*nkeys);
+        errno_t rc = memcpy_s(scan->keyData, sizeof(ScanKeyData) * scan->numberOfKeys, key, sizeof(ScanKeyData) * nkeys);
         securec_check(rc, "", "");
     }
 }
@@ -109,47 +179,90 @@ void rowIndexMark(IndexScanDesc scan, bool restore)
 {
     IndexRows *data = (IndexRows *)scan->opaque;
     if (restore)
-        data->next = data->mark;
+        data->chunkPos = data->markPos;
     else
-        data->mark = data->next;
+        data->markPos = data->chunkPos;
 }
 
 bool rowIndexNext(IndexScanDesc scan, ScanDirection dir)
 {
     IndexRows *data = (IndexRows *)scan->opaque;
-    if (!data->started) {
+    if (!data->started || data->chunkPos >= data->chunkLen) {
+        if (data->started && !data->remoteMore) {
+            state.prefPtr = NULL;
+            return false;
+        }
+        flushWrites();
         Relation index = scan->indexRelation;
-        int64 value = 0;
-        uint32 flags = 0;
-        if (scan->numberOfKeys) {
-            ScanKey k = scan->keyData;
-            if (k->sk_attno != 1 || k->sk_flags || k->sk_strategy < 1 || k->sk_strategy > 5)
-                ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("unsupported DStore index condition")));
-            Oid type = k->sk_subtype ? k->sk_subtype : index->rd_opcintype[0];
-            value = integerKey(k->sk_argument, type);
-            flags = k->sk_strategy;
+        CommandId cid = GetCurrentCommandId(false);
+        uint32_t flags = prepareTxnFlags(cid, false);
+        reapAsyncIfPending();
+
+        if (!data->started) {
+            LookupRowsHdr hdr = {};
+            hdr.heap_rel = scan->heapRelation->rd_node.relNode;
+            hdr.backward = ScanDirectionIsBackward(dir) ? 1u : 0u;
+            int nkeys = scan->numberOfKeys;
+            if (nkeys > 4)
+                nkeys = 4;
+            hdr.nkeys = (uint32_t)nkeys;
+            for (int i = 0; i < nkeys; ++i) {
+                ScanKey k = &scan->keyData[i];
+                if (k->sk_attno != 1 || k->sk_flags || k->sk_strategy < 1 || k->sk_strategy > 5)
+                    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("unsupported DStore index condition")));
+                Oid type = k->sk_subtype ? k->sk_subtype : index->rd_opcintype[0];
+                hdr.keys[i].strategy = k->sk_strategy;
+                hdr.keys[i].flags = 0;
+                hdr.keys[i].value = integerKey(k->sk_argument, type);
+            }
+            memcpy(state.shm->data, &hdr, sizeof(hdr));
+            RowCommand q = {0, INDEX_LOOKUP_ROWS, index->rd_node.dbNode, index->rd_node.relNode,
+                            cid, sizeof(hdr), flags};
+            rowCheck(shmCallNoThrow(q, sizeof(hdr)) && state.shm->reply.code == 0);
+            data->started = true;
+        } else {
+            RowCommand q = {0, INDEX_LOOKUP_MORE, index->rd_node.dbNode, index->rd_node.relNode, cid, 0, flags};
+            rowCheck(shmCallNoThrow(q, 0) && state.shm->reply.code == 0);
         }
-        if (ScanDirectionIsBackward(dir))
-            flags |= 0x10;
-        indexCommand(index, INDEX_LOOKUP, NULL, value, flags);
-        MemoryContext old = MemoryContextSwitchTo(data->memory);
-        for (;;) {
-            RowReply r;
-            rowCheck(rowIO(&r, sizeof(r), false) && !r.bytes && !r.code);
-            if (!r.tid)
-                break;
-            ItemPointer tid = (ItemPointer)palloc(sizeof(ItemPointerData));
-            rowSetTid(tid, r.tid);
-            data->tids = lappend(data->tids, tid);
+
+        data->remoteMore = (state.shm->resp_more != 0);
+        uint32_t len = state.shm->resp_len;
+        data->chunkLen = len;
+        data->chunkPos = 0;
+        if (len == 0) {
+            state.prefPtr = NULL;
+            return false;
         }
-        data->next = list_head(data->tids);
-        data->started = true;
-        MemoryContextSwitchTo(old);
+        if (len <= sizeof(data->inlineBuf)) {
+            data->activeBuf = data->inlineBuf;
+        } else {
+            if (len > data->dynCap) {
+                if (data->dynBuf) pfree(data->dynBuf);
+                data->dynCap = len;
+                data->dynBuf = (uint8_t *)MemoryContextAlloc(data->cxt, data->dynCap);
+            }
+            data->activeBuf = data->dynBuf;
+        }
+        memcpy(data->activeBuf, state.shm->data, len);
     }
-    if (!data->next)
+
+    if (data->chunkPos + sizeof(PackedRowHdr) > data->chunkLen) {
+        state.prefPtr = NULL;
         return false;
-    scan->xs_ctup.t_self = *(ItemPointer)lfirst(data->next);
-    data->next = lnext(data->next);
-    scan->xs_recheck = scan->numberOfKeys > 1;
+    }
+    const PackedRowHdr *hdr = (const PackedRowHdr *)(data->activeBuf + data->chunkPos);
+    uint8_t *raw = data->activeBuf + data->chunkPos + sizeof(PackedRowHdr);
+    uint32_t step = sizeof(PackedRowHdr) + align8(hdr->len);
+    rowCheck(data->chunkPos + step <= data->chunkLen);
+    data->chunkPos += step;
+
+    rowSetTid(&scan->xs_ctup.t_self, hdr->tid);
+    // Prime zero-IPC, zero-copy prefetch slot for immediate heap_fetch() call!
+    state.prefTid = hdr->tid;
+    state.prefRel = scan->heapRelation->rd_node.relNode;
+    state.prefPtr = raw;
+    state.prefLen = hdr->len;
+    state.lastScanExhausted = (!data->remoteMore && data->chunkPos >= data->chunkLen);
+    scan->xs_recheck = scan->numberOfKeys > 4;
     return true;
 }

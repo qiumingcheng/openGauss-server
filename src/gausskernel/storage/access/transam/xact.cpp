@@ -21,6 +21,7 @@
 namespace OgDstore {
 extern void stageRows();
 extern void finishRows();
+extern void flushWrites();
 }
 #include "knl/knl_variable.h"
 
@@ -1227,6 +1228,7 @@ bool TransactionStartedDuringRecovery(void)
  */
 void CommandCounterIncrement(void)
 {
+    OgDstore::flushWrites();
     /*
      * If the current value of the command counter hasn't been "used" to mark
      * tuples, we need not increment it, since there's no need to distinguish

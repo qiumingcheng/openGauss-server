@@ -14,6 +14,9 @@
  */
 
 #include "postgres.h"
+namespace OgDstore {
+extern void noteLocalRead();
+}
 #include "pgstat.h"
 #include "catalog/pg_partition_fn.h"
 #include "nodes/relation.h"
@@ -1090,6 +1093,9 @@ static void UHeapFetchHandleInvalid(UHeapTuple resTup, const bool keepTup, const
 bool UHeapFetch(Relation relation, Snapshot snapshot, ItemPointer tid, UHeapTuple tuple, Buffer *buf, bool keepBuf,
     bool keepTup, bool* has_cur_xact_write)
 {
+    if (relation->rd_id >= FirstNormalObjectId) {
+        OgDstore::noteLocalRead();
+    }
     UHeapTuple resTup = NULL;
     Buffer buffer = ReadBuffer(relation, ItemPointerGetBlockNumber(tid));
     OffsetNumber offnum = ItemPointerGetOffsetNumber(tid);

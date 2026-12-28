@@ -1,17 +1,28 @@
-/* Single-node DStore storage manager. The catalog tablespace OID is also
- * present in buffer tags and WAL, including during recovery before relcache
- * initialization. md owns only empty namespace markers for DDL and OID reuse.
- * All fork contents, including indexes and visibility maps, live in DStore.
+/* Single-node DStore storage manager (Wave 1: persistent per-backend socket).
+ * Eliminates socket()+connect()+SO_PEERCRED+close() on every 8KB page op.
  */
 #include "access/xlog.h"
 #include "storage/buf/bufpage.h"
+#include "storage/ipc.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "../../../../integration/dstore/protocol.h"
+#include "../../../../integration/dstore/row_protocol.h"
 
 namespace OgDstore {
 static_assert(BLCKSZ == PAGE_BYTES, "DStore requires 8 KiB pages");
 static constexpr int MANAGER = 4;
+
+static THR_LOCAL int pageFd = -1;
+static THR_LOCAL bool pageExitRegistered = false;
+
+static void closePageFd(int, Datum)
+{
+    if (pageFd >= 0) {
+        close(pageFd);
+        pageFd = -1;
+    }
+}
 
 static bool transferBytes(int fd, char *data, size_t length, bool output)
 {
@@ -30,36 +41,68 @@ static bool transferBytes(int fd, char *data, size_t length, bool output)
     return true;
 }
 
-/* No longjmp while owning the descriptor. Retrying a write with uncertain
- * outcome is unsafe. Let WAL recovery replay it in the normal order. */
-static Response request(const RelFileNodeBackend &node, ForkNumber forkNum, Operation op,
-                        BlockNumber block = 0, char *page = NULL)
+static bool ensurePageConnected()
 {
-    Request q = {GetSystemIdentifier(), MAGIC, op, {node.node.dbNode, node.node.relNode, (int32)forkNum}, block};
-    Response reply = {};
+    if (pageFd >= 0)
+        return true;
     struct sockaddr_un addr = {};
     addr.sun_family = AF_UNIX;
     int rc = snprintf_s(addr.sun_path, sizeof(addr.sun_path), sizeof(addr.sun_path) - 1,
                         "%s/%s", t_thrd.proc_cxt.DataDir, SOCKET_NAME);
     securec_check_ss(rc, "", "");
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return false;
     struct timeval timeout = {30, 0};
     struct ucred peer = {};
     socklen_t peerSize = sizeof(peer);
-    bool ok = fd >= 0 &&
-              setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+    Request hello = {GetSystemIdentifier(), PAGE_PERSIST_MAGIC, (Operation)0, {0, 0, 0}, 0};
+    Response ack = {};
+    bool ok = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
               setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0 &&
               connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
               getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peerSize) == 0 && peer.uid == geteuid() &&
-              transferBytes(fd, (char *)&q, sizeof(q), true) &&
-              ((op != WRITE && op != EXTEND) || transferBytes(fd, page, BLCKSZ, true)) &&
-              transferBytes(fd, (char *)&reply, sizeof(reply), false) && reply.magic == MAGIC &&
-              (op != READ || reply.error != 0 || transferBytes(fd, page, BLCKSZ, false));
-    int saved = errno;
-    if (fd >= 0)
+              transferBytes(fd, (char *)&hello, sizeof(hello), true) &&
+              transferBytes(fd, (char *)&ack, sizeof(ack), false) &&
+              ack.magic == PAGE_PERSIST_MAGIC && ack.error == 0;
+    if (!ok) {
         close(fd);
-    // DROP may invalidate a dirty buffer after pagewriter selected it.
-    // Match mdwrite: only ignore an absent fork confirmed in the unlink hash.
+        return false;
+    }
+    pageFd = fd;
+    if (!pageExitRegistered) {
+        on_proc_exit(closePageFd, 0);
+        pageExitRegistered = true;
+    }
+    return true;
+}
+
+static Response request(const RelFileNodeBackend &node, ForkNumber forkNum, Operation op,
+                        BlockNumber block = 0, char *page = NULL)
+{
+    Request q = {GetSystemIdentifier(), MAGIC, op, {node.node.dbNode, node.node.relNode, (int32)forkNum}, block};
+    Response reply = {};
+    bool ok = false;
+    int saved = 0;
+
+    // Retry reconnect once for idempotent read/meta ops if worker restarted cleanly
+    int attempts = (op == WRITE || op == EXTEND) ? 1 : 2;
+    for (int a = 0; a < attempts; ++a) {
+        if (!ensurePageConnected()) {
+            saved = errno;
+            continue;
+        }
+        ok = transferBytes(pageFd, (char *)&q, sizeof(q), true) &&
+             ((op != WRITE && op != EXTEND) || transferBytes(pageFd, page, BLCKSZ, true)) &&
+             transferBytes(pageFd, (char *)&reply, sizeof(reply), false) && reply.magic == MAGIC &&
+             (op != READ || reply.error != 0 || transferBytes(pageFd, page, BLCKSZ, false));
+        saved = errno;
+        if (ok)
+            break;
+        close(pageFd);
+        pageFd = -1;
+    }
+
     if (ok && op == WRITE && reply.error == ENOENT && check_unlink_rel_hashtbl(node.node, forkNum))
         return reply;
     if (!ok || (reply.error != 0 && !(op == READ && reply.error == ENODATA))) {
@@ -131,7 +174,6 @@ static void syncFork(SMgrRelation rel, ForkNumber forkNum)
     request(rel->smgr_rnode, forkNum, SYNC);
 }
 
-// Synchronous DStore commits already include WAL flush. No OS page-cache hints.
 static void prefetch(SMgrRelation, ForkNumber, BlockNumber) {}
 static void writeback(SMgrRelation, ForkNumber, BlockNumber, BlockNumber, RelFileNode) {}
 static void rejectAio(SMgrRelation, ForkNumber, AioDispatchDesc_t **, int32)
