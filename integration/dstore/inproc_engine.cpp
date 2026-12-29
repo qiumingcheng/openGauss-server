@@ -49,6 +49,7 @@
 #include "index/dstore_index_interface.h"
 #include "table/dstore_table_interface.h"
 #include "transaction/dstore_transaction.h"
+#include "transaction/dstore_transaction_mgr.h"
 #include "tuple/dstore_heap_tuple.h"
 #include "heap/dstore_heap_update.h"
 #include "heap/dstore_heap_scan.h"
@@ -56,8 +57,9 @@
 #include "index/dstore_btree_insert.h"
 #include "index/dstore_btree_delete.h"
 
+#include "framework/dstore_fast_path.h"
+#include "framework/dstore_fast_row_api.h"
 #include "inproc_api.h"
-#include "wal_fast_sync.inc"
 
 using namespace DSTORE;
 namespace tx = TransactionInterface;
@@ -269,27 +271,21 @@ static void startEngineInproc(const char *storeDir, const char *config)
     session = CreateStorageSession(1ULL);
     require(session != nullptr, "create session");
     sessionThread->AttachSessionToThread(session);
+    FastPath::SetEnabled(true);
     CHECK_DS(instance->StartupInstance(&guc));
     if (DSTORE::CsnMgr *cm = DSTORE::g_storageInstance ? DSTORE::g_storageInstance->GetCsnMgr() : nullptr) {
         DSTORE::CommitSeqNo curCsn = 0;
         if (cm->GetNextCsn(curCsn, false) == DSTORE::DSTORE_SUCC)
             (void)cm->UpdateMaxReservedCsnIfNecessary(curCsn);
     }
-    installFastXactLockMgr();
-    installFastBufMgr();
-    ogWalPrezeroAllPdbWals(storePath("gs_pdb"));
+    FastPath::OnStartup(storePath("gs_pdb").c_str());
     CHECK_DS(sessionThread->InitStorageContext(g_defaultPdbId));
     CHECK_DS(sessionThread->InitTransactionRuntime(g_defaultPdbId, nullptr, nullptr));
 }
 
-static void ogClearFastReadGlobalCaches();
-
 static void stopEngineInproc()
 {
-    ogWalEnsureSynced(g_walWrittenSeq.load(std::memory_order_acquire));
-    ogClearFastReadGlobalCaches();
-    uninstallFastBufMgr();
-    uninstallFastXactLockMgr();
+    FastPath::OnShutdown();
     StorageLogInterface::StopLogAdapterInstance();
     sessionThread->DetachSessionFromThread();
     instance->ShutdownInstance();
@@ -299,9 +295,10 @@ static void stopEngineInproc()
     instance = nullptr;
     sessionThread = nullptr;
     session = nullptr;
+    FastPath::WalStats wst = FastPath::GetWalStats();
     fprintf(stderr, "DStore inproc shutdown: buffers=%lu pwrites=%lu async_pwrites=%lu wal_bytes=%lu fdatasyncs=%lu group_hits=%lu caller_flushes=%lu\n",
-            reportedBuffers.load(), g_walFastPwrites.load(), g_walFastAsyncPwrites.load(),
-            g_walFastBytes.load(), g_walFastFdatasyncs.load(), g_walFastGroupHits.load(), g_walCallerFlushes.load());
+            reportedBuffers.load(), wst.pwrites, wst.asyncPwrites,
+            wst.walBytes, wst.fdatasyncs, wst.groupHits, wst.callerFlushes);
     fflush(stderr);
     if (g_prof) {
         auto &p = g_profData;
@@ -492,12 +489,27 @@ static ItemPointerData appendRecord(const std::string &record)
 }
 
 alignas(64) static std::atomic<int> g_syncOnInFlight{0};
-alignas(64) static std::atomic<uint64_t> g_writeCommitGen{1};
 
 #include "journal.inc"
 #include "index_engine.inc"
-#include "fast_read.inc"
 #include "replay.inc"
+
+static_assert(sizeof(FastPath::PackedRowHdr) == sizeof(ds::PackedRowHdr), "PackedRowHdr ABI mismatch");
+
+struct FallbackHeapFetchCtx {
+    TxScanCache *txCache;
+    TableHeapEntry *he;
+    Snapshot snap;
+    HeapScanHandler *scan;
+};
+
+static HeapTuple *inprocFallbackFetchTuple(void *ctx, ItemPointerData tid)
+{
+    auto *fc = static_cast<FallbackHeapFetchCtx *>(ctx);
+    if (!fc->scan)
+        fc->scan = fc->txCache->getHeap(fc->he, fc->snap);
+    return heap::FetchTuple(fc->scan, tid);
+}
 
 // ==================== Page-mode engine (og_dstore) ====================
 struct RecordKey {
@@ -855,12 +867,12 @@ struct ActiveSeqScan {
     HeapScanHandler *scan = nullptr;
     bool owned = false;
     bool begun = false;
-    FastHeapSeqState fast;
+    FastPath::FastHeapSeqState fast;
     std::vector<uint8_t> overflow;
     inline bool isOpen() const { return begun || fast.active; }
     void close()
     {
-        fast.close();
+        fast.Close();
         overflow.clear();
         if (owned && begun && scan) {
             heap::EndScan(scan);
@@ -884,18 +896,18 @@ struct InprocSession {
     ActiveSeqScan activeSeq;
     ActiveIdxScan activeIdx;
     TxScanCache txScanCache;
-    VisXidCache visCache;
-    FastRootCache rootCache;
-    HeapDescCache heapDescCache;
-    FastHeapInsertCache heapInsertCache;
-    FastSmallSeqCache smallSeqCache;
+    FastPath::VisXidCache visCache;
+    FastPath::FastRootCache rootCache;
+    FastPath::HeapDescCache heapDescCache;
+    FastPath::FastHeapInsertCache heapInsertCache;
+    FastPath::FastSmallSeqCache smallSeqCache;
     // 1-slot MRU lookup cache (eliminates TLS + hash lookup on W4/W4b/W5/W11 RO!)
     uint32_t lastLkpDb = 0;
     uint32_t lastLkpIdxRel = 0;
     uint32_t lastLkpHeapRel = 0;
     IndexTreeEntry *lastLkpTe = nullptr;
     TableHeapEntry *lastLkpHe = nullptr;
-    FastRootCache::Slot *lastLkpRslot = nullptr;
+    FastPath::FastRootCache::Slot *lastLkpRslot = nullptr;
     // 1-slot MRU insert cache (eliminates TLS + hash lookups on W3a/W3b!)
     uint32_t lastInsDb = 0;
     uint32_t lastInsRel = 0;
@@ -967,7 +979,7 @@ struct InprocSession {
             roReuseCount = 0;
         }
         if (isRO)
-            roSnapWriteGen = g_writeCommitGen.load(std::memory_order_acquire);
+            roSnapWriteGen = FastPath::GetWriteCommitGen();
         tx::ResetSnapshotCsn();
         CHECK_DS(tx::SetSnapShot());
         txOpen = true;
@@ -988,29 +1000,27 @@ struct InprocSession {
             return;
         if (commit) {
             bool wantSync = !syncOff;
-            bool fastWal = fastWalSyncEnabled();
+            bool fastWal = FastPath::IsEnabled();
             if (wantSync) {
-                tl_syncOffCommit = false;
+                FastPath::SetThreadSyncOffCommit(false);
                 if (!fastWal) {
                     g_syncOnInFlight.fetch_add(1, std::memory_order_acq_rel);
                     g_storageInstance->GetGuc()->synchronousCommit = true;
                 }
             } else {
-                tl_syncOffCommit = true;
+                FastPath::SetThreadSyncOffCommit(true);
                 if (!fastWal && g_syncOnInFlight.load(std::memory_order_acquire) == 0)
                     g_storageInstance->GetGuc()->synchronousCommit = false;
             }
             if (txBlock)
                 CHECK_DS(tx::EndTrxBlock());
-            tl_lastCommittedXid = UINT64_MAX;
-            tl_lastCommittedCsn = 0;
-            tl_inUserCommit = true;
+            FastPath::ClearLastCommittedXid();
             RetStatus commitRc = tx::CommitTrxCommand();
-            tl_inUserCommit = false;
             CHECK_DS(commitRc);
-            if (tl_lastCommittedXid != UINT64_MAX) {
-                visCache.recordCommitted(tl_lastCommittedXid, tl_lastCommittedCsn);
-                tl_lastCommittedXid = UINT64_MAX;
+            uint64_t committedXid = UINT64_MAX;
+            CommitSeqNo committedCsn = 0;
+            if (FastPath::ConsumeLastCommittedXid(committedXid, committedCsn)) {
+                visCache.RecordCommitted(committedXid, committedCsn);
             }
             if (g_prof) {
                 uint64_t t2 = profNowNs();
@@ -1018,7 +1028,7 @@ struct InprocSession {
                 g_profData.nsCloseScans.fetch_add(t1 - t0, std::memory_order_relaxed);
                 g_profData.nsCommitCmd.fetch_add(t2 - t1, std::memory_order_relaxed);
             }
-            tl_syncOffCommit = false;
+            FastPath::SetThreadSyncOffCommit(false);
             if (!fastWal) {
                 if (wantSync)
                     g_syncOnInFlight.fetch_sub(1, std::memory_order_acq_rel);
@@ -1026,7 +1036,7 @@ struct InprocSession {
                     g_storageInstance->GetGuc()->synchronousCommit = true;
             }
             if (wasWrite)
-                g_writeCommitGen.fetch_add(1, std::memory_order_release);
+                FastPath::BumpWriteCommitGen();
         } else {
             if (txBlock) {
                 CHECK_DS(tx::UserAbortTrxBlock());
@@ -1845,7 +1855,7 @@ static int api_exec_row(void *handle,
                     sess->activeSeq.close();
                     sess->activeIdx.close();
                 }
-                uint64_t curWriteGen = g_writeCommitGen.load(std::memory_order_acquire);
+                uint64_t curWriteGen = FastPath::GetWriteCommitGen();
                 if (curWriteGen != sess->roSnapWriteGen) {
                     sess->roSnapWriteGen = curWriteGen;
                     tx::ResetSnapshotCsn();
@@ -1926,8 +1936,8 @@ static int api_exec_row(void *handle,
                 }
                 uint32_t flen = 0;
                 auto activeSnap = sess->ownerThrd->GetActiveTransaction()->GetSnapshot();
-                if (fastLookupInt8Extreme(te, he, activeSnap, sess->visCache, sess->heapDescCache,
-                                          lhdr.backward != 0, io.resp_data, io.resp_cap, flen) == 0) {
+                if (FastPath::LookupInt8Extreme(&te->tree, activeSnap, sess->visCache, sess->heapDescCache,
+                                                lhdr.backward != 0, io.resp_data, io.resp_cap, flen) == 0) {
                     *out_reply = {0, flen, 0};
                     if (out_resp_len) *out_resp_len = flen;
                     if (out_resp_more) *out_resp_more = 0;
@@ -1974,9 +1984,12 @@ static int api_exec_row(void *handle,
                     uint32_t flen = 0;
                     bool isUniq = (q.param & ds::FLAG_UNIQUE_IDX) != 0;
                     auto activeSnap = sess->ownerThrd->GetActiveTransaction()->GetSnapshot();
-                    if (fastLookupInt8Range(te, he, activeSnap, sess->visCache, sess->rootCache, sess->heapDescCache, sess->txScanCache,
-                                            hasLo, loKey, loIncl, hasHi, hiKey, hiIncl, isUniq,
-                                            io.resp_data, io.resp_cap, flen) == 0) {
+                    FallbackHeapFetchCtx fbCtx{&sess->txScanCache, he, activeSnap, nullptr};
+                    if (FastPath::LookupInt8Range(&te->tree, te->key, &he->relData, activeSnap,
+                                                  sess->visCache, sess->rootCache, sess->heapDescCache,
+                                                  inprocFallbackFetchTuple, &fbCtx,
+                                                  hasLo, loKey, loIncl, hasHi, hiKey, hiIncl, isUniq,
+                                                  io.resp_data, io.resp_cap, flen) == 0) {
                         *out_reply = {0, flen, 0};
                         if (out_resp_len) *out_resp_len = flen;
                         if (out_resp_more) *out_resp_more = 0;
@@ -2124,7 +2137,7 @@ static int api_lookup_int8_eq_fast(void *handle,
             ready = (sess->cid == cid);
         } else if (sess->txPureRO && (hiFlags & ds::FLAG_PURE_AUTO) && !(hiFlags & ds::FLAG_ISO_RR) &&
                    sess->roReuseCount < 262144 && !sess->activeSeq.isOpen() && !sess->activeIdx.idxScan &&
-                   g_writeCommitGen.load(std::memory_order_acquire) == sess->roSnapWriteGen) {
+                   FastPath::GetWriteCommitGen() == sess->roSnapWriteGen) {
             isReusedRo = true;
             ready = true;
         }
@@ -2132,10 +2145,10 @@ static int api_lookup_int8_eq_fast(void *handle,
             auto activeSnap = sess->ownerThrd->GetActiveTransaction()->GetSnapshot();
             uint32_t fastLen = 0;
             if (__builtin_expect(
-                    fastLookupInt8UniqueEqSeqlock(sess->lastLkpTe, activeSnap, sess->visCache,
-                                                  *sess->lastLkpRslot, sess->heapDescCache,
-                                                  key, static_cast<uint8_t *>(resp_buf), resp_cap, fastLen,
-                                                  isReusedRo ? sess->roSnapWriteGen : 0ULL) == 0, 1)) {
+                    FastPath::LookupInt8UniqueEqSeqlock(&sess->lastLkpTe->tree, activeSnap, sess->visCache,
+                                                        *sess->lastLkpRslot, sess->heapDescCache,
+                                                        key, static_cast<uint8_t *>(resp_buf), resp_cap, fastLen,
+                                                        isReusedRo ? sess->roSnapWriteGen : 0ULL) == 0, 1)) {
                 if (isReusedRo) {
                     ++sess->roReuseCount;
                     sess->cid = cid;
@@ -2163,7 +2176,7 @@ static int api_lookup_int8_eq_fast(void *handle,
                     sess->activeSeq.close();
                     sess->activeIdx.close();
                 }
-                uint64_t curWriteGen = g_writeCommitGen.load(std::memory_order_acquire);
+                uint64_t curWriteGen = FastPath::GetWriteCommitGen();
                 if (__builtin_expect(curWriteGen != sess->roSnapWriteGen, 0)) {
                     sess->roSnapWriteGen = curWriteGen;
                     tx::ResetSnapshotCsn();
@@ -2230,7 +2243,7 @@ static int api_lookup_int8_eq_fast(void *handle,
             sess->lastLkpHeapRel = heap_rel;
             sess->lastLkpTe = te;
             sess->lastLkpHe = he;
-            sess->lastLkpRslot = &sess->rootCache.slotFor(te->key);
+            sess->lastLkpRslot = &sess->rootCache.SlotFor(te->key);
         }
 
         // Wave 21: Try single-seqlock unique PK lookup even right after startTx() (W8a/W8b/W10/W11 RW)!
@@ -2238,9 +2251,9 @@ static int api_lookup_int8_eq_fast(void *handle,
                              sess->lastLkpRslot->idxKey == te->key, 1)) {
             uint32_t fastLen = 0;
             if (__builtin_expect(
-                    fastLookupInt8UniqueEqSeqlock(te, activeSnap, sess->visCache,
-                                                  *sess->lastLkpRslot, sess->heapDescCache,
-                                                  key, static_cast<uint8_t *>(resp_buf), resp_cap, fastLen, 0ULL) == 0, 1)) {
+                    FastPath::LookupInt8UniqueEqSeqlock(&te->tree, activeSnap, sess->visCache,
+                                                        *sess->lastLkpRslot, sess->heapDescCache,
+                                                        key, static_cast<uint8_t *>(resp_buf), resp_cap, fastLen, 0ULL) == 0, 1)) {
                 *out_resp_len = fastLen;
                 *out_resp_more = 0;
                 return 0;
@@ -2250,10 +2263,13 @@ static int api_lookup_int8_eq_fast(void *handle,
         // Wave 12A ultra-fast zero-copy direct-buffer path (ZERO MemCxtSwitch, ZERO ScanKey, 100% MVCC-exact!)
         if (__builtin_expect(!isFresh, 1)) {
             uint32_t fastLen = 0;
+            FallbackHeapFetchCtx fbCtx{&sess->txScanCache, he, activeSnap, nullptr};
             if (__builtin_expect(
-                    fastLookupInt8Range(te, he, activeSnap, sess->visCache, sess->rootCache, sess->heapDescCache, sess->txScanCache,
-                                        true, key, true, true, key, true, isUnique,
-                                        static_cast<uint8_t *>(resp_buf), resp_cap, fastLen) == 0, 1)) {
+                    FastPath::LookupInt8Range(&te->tree, te->key, &he->relData, activeSnap,
+                                              sess->visCache, sess->rootCache, sess->heapDescCache,
+                                              inprocFallbackFetchTuple, &fbCtx,
+                                              true, key, true, true, key, true, isUnique,
+                                              static_cast<uint8_t *>(resp_buf), resp_cap, fastLen) == 0, 1)) {
                 *out_resp_len = fastLen;
                 *out_resp_more = 0;
                 return 0;
@@ -2432,9 +2448,9 @@ static int api_update_row_fast(void *handle,
 
             RetStatus result = DSTORE_FAIL;
             if (__builtin_expect(!epq && !isFresh && tup_len <= 2000u && tup_len >= 16u &&
-                                 fastUpdateRowInplace(he, sess->heapDescCache, sess->visCache,
-                                                      ctx.oldCtid, reinterpret_cast<HeapDiskTuple *>(stackTup.raw), activeSnap, ctx.cid,
-                                                      sess->ownerThrd) == 0, 1)) {
+                                 FastPath::UpdateRowInplace(&he->relData, sess->heapDescCache, sess->visCache,
+                                                            ctx.oldCtid, reinterpret_cast<HeapDiskTuple *>(stackTup.raw), activeSnap, ctx.cid,
+                                                            sess->ownerThrd) == 0, 1)) {
                 ctx.newCtid = ctx.oldCtid;
                 result = DSTORE_SUCC;
             } else {
@@ -2517,7 +2533,7 @@ static int api_insert_row_fast(void *handle,
     uint32_t hiFlags = flags & ds::FLAG_MASK_HIGH;
     bool syncOffFast = ((hiFlags & ds::FLAG_AND_COMMIT_PURE) != 0) && ((hiFlags & ds::FLAG_SYNC_OFF) != 0);
     if (syncOffFast)
-        tl_syncOffCommit = true;
+        FastPath::SetThreadSyncOffCommit(true);
     try {
         uint64_t ti0 = __builtin_expect(g_prof, 0) ? profNowNs() : 0;
         sess->txPureRO = false;
@@ -2593,9 +2609,9 @@ static int api_insert_row_fast(void *handle,
                 }
             }
             ItemPointerData insertedTid = INVALID_ITEM_POINTER;
-            int hpRc = fastInsertRowHeap(he, sess->heapInsertCache, sess->heapDescCache, sess->visCache,
-                                         static_cast<const char *>(encoded_tup), tup_len, curCid, insertedTid,
-                                         sess->ownerThrd, undoPreExt);
+            int hpRc = FastPath::InsertRowHeap(&he->relData, he->key, sess->heapInsertCache, sess->heapDescCache, sess->visCache,
+                                               static_cast<const char *>(encoded_tup), tup_len, curCid, insertedTid,
+                                               sess->ownerThrd, undoPreExt);
             if (__builtin_expect(hpRc != 0, 0)) {
                 tl_cache = &sess->caches;
                 journal = &sess->localJournal;
@@ -2609,7 +2625,7 @@ static int api_insert_row_fast(void *handle,
                 CHECK_DS(ih->Insert(&ictx));
                 insertedTid = ictx.ctid;
                 PageId insPid = insertedTid.GetPageId();
-                sess->heapInsertCache.record(he->key, insPid, sess->heapDescCache.lookupHint(insPid));
+                sess->heapInsertCache.Record(he->key, insPid, FastPath::LookupHeapDescHint(sess->heapDescCache, insPid));
             }
             ti2 = __builtin_expect(g_prof, 0) ? profNowNs() : 0;
             uint64_t rawTid = insertedTid.m_placeHolder;
@@ -2637,9 +2653,10 @@ static int api_insert_row_fast(void *handle,
                 bool isNull = (specs[j].flags & 0x200u) != 0;
                 if (isUniq && !e->buildInfo.baseInfo.isUnique)
                     e->buildInfo.baseInfo.isUnique = true;
-                int btrRc = isNull ? -99 : fastInsertInt8Btree(e, sess->rootCache, sess->visCache,
-                                                               specs[j].key, insertedTid, isUniq, curCid,
-                                                               sess->ownerThrd, undoPreExt);
+                int btrRc = isNull ? -99 : FastPath::InsertInt8Btree(&e->tree, e->key, &e->buildInfo.baseInfo,
+                                                                     sess->rootCache, sess->visCache,
+                                                                     specs[j].key, insertedTid, isUniq, curCid,
+                                                                     sess->ownerThrd, undoPreExt);
                 if (__builtin_expect(btrRc != 0, 0)) {
                     tl_cache = &sess->caches;
                     journal = &sess->localJournal;
@@ -2676,7 +2693,7 @@ static int api_insert_row_fast(void *handle,
             else if (sess->txOpen)
                 sess->endTx(false, true);
         }
-        tl_syncOffCommit = false;
+        FastPath::SetThreadSyncOffCommit(false);
         if (__builtin_expect(g_prof, 0)) {
             uint64_t ti4 = profNowNs();
             g_profData.insFastCalls.fetch_add(1, std::memory_order_relaxed);
@@ -2689,7 +2706,7 @@ static int api_insert_row_fast(void *handle,
         *out_reply = rep;
         return 0;
     } catch (const std::exception &ex) {
-        tl_syncOffCommit = false;
+        FastPath::SetThreadSyncOffCommit(false);
         fprintf(stderr, "DStore inproc insert_row_fast error: %s\n", ex.what());
         sess->txScanCache.destroyPersistHandlers();
         if (sess->ownsDecisionLock) {
@@ -2841,7 +2858,7 @@ static int api_seq_scan_fast(void *handle,
                     sess->activeSeq.close();
                     sess->activeIdx.close();
                 }
-                uint64_t curWriteGen = g_writeCommitGen.load(std::memory_order_acquire);
+                uint64_t curWriteGen = FastPath::GetWriteCommitGen();
                 if (__builtin_expect(curWriteGen != sess->roSnapWriteGen, 0)) {
                     sess->roSnapWriteGen = curWriteGen;
                     tx::ResetSnapshotCsn();
@@ -2894,10 +2911,13 @@ static int api_seq_scan_fast(void *handle,
                 }
                 uint32_t flen = 0;
                 bool fmore = false;
+                FallbackHeapFetchCtx fbCtx{&sess->txScanCache, he, activeSnap, nullptr};
                 if (__builtin_expect(
-                        fastSeqScanChunk(active.fast, he, activeSnap, sess->visCache, sess->smallSeqCache, sess->txScanCache,
-                                         active.overflow, true,
-                                         static_cast<uint8_t *>(resp_buf), resp_cap, flen, fmore) == 0, 1)) {
+                        FastPath::SeqScanChunk(active.fast, &he->relData, he->key, activeSnap,
+                                               sess->visCache, sess->smallSeqCache,
+                                               inprocFallbackFetchTuple, &fbCtx,
+                                               active.overflow, true,
+                                               static_cast<uint8_t *>(resp_buf), resp_cap, flen, fmore) == 0, 1)) {
                     *out_resp_len = flen;
                     *out_resp_more = fmore ? 1u : 0u;
                     return 0;
@@ -2905,9 +2925,13 @@ static int api_seq_scan_fast(void *handle,
             } else if (__builtin_expect(active.fast.active, 1)) {
                 uint32_t flen = 0;
                 bool fmore = false;
-                if (fastSeqScanChunk(active.fast, active.fast.he, activeSnap, sess->visCache, sess->smallSeqCache, sess->txScanCache,
-                                     active.overflow, false,
-                                     static_cast<uint8_t *>(resp_buf), resp_cap, flen, fmore) == 0) {
+                TableHeapEntry *he = getTableHeap(db, rel, false);
+                FallbackHeapFetchCtx fbCtx{&sess->txScanCache, he, activeSnap, nullptr};
+                if (FastPath::SeqScanChunk(active.fast, active.fast.heapRel, active.fast.heapKey, activeSnap,
+                                           sess->visCache, sess->smallSeqCache,
+                                           inprocFallbackFetchTuple, &fbCtx,
+                                           active.overflow, false,
+                                           static_cast<uint8_t *>(resp_buf), resp_cap, flen, fmore) == 0) {
                     *out_resp_len = flen;
                     *out_resp_more = fmore ? 1u : 0u;
                     return 0;
