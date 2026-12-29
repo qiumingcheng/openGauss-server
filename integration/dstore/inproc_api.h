@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define OG_DSTORE_INPROC_ABI_VERSION 4u
+#define OG_DSTORE_INPROC_ABI_VERSION 5u
 
 struct OgDstoreInprocApi {
     uint32_t abi_version;
@@ -53,6 +53,7 @@ struct OgDstoreInprocApi {
     int (*lookup_int8_eq_fast)(void *sess,
                                uint32_t db, uint32_t idx_rel, uint32_t heap_rel,
                                int64_t key, uint32_t cid, uint32_t flags,
+                               uint64_t scan_id,
                                void *resp_buf, uint32_t resp_cap,
                                uint32_t *out_resp_len, uint32_t *out_resp_more);
 
@@ -81,7 +82,7 @@ struct OgDstoreInprocApi {
     // 5. Direct SeqScan chunk (W7/W12: bypasses api_exec_row dispatch & overhead)
     int (*seq_scan_fast)(void *sess,
                          uint32_t db, uint32_t rel, uint32_t cid, uint32_t flags,
-                         int is_first,
+                         uint64_t scan_id, int is_first,
                          void *resp_buf, uint32_t resp_cap,
                          uint32_t *out_resp_len, uint32_t *out_resp_more);
 };

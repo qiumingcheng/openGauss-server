@@ -84,12 +84,15 @@ static inline void shmPostReply(ds::ShmChannel *shm, uint32_t seq)
 
 // Active streaming SeqScan state per persistent worker thread
 struct ActiveSeqScan {
+    uint64_t scanId = 0;
     HeapScanHandler *scan = nullptr;
     bool owned = false;
     bool begun = false;
     std::vector<uint8_t> overflow;
+    inline bool isOpen() const { return begun || !overflow.empty(); }
     void close()
     {
+        scanId = 0;
         overflow.clear();
         if (begun && scan) {
             heap::EndScan(scan);
@@ -105,7 +108,9 @@ struct ActiveSeqScan {
 static void runSeqScanChunk(ds::ShmChannel *shm, ActiveSeqScan &active, bool first, const ds::RowCommand &q)
 {
     if (first) {
+        uint64_t savedScanId = active.scanId;
         active.close();
+        active.scanId = savedScanId;
         HeapScanHandler *hscan = nullptr;
         TableHeapEntry *he = getTableHeap(q.db, q.rel, false, &hscan);
         if (!he) {
@@ -310,7 +315,7 @@ static void runInsertBatch(ds::ShmChannel *shm, TxScanCache &txCache, const ds::
                 auto res = IndexInterface::Insert(common, false, true, &unique);
                 if (!unique) {
                     shm->resp_len = 0;
-                    shm->reply = {0, 0, 1};
+                    shm->reply = {0, 0, ds::ROW_ERR_UNIQUE};
                     return;
                 }
                 CHECK_DS(res);
@@ -485,27 +490,75 @@ static void shmRowLoop(int sockFd, ds::ShmChannel *shm, uint64_t id)
     ds::RowReply readyReply{0, 0, 0};
     require(transfer(sockFd, &readyReply, sizeof(readyReply), true), "shm ready reply");
 
-    ActiveSeqScan activeSeq;
-    ActiveIdxScan activeIdx;
+    static constexpr uint32_t MAX_WSCANS = 8;
+    ActiveSeqScan seqSlots[MAX_WSCANS];
+    std::vector<std::unique_ptr<ActiveSeqScan>> extraSeqScans;
+    ActiveIdxScan idxSlots[MAX_WSCANS];
+    std::vector<std::unique_ptr<ActiveIdxScan>> extraIdxScans;
     TxScanCache txScanCache;
     bool txOpen = false;
     bool txBlock = false;
     bool txPureRO = false;
     uint32_t roReuseCount = 0;
     uint64_t roSnapWriteGen = 0;
+    uint64_t lastSnapWriteGen = 0;
     uint32_t cid = UINT32_MAX;
     uint32_t lastSeq = 0;
     std::unique_lock<std::mutex> stageFence(decision, std::defer_lock);
 
+    auto hasOpenSeq = [&]() -> bool {
+        for (uint32_t i = 0; i < MAX_WSCANS; ++i) if (seqSlots[i].isOpen()) return true;
+        for (const auto &p : extraSeqScans) if (p && p->isOpen()) return true;
+        return false;
+    };
+    auto hasOpenIdx = [&]() -> bool {
+        for (uint32_t i = 0; i < MAX_WSCANS; ++i) if (idxSlots[i].isOpen()) return true;
+        for (const auto &p : extraIdxScans) if (p && p->isOpen()) return true;
+        return false;
+    };
+    auto findSeq = [&](uint64_t sid) -> ActiveSeqScan * {
+        if (sid == 0) return &seqSlots[0];
+        for (uint32_t i = 0; i < MAX_WSCANS; ++i) if (seqSlots[i].scanId == sid) return &seqSlots[i];
+        for (auto &p : extraSeqScans) if (p && p->scanId == sid) return p.get();
+        return nullptr;
+    };
+    auto acquireSeq = [&](uint64_t sid) -> ActiveSeqScan & {
+        if (sid == 0) { seqSlots[0].scanId = 0; return seqSlots[0]; }
+        if (ActiveSeqScan *e = findSeq(sid)) return *e;
+        for (uint32_t i = 0; i < MAX_WSCANS; ++i) if (!seqSlots[i].isOpen()) { seqSlots[i].scanId = sid; return seqSlots[i]; }
+        for (auto &p : extraSeqScans) if (p && !p->isOpen()) { p->scanId = sid; return *p; }
+        extraSeqScans.emplace_back(new ActiveSeqScan());
+        extraSeqScans.back()->scanId = sid;
+        return *extraSeqScans.back();
+    };
+    auto findIdx = [&](uint64_t sid) -> ActiveIdxScan * {
+        if (sid == 0) return &idxSlots[0];
+        for (uint32_t i = 0; i < MAX_WSCANS; ++i) if (idxSlots[i].scanId == sid) return &idxSlots[i];
+        for (auto &p : extraIdxScans) if (p && p->scanId == sid) return p.get();
+        return nullptr;
+    };
+    auto acquireIdx = [&](uint64_t sid) -> ActiveIdxScan & {
+        if (sid == 0) { idxSlots[0].scanId = 0; return idxSlots[0]; }
+        if (ActiveIdxScan *e = findIdx(sid)) return *e;
+        for (uint32_t i = 0; i < MAX_WSCANS; ++i) if (!idxSlots[i].isOpen()) { idxSlots[i].scanId = sid; return idxSlots[i]; }
+        for (auto &p : extraIdxScans) if (p && !p->isOpen()) { p->scanId = sid; return *p; }
+        extraIdxScans.emplace_back(new ActiveIdxScan());
+        extraIdxScans.back()->scanId = sid;
+        return *extraIdxScans.back();
+    };
+    auto closeAllScans = [&]() {
+        for (uint32_t i = 0; i < MAX_WSCANS; ++i) { seqSlots[i].close(); idxSlots[i].close(); }
+        for (auto &p : extraSeqScans) if (p) p->close();
+        for (auto &p : extraIdxScans) if (p) p->close();
+    };
+
     auto closeActiveScans = [&]() {
         if (txOpen) {
             AutoMemCxtSwitch scope(thrd->GetTransactionMemoryContext());
-            activeSeq.close();
-            activeIdx.close();
+            closeAllScans();
             txScanCache.destroy();
         } else {
-            activeSeq.close();
-            activeIdx.close();
+            closeAllScans();
         }
     };
 
@@ -530,6 +583,7 @@ static void shmRowLoop(int sockFd, ds::ShmChannel *shm, uint64_t id)
             roReuseCount = 0;
         }
         roSnapWriteGen = g_writeCommitGen.load(std::memory_order_acquire);
+        lastSnapWriteGen = roSnapWriteGen;
         tx::ResetSnapshotCsn();
         CHECK_DS(tx::SetSnapShot());
         txOpen = true;
@@ -577,7 +631,7 @@ static void shmRowLoop(int sockFd, ds::ShmChannel *shm, uint64_t id)
     auto releaseIdlePureRO = [&]() {
         // Release any lazy read-only snapshot before going to sleep so idle
         // sessions NEVER hold an old snapshot CSN or block vacuum/DDL!
-        if (txOpen && txPureRO && !activeSeq.begun && !activeIdx.idxScan)
+        if (txOpen && txPureRO && !hasOpenSeq() && !hasOpenIdx())
             endTx(true, true);
     };
 
@@ -630,9 +684,9 @@ static void shmRowLoop(int sockFd, ds::ShmChannel *shm, uint64_t id)
         if (q.op == ds::SCAN_CLOSE) {
             if (txOpen) {
                 AutoMemCxtSwitch scope(thrd->GetTransactionMemoryContext());
-                activeSeq.close();
+                if (ActiveSeqScan *s = findSeq(q.tid)) s->close();
             } else {
-                activeSeq.close();
+                if (ActiveSeqScan *s = findSeq(q.tid)) s->close();
             }
             shm->resp_len = 0;
             shm->reply = {0, 0, 0};
@@ -642,9 +696,9 @@ static void shmRowLoop(int sockFd, ds::ShmChannel *shm, uint64_t id)
         if (q.op == ds::INDEX_LOOKUP_CLOSE) {
             if (txOpen) {
                 AutoMemCxtSwitch scope(thrd->GetTransactionMemoryContext());
-                activeIdx.close();
+                if (ActiveIdxScan *s = findIdx(q.tid)) s->close();
             } else {
-                activeIdx.close();
+                if (ActiveIdxScan *s = findIdx(q.tid)) s->close();
             }
             shm->resp_len = 0;
             shm->reply = {0, 0, 0};
@@ -664,14 +718,14 @@ static void shmRowLoop(int sockFd, ds::ShmChannel *shm, uint64_t id)
         if (!txOpen || (hiFlags & ds::FLAG_BEGIN_TX)) {
             bool wantPureRO = isReadOp && (hiFlags & ds::FLAG_PURE_AUTO) && !(hiFlags & ds::FLAG_ISO_RR);
             if (txOpen && txPureRO && wantPureRO && roReuseCount < 4096) {
-                if (activeSeq.begun || activeIdx.idxScan) {
+                if (hasOpenSeq() || hasOpenIdx()) {
                     AutoMemCxtSwitch scope(thrd->GetTransactionMemoryContext());
-                    activeSeq.close();
-                    activeIdx.close();
+                    closeAllScans();
                 }
                 uint64_t curWriteGen = g_writeCommitGen.load(std::memory_order_acquire);
                 if (curWriteGen != roSnapWriteGen) {
                     roSnapWriteGen = curWriteGen;
+                    lastSnapWriteGen = curWriteGen;
                     tx::ResetSnapshotCsn();
                     CHECK_DS(tx::SetSnapShot());
                     txScanCache.bumpSnapshot();
@@ -687,13 +741,13 @@ static void shmRowLoop(int sockFd, ds::ShmChannel *shm, uint64_t id)
         }
 
         if (q.op == ds::SAVE || q.op == ds::ROLLBACK_TO || q.op == ds::RELEASE_SAVE) {
-            closeActiveScans();
             if (!txBlock) {
                 require(txBlock, "savepoint requires tx block");
             }
             if (cid != UINT32_MAX) {
                 CHECK_DS(tx::CommitTrxCommand());
                 CHECK_DS(tx::StartTrxCommand());
+                txScanCache.bumpSnapshot();
             }
             uint32_t lvl = q.param & 0xFFFFu;
             if (q.op == ds::SAVE)
@@ -717,17 +771,26 @@ static void shmRowLoop(int sockFd, ds::ShmChannel *shm, uint64_t id)
         // Advance command ID inside multi-command transaction blocks
         if (cid != q.cid) {
             if (cid != UINT32_MAX) {
-                closeActiveScans();
                 if (txBlock) {
                     CHECK_DS(tx::CommitTrxCommand());
                     CHECK_DS(tx::StartTrxCommand());
                 } else {
                     tx::IncreaseCommandCounter();
                 }
+                txScanCache.bumpSnapshot();
             }
+            lastSnapWriteGen = g_writeCommitGen.load(std::memory_order_acquire);
             tx::ResetSnapshotCsn();
             CHECK_DS(tx::SetSnapShot());
             cid = q.cid;
+        } else if ((q.param & ds::FLAG_REFRESH_SNAP) != 0) {
+            uint64_t curWriteGen = g_writeCommitGen.load(std::memory_order_acquire);
+            if (curWriteGen != lastSnapWriteGen) {
+                lastSnapWriteGen = curWriteGen;
+                tx::ResetSnapshotCsn();
+                CHECK_DS(tx::SetSnapShot());
+                txScanCache.bumpSnapshot();
+            }
         }
 
         if (q.op == ds::PING_BIND || q.op == ds::OPEN) {
@@ -749,18 +812,36 @@ static void shmRowLoop(int sockFd, ds::ShmChannel *shm, uint64_t id)
                 journal->skipCapture = true;
 
             switch (q.op) {
-                case ds::INDEX_LOOKUP_ROWS:
-                    runIndexLookupRows(shm, activeIdx, txScanCache, q, !isFresh);
+                case ds::INDEX_LOOKUP_ROWS: {
+                    ActiveIdxScan &ia = acquireIdx(q.tid);
+                    runIndexLookupRows(shm, ia, txScanCache, q, false);
+                    if (shm->resp_more == 0) ia.scanId = 0;
                     break;
-                case ds::INDEX_LOOKUP_MORE:
-                    runIndexLookupMore(shm, activeIdx);
+                }
+                case ds::INDEX_LOOKUP_MORE: {
+                    if (ActiveIdxScan *ip = findIdx(q.tid)) {
+                        runIndexLookupMore(shm, *ip);
+                        if (shm->resp_more == 0) ip->scanId = 0;
+                    } else {
+                        shm->resp_len = 0; shm->resp_more = 0; shm->reply = {0, 0, 0};
+                    }
                     break;
-                case ds::SCAN:
-                    runSeqScanChunk(shm, activeSeq, true, q);
+                }
+                case ds::SCAN: {
+                    ActiveSeqScan &sa = acquireSeq(q.tid);
+                    runSeqScanChunk(shm, sa, true, q);
+                    if (shm->resp_more == 0) sa.scanId = 0;
                     break;
-                case ds::SCAN_MORE:
-                    runSeqScanChunk(shm, activeSeq, false, q);
+                }
+                case ds::SCAN_MORE: {
+                    if (ActiveSeqScan *sp = findSeq(q.tid)) {
+                        runSeqScanChunk(shm, *sp, false, q);
+                        if (shm->resp_more == 0) sp->scanId = 0;
+                    } else {
+                        shm->resp_len = 0; shm->resp_more = 0; shm->reply = {0, 0, 0};
+                    }
                     break;
+                }
                 case ds::FETCH:
                     runFetchSingle(shm, q);
                     break;

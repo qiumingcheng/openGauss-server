@@ -9,6 +9,8 @@ constexpr uint32_t SHM_MAGIC = 0x524F5702;
 constexpr uint32_t PAGE_PERSIST_MAGIC = 0x44475302;
 constexpr uint32_t MAX_ROW = 1024 * 1024;
 constexpr uint32_t SHM_DATA_BYTES = 1024 * 1024 + 8192;
+// Distinct error code for index unique violations (never collides with HeapHandlerFailureReason 1..15)
+constexpr int32_t ROW_ERR_UNIQUE = 1001;
 
 // High-bit flags carried in RowCommand::param
 constexpr uint32_t FLAG_FRESH           = (1u << 31);
@@ -21,6 +23,7 @@ constexpr uint32_t FLAG_SKIP_JOURNAL    = (1u << 25);
 constexpr uint32_t FLAG_DEFER_IDX       = (1u << 24);
 constexpr uint32_t FLAG_MASK_HIGH       = 0xFF000000u;
 constexpr uint32_t FLAG_UNIQUE_IDX      = (1u << 23);
+constexpr uint32_t FLAG_REFRESH_SNAP    = (1u << 22);
 
 enum RowOp : uint32_t {
     OPEN = 100,

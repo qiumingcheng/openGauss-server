@@ -156,6 +156,8 @@ struct RowState {
     bool localReadInXact;
     bool localReadInStmt;
     CommandId localReadCid;
+    Snapshot localReadActiveSnap;
+    uint64_t localReadSnapCsn;
     uint64 localReadAnyGen;
     uint64 localReadMixGen;
     // Zero-IPC prefetched row cache (set by INDEX_LOOKUP_ROWS)
@@ -196,6 +198,11 @@ struct RowState {
     Oid pureCacheRelId;
     bool pureCacheMulti;
     bool pureCacheSingle;
+    // Per-statement cache for isDirectTargetRelation (avoids XID alloc on direct DML W1-W12 while ensuring PG XID for lake views/SPI)
+    LocalTransactionId directCacheLxid;
+    CommandId directCacheCid;
+    Oid directCacheRelId;
+    bool directCacheOk;
     // Per-backend relation->index metadata cache (invalidated by relcache callback)
     CachedRelIdxEntry idxCache[16];
     bool batchUseInline;
@@ -205,21 +212,25 @@ struct RowState {
     uint32_t fileSlotCount;
     uint16_t lastFileId;
     uint8_t lastFileSlot;
+    uint64_t nextScanId;
+    Snapshot boundActiveSnap;
+    uint64_t boundSnapCsn;
 };
 
 alignas(64) static uint64 latestAnyCommitGen = 1;
 alignas(64) static uint64 latestMixedCommitGen = 1;
 static THR_LOCAL RowState state = {
     -1, -1, NULL, NULL, false, NULL, NULL, false, NULL, false, 0, false, false, NULL, false, false, false, false, false, false, false, false, false, 0,
-    InvalidCommandId, 0, NULL, InvalidLocalTransactionId, false, false, InvalidCommandId, 0, 0,
+    InvalidCommandId, 0, NULL, InvalidLocalTransactionId, false, false, InvalidCommandId, NULL, 0, 0, 0,
     0, InvalidOid, NULL, 0, false,
     0, InvalidOid, 0, NULL, {0}, NULL, 0,
     0, 0, 0, 0, 0, NULL, 0,
     false, 0, 0, 0, 0, {},
     NULL, false,
     InvalidLocalTransactionId, InvalidCommandId, InvalidOid, false, false,
+    InvalidLocalTransactionId, InvalidCommandId, InvalidOid, false,
     {}, false, {0},
-    {0}, 0, 0, 0
+    {0}, 0, 0, 0, 0, NULL, 0
 };
 
 static inline bool rowIsConnected()
@@ -255,15 +266,20 @@ void noteLocalRead()
     if (curLxid == InvalidLocalTransactionId)
         return;
     CommandId cur = GetCurrentCommandId(false);
+    Snapshot curSnap = ActiveSnapshotSet() ? GetActiveSnapshot() : NULL;
+    uint64_t curSnapCsn = curSnap ? (uint64_t)curSnap->snapshotcsn : 0ULL;
     if (!state.localReadInXact || state.localReadLxid != curLxid) {
         state.localReadLxid = curLxid;
         state.localReadInXact = true;
         state.localReadInStmt = false;
         state.localReadAnyGen = __atomic_load_n(&latestAnyCommitGen, __ATOMIC_ACQUIRE);
     }
-    if (!state.localReadInStmt || state.localReadCid != cur) {
+    if (!state.localReadInStmt || state.localReadCid != cur ||
+        state.localReadActiveSnap != curSnap || state.localReadSnapCsn != curSnapCsn) {
         state.localReadInStmt = true;
         state.localReadCid = cur;
+        state.localReadActiveSnap = curSnap;
+        state.localReadSnapCsn = curSnapCsn;
         state.localReadMixGen = __atomic_load_n(&latestMixedCommitGen, __ATOMIC_ACQUIRE);
     }
 }
@@ -363,6 +379,12 @@ static void resetTxnStateOnly()
     state.pureCacheLxid = InvalidLocalTransactionId;
     state.pureCacheCid = InvalidCommandId;
     state.pureCacheRelId = InvalidOid;
+    state.directCacheLxid = InvalidLocalTransactionId;
+    state.directCacheCid = InvalidCommandId;
+    state.directCacheRelId = InvalidOid;
+    state.directCacheOk = false;
+    state.boundActiveSnap = NULL;
+    state.boundSnapCsn = 0;
     state.scanBufInUse = false;
     state.idxBufInUse = false;
     state.cachedIdxRowsInUse = false;
@@ -495,7 +517,7 @@ static void reapAsyncIfPending()
     }
     if (wasWrite) {
         int32_t code = state.shm->reply.code;
-        if (code == 1)
+        if (code == ROW_ERR_UNIQUE)
             ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION), errmsg("duplicate key violates DStore index")));
         rowCheck(code == 0);
     }
@@ -520,7 +542,7 @@ static bool shmCallNoThrow(const RowCommand &cmd, uint32_t reqLen)
         state.asyncIsWriteBatch = false;
         if (wasWrite && state.shm->reply.code != 0) {
             if (cmd.op != ABORT_KEEP && cmd.op != ABORT_TX) {
-                if (state.shm->reply.code == 1)
+                if (state.shm->reply.code == ROW_ERR_UNIQUE)
                     ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION), errmsg("duplicate key violates DStore index")));
                 state.failed = true;
                 return false;
@@ -810,10 +832,20 @@ static void ensureConnected()
 
 // Prepares transaction flags to fuse into the first SHM command (0 extra RTT!)
 // and enforces exact cross-engine late-snapshot 40001 semantics without false aborts.
+static inline Snapshot currentPgSnap(uint64_t *outCsn)
+{
+    Snapshot s = ActiveSnapshotSet() ? GetActiveSnapshot() : NULL;
+    *outCsn = s ? (uint64_t)s->snapshotcsn : 0ULL;
+    return s;
+}
+
 static uint32_t prepareTxnFlags(CommandId cid, bool isWrite)
 {
+    uint64_t curSnapCsn = 0;
+    Snapshot curSnap = currentPgSnap(&curSnapCsn);
     if (likely(state.inTxn && state.inprocMode && !state.failed && !state.fresh &&
-               state.boundCid == cid && state.depth == 1 && GetCurrentTransactionNestLevel() == 1)) {
+               state.boundCid == cid && state.depth == 1 && GetCurrentTransactionNestLevel() == 1 &&
+               (state.isoRR || (curSnap == state.boundActiveSnap && curSnapCsn == state.boundSnapCsn)))) {
         if (isWrite)
             state.dirty = true;
         return 0u;
@@ -829,6 +861,8 @@ static uint32_t prepareTxnFlags(CommandId cid, bool isWrite)
         state.isoRR = false;
         state.depth = 1;
         state.boundCid = cid;
+        state.boundActiveSnap = curSnap;
+        state.boundSnapCsn = curSnapCsn;
         return FLAG_BEGIN_TX | FLAG_PURE_AUTO;
     }
     ensureConnected();
@@ -837,7 +871,10 @@ static uint32_t prepareTxnFlags(CommandId cid, bool isWrite)
         state.isoRR = IsolationUsesXactSnapshot();
         LocalTransactionId curLxid = t_thrd.proc ? t_thrd.proc->lxid : InvalidLocalTransactionId;
         bool hadLocalInXact = state.localReadInXact && state.localReadLxid == curLxid;
-        bool hadLocalInStmt = hadLocalInXact && state.localReadInStmt && state.localReadCid == cid;
+        bool hadLocalInStmt = hadLocalInXact && state.localReadInStmt &&
+                              state.localReadCid == cid &&
+                              state.localReadActiveSnap == curSnap &&
+                              state.localReadSnapCsn == curSnapCsn;
         bool pureAuto = (!IsTransactionBlock() && !state.isoRR &&
                          GetCurrentTransactionNestLevel() <= 1 &&
                          u_sess->SPI_cxt._connected < 0 &&
@@ -851,6 +888,8 @@ static uint32_t prepareTxnFlags(CommandId cid, bool isWrite)
         state.inPureAuto = pureAuto;
         state.depth = 1;
         state.boundCid = cid;
+        state.boundActiveSnap = curSnap;
+        state.boundSnapCsn = curSnapCsn;
 
         // Cross-engine late-snapshot check: only triggers when this SQL txn/stmt
         // ALREADY read an openGauss AStore/UStore table under an older snapshot!
@@ -891,6 +930,12 @@ static uint32_t prepareTxnFlags(CommandId cid, bool isWrite)
             RowReply rep = {};
             rowCheck(rowExecNoThrow(sv, NULL, 0, NULL, 0, &rep) && rep.code == 0);
         }
+    }
+    if (!state.isoRR && !(flags & FLAG_BEGIN_TX) &&
+        (curSnap != state.boundActiveSnap || curSnapCsn != state.boundSnapCsn)) {
+        flags |= FLAG_REFRESH_SNAP;
+        state.boundActiveSnap = curSnap;
+        state.boundSnapCsn = curSnapCsn;
     }
     if (state.fresh)
         flags |= FLAG_FRESH;
@@ -974,10 +1019,65 @@ static HeapTuple allocTupleFromRaw(Relation rel, uint64 rawTid, const uint8_t *r
     return t;
 }
 
-static inline void encodePayload(uint8_t *dst, HeapTuple tuple)
+static inline bool isDirectTargetRelation(Relation rel)
+{
+    if (unlikely(state.requireXid || u_sess->og_lake_precommit_callbacks ||
+                 u_sess->SPI_cxt._connected >= 0 || rel->trigdesc != NULL))
+        return false;
+    LocalTransactionId curLxid = t_thrd.proc ? t_thrd.proc->lxid : InvalidLocalTransactionId;
+    CommandId curCid = GetCurrentCommandId(false);
+    Oid relId = RelationGetRelid(rel);
+    if (likely(state.directCacheLxid == curLxid && state.directCacheCid == curCid &&
+               state.directCacheRelId == relId)) {
+        return state.directCacheOk;
+    }
+    PlannedStmt *ps = NULL;
+    if (u_sess->exec_cxt.CurrentOpFusionObj != NULL &&
+        u_sess->exec_cxt.CurrentOpFusionObj->m_global != NULL) {
+        ps = u_sess->exec_cxt.CurrentOpFusionObj->m_global->m_planstmt;
+    } else if (ActivePortal != NULL) {
+        if (ActivePortal->queryDesc != NULL)
+            ps = ActivePortal->queryDesc->plannedstmt;
+        else if (ActivePortal->top_estate != NULL)
+            ps = ActivePortal->top_estate->es_plannedstmt;
+        else if (list_length(ActivePortal->stmts) == 1) {
+            Node *node = (Node *)linitial(ActivePortal->stmts);
+            if (node && IsA(node, PlannedStmt))
+                ps = (PlannedStmt *)node;
+        }
+    }
+    bool ok = false;
+    if (ps != NULL && list_length(ps->resultRelations) == 1 && ps->rtable != NIL) {
+        int rtidx = 0;
+        if (IsA(ps->resultRelations, IntList)) {
+            rtidx = linitial_int(ps->resultRelations);
+        } else {
+            Node *first = (Node *)linitial(ps->resultRelations);
+            if (first != NULL && IsA(first, IntList) && list_length((List *)first) == 1)
+                rtidx = linitial_int((List *)first);
+        }
+        if (rtidx >= 1 && rtidx <= list_length(ps->rtable)) {
+            RangeTblEntry *rte = (RangeTblEntry *)list_nth(ps->rtable, rtidx - 1);
+            if (rte != NULL && rte->rtekind == RTE_RELATION && rte->relid == relId)
+                ok = true;
+        }
+    }
+    state.directCacheLxid = curLxid;
+    state.directCacheCid = curCid;
+    state.directCacheRelId = relId;
+    state.directCacheOk = ok;
+    return ok;
+}
+
+static inline bool needPgXid(Relation rel)
+{
+    return !isDirectTargetRelation(rel);
+}
+
+static inline void encodePayload(uint8_t *dst, Relation rel, HeapTuple tuple)
 {
     memcpy(dst, tuple->t_data, tuple->t_len);
-    TransactionId writer = (state.requireXid || u_sess->og_lake_precommit_callbacks)
+    TransactionId writer = needPgXid(rel)
                                ? GetTopTransactionId()
                                : GetTopTransactionIdIfAny();
     if (!TransactionIdIsValid(writer))
@@ -1024,9 +1124,9 @@ static bool rowFetch(Relation rel, HeapTuple target)
 
 static inline bool isPureSingleTargetStmt(Relation rel, bool requireSingleRte)
 {
-    if (IsTransactionBlock() || state.isoRR || state.fresh || rel->trigdesc ||
+    if (IsTransactionBlock() || state.isoRR || state.fresh ||
         TransactionIdIsValid(GetTopTransactionIdIfAny()) || t_thrd.xlog_cxt.XactLastRecEnd != 0 ||
-        u_sess->og_lake_precommit_callbacks || state.requireXid || state.depth > 1)
+        state.depth > 1 || !isDirectTargetRelation(rel))
         return false;
     LocalTransactionId curLxid = t_thrd.proc ? t_thrd.proc->lxid : InvalidLocalTransactionId;
     CommandId curCid = GetCurrentCommandId(false);
@@ -1130,7 +1230,7 @@ static void flushWritesInternal(uint32_t extraFlags, bool asyncOk = false, bool 
     if (state.inprocMode) {
         RowReply rep = {};
         rowCheck(rowExecNoThrow(q, srcBuf, bytes, NULL, 0, &rep));
-        if (rep.code == 1)
+        if (rep.code == ROW_ERR_UNIQUE)
             ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION), errmsg("duplicate key violates DStore index")));
         rowCheck(rep.code == 0);
         if (outDeferred)
@@ -1155,7 +1255,7 @@ static void flushWritesInternal(uint32_t extraFlags, bool asyncOk = false, bool 
         return;
     }
     rowCheck(shmCallNoThrow(q, bytes));
-    if (state.shm->reply.code == 1)
+    if (state.shm->reply.code == ROW_ERR_UNIQUE)
         ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION), errmsg("duplicate key violates DStore index")));
     rowCheck(state.shm->reply.code == 0);
 }
@@ -1238,7 +1338,7 @@ void stageRows()
                 state.failed = true;
                 rowCheck(false);
             }
-            if (rep.code == 1)
+            if (rep.code == ROW_ERR_UNIQUE)
                 ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION), errmsg("duplicate key violates DStore index")));
             rowCheck(rep.code == 0);
             __atomic_fetch_add(&latestAnyCommitGen, 1, __ATOMIC_RELEASE);
@@ -1472,8 +1572,7 @@ static TM_Result rowModify(Relation rel, RowOp op, ItemPointer item, HeapTuple t
     CommandId cid = GetCurrentCommandId(true);
 
     // 1. Fast batched INSERT path (batches multi-row INSERT INTO ... SELECT into 256-row batches!)
-    if (op == INSERT_ROW && !state.fresh && !rel->trigdesc &&
-        !u_sess->og_lake_precommit_callbacks && !state.requireXid && tup->t_len <= 65536) {
+    if (op == INSERT_ROW && !state.fresh && !needPgXid(rel) && tup->t_len <= 65536) {
         ensureConnected();
         IndexKeySpec specs[16];
         bool skipIdxExtract = (state.bulkDeferActive &&
@@ -1544,7 +1643,7 @@ static TM_Result rowModify(Relation rel, RowOp op, ItemPointer item, HeapTuple t
             memcpy(p, specs, nidx * sizeof(IndexKeySpec));
             p += nidx * sizeof(IndexKeySpec);
         }
-        encodePayload(p, tup);
+        encodePayload(p, rel, tup);
         state.batchBytes += need;
         ++state.batchCount;
         // Mark placeholder tid (callers with triggers/lake bypass batch path above)
@@ -1568,12 +1667,12 @@ static TM_Result rowModify(Relation rel, RowOp op, ItemPointer item, HeapTuple t
             : (reapAsyncIfPending(), state.shm->data);
         if (nidx)
             memcpy(reqDst, specs, hdrBytes);
-        encodePayload(reqDst + hdrBytes, tup);
+        encodePayload(reqDst + hdrBytes, rel, tup);
         RowCommand q = {0, INSERT_FUSED, rel->rd_node.dbNode, rel->rd_node.relNode,
                         cid, reqLen, flags | nidx};
         RowReply rep = {};
         rowCheck(rowExecNoThrow(q, reqDst, reqLen, NULL, 0, &rep));
-        if (rep.code == 1)
+        if (rep.code == ROW_ERR_UNIQUE)
             ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION), errmsg("duplicate key violates DStore index")));
         rowCheck(rep.code == 0);
         rowSetTid(&tup->t_self, rep.tid);
@@ -1635,7 +1734,7 @@ static TM_Result rowModify(Relation rel, RowOp op, ItemPointer item, HeapTuple t
     if (op == UPDATE_ROW && state.inprocMode && g_inprocApi && state.inprocSess) {
         IndexUpdateSpec specs[16];
         uint32_t nidx = old ? extractIndexUpdateSpecs(rel, old, tup, specs, 16) : 0;
-        TransactionId writer = (state.requireXid || u_sess->og_lake_precommit_callbacks)
+        TransactionId writer = needPgXid(rel)
                                    ? GetTopTransactionId()
                                    : GetTopTransactionIdIfAny();
         if (!TransactionIdIsValid(writer))
@@ -1654,7 +1753,7 @@ static TM_Result rowModify(Relation rel, RowOp op, ItemPointer item, HeapTuple t
             state.failed = true;
             rowCheck(false);
         }
-        if (r.code == 1)
+        if (r.code == ROW_ERR_UNIQUE)
             ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION), errmsg("duplicate key violates DStore index")));
         if (r.code != 0) {
             if (failure && (r.code == 3 || r.code == 4)) {
@@ -1718,7 +1817,7 @@ static TM_Result rowModify(Relation rel, RowOp op, ItemPointer item, HeapTuple t
         reqDst = state.inprocMode ? ((reqLen <= sizeof(stackReq)) ? stackReq : ensureIoBuf()) : state.shm->data;
         if (nidx)
             memcpy(reqDst, specs, hdrBytes);
-        encodePayload(reqDst + hdrBytes, tup);
+        encodePayload(reqDst + hdrBytes, rel, tup);
         q.op = UPDATE_FUSED;
         q.bytes = reqLen;
         q.param = flags | nidx | (epq ? 0x10000u : 0u);
@@ -1747,7 +1846,7 @@ static TM_Result rowModify(Relation rel, RowOp op, ItemPointer item, HeapTuple t
     if (epq && old)
         heap_freetuple(old);
 
-    if (r.code == 1 && op == UPDATE_ROW)
+    if (r.code == ROW_ERR_UNIQUE && op == UPDATE_ROW)
         ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION), errmsg("duplicate key violates DStore index")));
     if (r.code != 0) {
         if (failure && (r.code == 3 || r.code == 4)) {
@@ -1813,6 +1912,7 @@ HeapTuple rowNewest(Relation rel, ItemPointer tid)
 // Pipelined double-buffered streaming SeqScan (in-place zero-copy tuples + async chunk prefetch!)
 struct RowScan {
     MemoryContext cxt;
+    uint64_t scanId;
     uint8_t *chunkBuf;
     uint32_t chunkCap;
     uint32_t chunkLen;
@@ -1864,7 +1964,7 @@ static void rowScanReset(TableScanDesc desc, bool freeBufs)
     }
     bool needRemoteClose = scan->hasPrefetched ? scan->nextRemoteMore : scan->remoteMore;
     if (needRemoteClose && rowIsConnected() && !state.failed) {
-        RowCommand q = {0, SCAN_CLOSE, 0, 0, 0, 0, 0};
+        RowCommand q = {scan->scanId, SCAN_CLOSE, 0, 0, 0, 0, 0};
         RowReply rep = {};
         (void)rowExecNoThrow(q, NULL, 0, NULL, 0, &rep);
     }
@@ -1872,6 +1972,7 @@ static void rowScanReset(TableScanDesc desc, bool freeBufs)
         state.lastRefPtr = NULL;
         state.lastTid = 0;
     }
+    scan->scanId = 0;
     scan->started = false;
     scan->remoteMore = false;
     scan->hasPrefetched = false;
@@ -1911,6 +2012,13 @@ static HeapTuple rowNext(TableScanDesc desc, ScanDirection direction)
             uint32_t flags = prepareTxnFlags(cid, false);
 
             if (state.inprocMode) {
+                if (!scan->started)
+                    scan->scanId = ++state.nextScanId;
+                if (state.lastRefPtr != NULL && scan->chunkBuf != NULL &&
+                    state.lastRefPtr >= scan->chunkBuf && state.lastRefPtr < scan->chunkBuf + scan->chunkCap) {
+                    state.lastRefPtr = NULL;
+                    state.lastTid = 0;
+                }
                 if (!scan->chunkBuf) {
                     if (!state.scanBufInUse) {
                         if (!state.scanBuf) {
@@ -1932,7 +2040,7 @@ static HeapTuple rowNext(TableScanDesc desc, ScanDirection direction)
                 int frc = g_inprocApi->seq_scan_fast(
                     state.inprocSess,
                     rel->rd_node.dbNode, rel->rd_node.relNode, cid, sflags,
-                    scan->started ? 0 : 1,
+                    scan->scanId, scan->started ? 0 : 1,
                     scan->chunkBuf, scan->chunkCap, &rlen, &rmore);
                 if (unlikely(frc != 0)) {
                     state.failed = true;
@@ -1953,7 +2061,7 @@ static HeapTuple rowNext(TableScanDesc desc, ScanDirection direction)
                     int frc2 = g_inprocApi->seq_scan_fast(
                         state.inprocSess,
                         rel->rd_node.dbNode, rel->rd_node.relNode, cid, flags & ~FLAG_BEGIN_TX,
-                        0, scan->chunkBuf, scan->chunkCap, &rlen, &rmore);
+                        scan->scanId, 0, scan->chunkBuf, scan->chunkCap, &rlen, &rmore);
                     if (unlikely(frc2 != 0)) {
                         state.failed = true;
                         rowCheck(false);
@@ -1989,7 +2097,7 @@ static HeapTuple rowNext(TableScanDesc desc, ScanDirection direction)
                 }
                 memcpy(scan->chunkBuf, state.shm->data, len);
                 if (scan->remoteMore) {
-                    RowCommand pref = {0, SCAN_MORE, rel->rd_node.dbNode, rel->rd_node.relNode, cid, 0, flags & ~FLAG_BEGIN_TX};
+                    RowCommand pref = {scan->scanId, SCAN_MORE, rel->rd_node.dbNode, rel->rd_node.relNode, cid, 0, flags & ~FLAG_BEGIN_TX};
                     shmPostAsync(pref, 0);
                     scan->asyncInFlight = true;
                     state.prefetchScan = scan;
@@ -2010,13 +2118,15 @@ static HeapTuple rowNext(TableScanDesc desc, ScanDirection direction)
                 if (scan->chunkLen == 0)
                     return NULL;
                 if (scan->remoteMore) {
-                    RowCommand pref = {0, SCAN_MORE, rel->rd_node.dbNode, rel->rd_node.relNode, cid, 0, flags & ~FLAG_BEGIN_TX};
+                    RowCommand pref = {scan->scanId, SCAN_MORE, rel->rd_node.dbNode, rel->rd_node.relNode, cid, 0, flags & ~FLAG_BEGIN_TX};
                     shmPostAsync(pref, 0);
                     scan->asyncInFlight = true;
                     state.prefetchScan = scan;
                 }
             } else {
-                RowCommand q = {0, scan->started ? SCAN_MORE : SCAN, rel->rd_node.dbNode, rel->rd_node.relNode,
+                if (!scan->started)
+                    scan->scanId = ++state.nextScanId;
+                RowCommand q = {scan->scanId, scan->started ? SCAN_MORE : SCAN, rel->rd_node.dbNode, rel->rd_node.relNode,
                                 cid, 0, flags};
                 rowCheck(shmCallNoThrow(q, 0) && state.shm->reply.code == 0);
                 scan->started = true;
@@ -2034,7 +2144,7 @@ static HeapTuple rowNext(TableScanDesc desc, ScanDirection direction)
                 memcpy(scan->chunkBuf, state.shm->data, len);
                 // Immediately pipeline next chunk on worker core while gaussdb processes this chunk!
                 if (scan->remoteMore) {
-                    RowCommand pref = {0, SCAN_MORE, rel->rd_node.dbNode, rel->rd_node.relNode, cid, 0, flags & ~FLAG_BEGIN_TX};
+                    RowCommand pref = {scan->scanId, SCAN_MORE, rel->rd_node.dbNode, rel->rd_node.relNode, cid, 0, flags & ~FLAG_BEGIN_TX};
                     shmPostAsync(pref, 0);
                     scan->asyncInFlight = true;
                     state.prefetchScan = scan;

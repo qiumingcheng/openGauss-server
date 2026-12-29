@@ -502,7 +502,7 @@ static int applyIndexOp(uint32_t db, uint32_t idxRel, ds::RowOp op, uint64_t raw
         bool unique = true;
         auto res = IndexInterface::Insert(common, false, true, &unique);
         if (!unique)
-            return 1;
+            return ds::ROW_ERR_UNIQUE;
         CHECK_DS(res);
     } else {
         CHECK_DS(IndexInterface::Delete(common));
@@ -562,12 +562,16 @@ struct TxScanCache {
         uint32_t nkeys = 0;
         IndexScanHandler *scan = nullptr;
         uint64_t snapGen = 0;
+        CommitSeqNo snapCsn = 0;
+        CommandId snapCid = 0;
         bool isUnique = false;
     };
     struct HeapSlot {
         uint64_t heapKey = 0;
         HeapScanHandler *scan = nullptr;
         uint64_t snapGen = 0;
+        CommitSeqNo snapCsn = 0;
+        CommandId snapCid = 0;
         bool begun = false;
 #ifdef OG_DSTORE_INPROC
         alignas(HeapScanHandler) unsigned char storage[sizeof(HeapScanHandler)];
@@ -773,11 +777,15 @@ struct TxScanCache {
     IndexScanHandler *getIdx(IndexTreeEntry *te, uint32_t nkeys, Snapshot snap)
     {
         bool wantUniq = te->buildInfo.baseInfo.isUnique;
+        CommitSeqNo wantCsn = snap->GetCsn();
+        CommandId wantCid = snap->GetCid();
         for (int i = 0; i < N; ++i) {
             if (idxs[i].scan && idxs[i].idxKey == te->key && idxs[i].nkeys == nkeys && idxs[i].isUnique == wantUniq) {
-                if (idxs[i].snapGen != curSnapGen) {
+                if (idxs[i].snapGen != curSnapGen || idxs[i].snapCsn != wantCsn || idxs[i].snapCid != wantCid) {
                     IndexInterface::IndexScanSetSnapshot(idxs[i].scan, snap);
                     idxs[i].snapGen = curSnapGen;
+                    idxs[i].snapCsn = wantCsn;
+                    idxs[i].snapCid = wantCid;
                 }
                 return idxs[i].scan;
             }
@@ -803,20 +811,25 @@ struct TxScanCache {
         require(sc != nullptr, "cached index scan begin");
 #endif
         IndexInterface::IndexScanSetSnapshot(sc, snap);
-        idxs[slot] = {te->key, nkeys, sc, curSnapGen, wantUniq};
+        idxs[slot] = {te->key, nkeys, sc, curSnapGen, wantCsn, wantCid, wantUniq};
         return sc;
     }
 
     HeapScanHandler *getHeap(TableHeapEntry *he, Snapshot snap)
     {
+        CommitSeqNo wantCsn = snap->GetCsn();
+        CommandId wantCid = snap->GetCid();
         for (int i = 0; i < N; ++i) {
             if (heaps[i].scan && heaps[i].heapKey == he->key) {
-                if (!heaps[i].begun || heaps[i].snapGen != curSnapGen) {
+                if (!heaps[i].begun || heaps[i].snapGen != curSnapGen ||
+                    heaps[i].snapCsn != wantCsn || heaps[i].snapCid != wantCid) {
                     if (heaps[i].begun)
                         heap::EndScan(heaps[i].scan);
                     CHECK_DS(heap::BeginScan(heaps[i].scan, snap));
                     heaps[i].begun = true;
                     heaps[i].snapGen = curSnapGen;
+                    heaps[i].snapCsn = wantCsn;
+                    heaps[i].snapCid = wantCid;
                 }
                 return heaps[i].scan;
             }
@@ -839,6 +852,8 @@ struct TxScanCache {
         heaps[slot].heapKey = he->key;
         heaps[slot].scan = sc;
         heaps[slot].snapGen = curSnapGen;
+        heaps[slot].snapCsn = wantCsn;
+        heaps[slot].snapCid = wantCid;
         heaps[slot].begun = true;
         return sc;
 #else
@@ -852,7 +867,7 @@ struct TxScanCache {
         HeapScanHandler *sc = heap::CreateHeapScanHandler(&he->relData);
         require(sc != nullptr, "cached heap scan create");
         CHECK_DS(heap::BeginScan(sc, snap));
-        heaps[slot] = {he->key, sc, curSnapGen, true};
+        heaps[slot] = {he->key, sc, curSnapGen, wantCsn, wantCid, true};
         return sc;
 #endif
     }
@@ -888,6 +903,7 @@ struct TxScanCache {
 
 // Active streaming index-lookup state per worker thread
 struct ActiveIdxScan {
+    uint64_t scanId = 0;
     IndexScanHandler *idxScan = nullptr;
     HeapScanHandler *heapScan = nullptr;
     bool idxScanOwned = false;
@@ -896,8 +912,10 @@ struct ActiveIdxScan {
     ScanDirection dir = ScanDirection::FORWARD_SCAN_DIRECTION;
     ScanKeyData keys[4]{};
     std::vector<uint8_t> overflow;
+    inline bool isOpen() const { return idxScan != nullptr || heapScan != nullptr || !overflow.empty(); }
     void close()
     {
+        scanId = 0;
         overflow.clear();
         if (heapScanOwned && heapScanBegun && heapScan) {
             heap::EndScan(heapScan);
@@ -984,7 +1002,9 @@ static void runIndexLookupRowsIO(RowIOBuf &io, ActiveIdxScan &active, TxScanCach
                                  const ds::RowCommand &q, bool allowCache,
                                  DstoreMemoryContext scratchCtx = nullptr)
 {
+    uint64_t savedScanId = active.scanId;
     active.close();
+    active.scanId = savedScanId;
     require(io.req_len >= sizeof(ds::LookupRowsHdr), "lookup hdr");
     ds::LookupRowsHdr hdr;
     memcpy(&hdr, io.req_data, sizeof(hdr));
@@ -1150,7 +1170,7 @@ static void runIndexAddBatchIO(RowIOBuf &io, const ds::RowCommand &q)
         auto res = IndexInterface::Insert(common, false, true, &unique);
         if (!unique) {
             io.resp_len = 0;
-            io.reply = {0, 0, 1};
+            io.reply = {0, 0, ds::ROW_ERR_UNIQUE};
             return;
         }
         CHECK_DS(res);

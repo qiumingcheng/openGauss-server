@@ -85,7 +85,7 @@ IndexBuildResult *rowBuild(Relation heap, Relation index)
         RowCommand q = {0, INDEX_ADD_BATCH, index->rd_node.dbNode, index->rd_node.relNode, cid, bytes, flags};
         RowReply rep = {};
         rowCheck(rowExecNoThrow(q, entries, bytes, NULL, 0, &rep));
-        if (rep.code == 1) {
+        if (rep.code == ROW_ERR_UNIQUE) {
             pfree(entries);
             ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION),
                             errmsg("duplicate key violates DStore index \"%s\"", RelationGetRelationName(index))));
@@ -117,6 +117,7 @@ IndexBuildResult *rowBuild(Relation heap, Relation index)
 
 struct IndexRows {
     MemoryContext cxt;
+    uint64_t scanId;
     bool isCachedObj;
     uint8_t inlineBuf[32768];
     uint8_t *dynBuf;
@@ -147,6 +148,7 @@ void rowIndexBegin(IndexScanDesc scan)
         data->isCachedObj = false;
     }
     data->cxt = CurrentMemoryContext;
+    data->scanId = 0;
     data->dynBuf = NULL;
     data->dynCap = 0;
     data->usingSharedIdxBuf = false;
@@ -164,10 +166,11 @@ void rowIndexReset(IndexScanDesc scan, ScanKey key, int nkeys, bool end)
 {
     IndexRows *data = (IndexRows *)scan->opaque;
     if (unlikely(data->remoteMore && rowIsConnected() && !state.failed)) {
-        RowCommand q = {0, INDEX_LOOKUP_CLOSE, 0, 0, 0, 0, 0};
+        RowCommand q = {data->scanId, INDEX_LOOKUP_CLOSE, 0, 0, 0, 0, 0};
         RowReply rep = {};
         (void)rowExecNoThrow(q, NULL, 0, NULL, 0, &rep);
     }
+    data->scanId = 0;
     data->remoteMore = false;
     data->started = false;
     data->needRecheck = false;
@@ -229,6 +232,7 @@ bool rowIndexNext(IndexScanDesc scan, ScanDirection dir)
             RowReply rep = {};
             uint32_t len = 0, rmore = 0;
             if (!data->started) {
+                data->scanId = ++state.nextScanId;
                 int nkeys = scan->numberOfKeys;
                 if (likely(nkeys == 1 && !ScanDirectionIsBackward(dir) &&
                            scan->keyData[0].sk_attno == 1 && !scan->keyData[0].sk_flags &&
@@ -243,6 +247,7 @@ bool rowIndexNext(IndexScanDesc scan, ScanDirection dir)
                         index->rd_node.dbNode, index->rd_node.relNode,
                         scan->heapRelation->rd_node.relNode,
                         kval, cid, flags | (index->rd_index->indisunique ? FLAG_UNIQUE_IDX : 0u),
+                        data->scanId,
                         data->inlineBuf, sizeof(data->inlineBuf), &len, &rmore);
                     rowCheck(frc == 0);
                 } else {
@@ -295,7 +300,7 @@ bool rowIndexNext(IndexScanDesc scan, ScanDirection dir)
                         state.prefPtr = NULL;
                         return false;
                     }
-                    RowCommand q = {0, INDEX_LOOKUP_ROWS, index->rd_node.dbNode, index->rd_node.relNode,
+                    RowCommand q = {data->scanId, INDEX_LOOKUP_ROWS, index->rd_node.dbNode, index->rd_node.relNode,
                                     cid, sizeof(hdr), flags | (index->rd_index->indisunique ? FLAG_UNIQUE_IDX : 0u)};
                     // For range scans (nkeys >= 2, e.g. W6/W9), pass the reusable 768KB idxBuf directly
                     // so fastLookupInt8Range returns all 5,000 rows in ONE single zero-copy call!
@@ -338,7 +343,7 @@ bool rowIndexNext(IndexScanDesc scan, ScanDirection dir)
                         data->dynBuf = (uint8_t *)MemoryContextAlloc(data->cxt, data->dynCap);
                     }
                     data->activeBuf = data->dynBuf;
-                    RowCommand q2 = {0, INDEX_LOOKUP_MORE, index->rd_node.dbNode, index->rd_node.relNode,
+                    RowCommand q2 = {data->scanId, INDEX_LOOKUP_MORE, index->rd_node.dbNode, index->rd_node.relNode,
                                      cid, 0, flags & ~FLAG_BEGIN_TX};
                     rowCheck(rowExecNoThrow(q2, NULL, 0, data->dynBuf, data->dynCap, &rep, &len, &rmore) && rep.code == 0);
                     data->remoteMore = (rmore != 0);
@@ -364,7 +369,7 @@ bool rowIndexNext(IndexScanDesc scan, ScanDirection dir)
                     }
                 }
                 data->activeBuf = data->dynBuf;
-                RowCommand q = {0, INDEX_LOOKUP_MORE, index->rd_node.dbNode, index->rd_node.relNode,
+                RowCommand q = {data->scanId, INDEX_LOOKUP_MORE, index->rd_node.dbNode, index->rd_node.relNode,
                                 cid, 0, flags & ~FLAG_BEGIN_TX};
                 rowCheck(rowExecNoThrow(q, NULL, 0, data->dynBuf, data->dynCap, &rep, &len, &rmore) && rep.code == 0);
                 data->remoteMore = (rmore != 0);
@@ -408,12 +413,13 @@ bool rowIndexNext(IndexScanDesc scan, ScanDirection dir)
                     hdr.keys[i].value = integerKey(k->sk_argument, type);
                 }
                 memcpy(state.shm->data, &hdr, sizeof(hdr));
-                RowCommand q = {0, INDEX_LOOKUP_ROWS, index->rd_node.dbNode, index->rd_node.relNode,
+                data->scanId = ++state.nextScanId;
+                RowCommand q = {data->scanId, INDEX_LOOKUP_ROWS, index->rd_node.dbNode, index->rd_node.relNode,
                                 cid, sizeof(hdr), flags};
                 rowCheck(shmCallNoThrow(q, sizeof(hdr)) && state.shm->reply.code == 0);
                 data->started = true;
             } else {
-                RowCommand q = {0, INDEX_LOOKUP_MORE, index->rd_node.dbNode, index->rd_node.relNode, cid, 0, flags};
+                RowCommand q = {data->scanId, INDEX_LOOKUP_MORE, index->rd_node.dbNode, index->rd_node.relNode, cid, 0, flags};
                 rowCheck(shmCallNoThrow(q, 0) && state.shm->reply.code == 0);
             }
 

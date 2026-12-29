@@ -1288,15 +1288,6 @@ void ExecOpenUnusedIndices(ResultRelInfo* resultRelInfo, bool speculative)
     if (!RelationGetForm(resultRelation)->relhasindex)
         return;
 
-    /* DStore row tables (ROW_SPACE = 16238) maintain all plain integer B-tree indexes
-     * atomically inside OgDstore::rowModify() using per-backend cached index metadata
-     * (invalidated by relcache callback), and ExecInsertIndexTuples() is a no-op;
-     * skip per-statement index_open/BuildIndexInfo/RowExclusiveLock churn. */
-    if (!speculative && resultRelation->rd_node.spcNode == 16238 &&
-        resultRelation->rd_rel->relkind == RELKIND_RELATION &&
-        !RELATION_IS_PARTITIONED(resultRelation))
-        return;
-
     /*
      * Get cached list of index OIDs
      */
@@ -1392,15 +1383,6 @@ void ExecOpenIndices(ResultRelInfo* resultRelInfo, bool speculative, bool checkD
 
     /* fast path if no indexes */
     if (!RelationGetForm(resultRelation)->relhasindex)
-        return;
-
-    /* DStore row tables (ROW_SPACE = 16238) maintain all plain integer B-tree indexes
-     * atomically inside OgDstore::rowModify() using per-backend cached index metadata
-     * (invalidated by relcache callback), and ExecInsertIndexTuples() is a no-op;
-     * skip per-statement index_open/BuildIndexInfo/RowExclusiveLock churn. */
-    if (!speculative && resultRelation->rd_node.spcNode == 16238 &&
-        resultRelation->rd_rel->relkind == RELKIND_RELATION &&
-        !RELATION_IS_PARTITIONED(resultRelation))
         return;
 
     /*

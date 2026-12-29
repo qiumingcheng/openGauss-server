@@ -4338,9 +4338,18 @@ ModifyTableState* ExecInitModifyTable(ModifyTable* node, EState* estate, int efl
                     result_rel_info->ri_FdwRoutine->GetFdwType() != MOT_ORC) {
 #endif
                     /* don't need to check disable index if it's an explain command */
-                    ExecOpenIndices(result_rel_info, (node->upsertAction != UPSERT_NONE || node->isReplace ||
-                                    (estate->es_plannedstmt && estate->es_plannedstmt->hasIgnore)),
-                                    !(eflags & EXEC_FLAG_EXPLAIN_ONLY));
+                    bool isSpeculative = (node->upsertAction != UPSERT_NONE || node->isReplace ||
+                                          (estate->es_plannedstmt && estate->es_plannedstmt->hasIgnore));
+                    /* DStore row tables (ROW_SPACE = 16238) maintain plain integer B-tree indexes
+                     * atomically inside OgDstore::rowModify() and ExecInsertIndexTuples() is a no-op.
+                     * Narrow skip strictly to plain DML ModifyTable (NOT CatalogOpenIndexes/lake_view_store). */
+                    if (!(result_rel_info->ri_RelationDesc->rd_node.spcNode == 16238 &&
+                          result_rel_info->ri_RelationDesc->rd_rel->relkind == RELKIND_RELATION &&
+                          !RELATION_IS_PARTITIONED(result_rel_info->ri_RelationDesc) &&
+                          !isSpeculative)) {
+                        ExecOpenIndices(result_rel_info, isSpeculative,
+                                        !(eflags & EXEC_FLAG_EXPLAIN_ONLY));
+                    }
 #ifdef ENABLE_MOT
                 }
 #endif

@@ -1,3 +1,4 @@
+#include <memory>
 // Single-node DStore backend for openGauss (Wave 1 High-Performance Engine).
 // Owns DStore's working directory, buffer pool, WAL, per-table heaps, and
 // per-index 1-column INT8 B-trees; serves openGauss backends over persistent
