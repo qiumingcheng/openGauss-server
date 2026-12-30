@@ -418,6 +418,7 @@ Datum ubtbeginscan(PG_FUNCTION_ARGS)
                                                      ALLOCSET_SMALL_SIZES);
         so = (BTScanOpaque)MemoryContextAlloc(ws_ctx, sizeof(BTScanOpaqueData));
         so->tupleWorkspace = NULL;
+        so->currTuplesSize = 0;
     }
     so->currPos.buf = so->markPos.buf = InvalidBuffer;
     if (scan->numberOfKeys > 0) {
@@ -437,6 +438,8 @@ Datum ubtbeginscan(PG_FUNCTION_ARGS)
     so->graph_routes = NULL;
     so->graph_route_enabled = false;
     so->graph_int8_enabled = false;
+    so->graph_l1_cache = NULL;
+    so->idx_nfilter_keys = 0;
 
     /*
      * We don't know yet whether the scan will be index-only, so we do not
@@ -514,15 +517,22 @@ Datum ubtrescan(PG_FUNCTION_ARGS)
          * which may need more space. So we need extra buffer in this case.
          */
         if (!scan->xs_want_xid) {
-            if (so->tupleWorkspace == NULL) {
-                so->tupleWorkspace = (char *)MemoryContextAlloc(GetMemoryChunkContext(so), BLCKSZ * 2);
+            UBTreePostingLayout pl;
+            Size ws_half = UBTreeGetPostingLayout(scan->indexRelation, &pl) ? (BLCKSZ * 4) : BLCKSZ;
+            if (so->tupleWorkspace == NULL || so->currTuplesSize < ws_half) {
+                if (so->tupleWorkspace != NULL) {
+                    pfree(so->tupleWorkspace);
+                }
+                so->tupleWorkspace = (char *)MemoryContextAlloc(GetMemoryChunkContext(so), ws_half * 2);
+                so->currTuplesSize = (uint32)ws_half;
             }
             so->currTuples = so->tupleWorkspace;
-            so->markTuples = so->currTuples + BLCKSZ;
+            so->markTuples = so->currTuples + so->currTuplesSize;
         } else {
             Size extraBufsz = BLCKSZ;
             so->currTuples = (char *)palloc(BLCKSZ * 2 + extraBufsz);
             so->markTuples = so->currTuples + BLCKSZ + extraBufsz;
+            so->currTuplesSize = BLCKSZ + extraBufsz;
         }
     }
 
@@ -605,6 +615,8 @@ Datum ubtendscan(PG_FUNCTION_ARGS)
     so->markTuples = NULL;
     FREE_POINTER(so->graph_seek_hints);
     FREE_POINTER(so->graph_routes);
+    /* graph_l1_cache is session-scoped and owned by GraphSessionOptState */
+    so->graph_l1_cache = NULL;
     so->graph_route_enabled = false;
     so->graph_int8_enabled = false;
 
@@ -1601,7 +1613,27 @@ void FreezeSingleIndexPage(Relation rel, Buffer buf, bool *hasPruned,
         return; /* no tuple to freeze */
     }
 
+    bool allFrozen = true;
+    for (OffsetNumber offnum = P_FIRSTDATAKEY(opaque); offnum <= maxoff; offnum = OffsetNumberNext(offnum)) {
+        ItemId itemid = PageGetItemId(page, offnum);
+        if (!ItemIdHasStorage(itemid) || ItemIdIsDead(itemid)) {
+            allFrozen = false;
+            break;
+        }
+        IndexTuple itup = (IndexTuple)PageGetItem(page, itemid);
+        UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
+        if (uxid->xmin != FrozenTransactionId || TransactionIdIsValid(uxid->xmax)) {
+            allFrozen = false;
+            break;
+        }
+        IndexItemIdSetFrozen(itemid);
+    }
+
     START_CRIT_SECTION();
+
+    if (allFrozen && P_ISLEAF(opaque)) {
+        opaque->btpo_flags |= UBTP_ALL_FROZEN;
+    }
 
     MarkBufferDirty(buf);
     /* Write WAL record if needed */

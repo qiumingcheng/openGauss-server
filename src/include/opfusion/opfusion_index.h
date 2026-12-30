@@ -26,6 +26,7 @@
 #define SRC_INCLUDE_OPFUSION_OPFUSION_INDEX_H_
 
 #include "opfusion/opfusion_scan.h"
+#include "access/nbtree.h"
 
 class IndexFusion : public ScanFusion {
 public:
@@ -91,6 +92,16 @@ public:
     int m_maxAttrno;
 
     bool m_skipjunk;
+
+    bool m_filterInit;
+
+    int m_filterNum;
+
+    UBTreeIdxFilterKey m_filterKeys[UBT_MAX_IDX_FILTER_KEYS];
+
+    int m_filterParamIds[UBT_MAX_IDX_FILTER_KEYS];
+
+    AttrNumber m_filterTableAttnos[UBT_MAX_IDX_FILTER_KEYS];
 };
 
 #endif /* SRC_INCLUDE_OPFUSION_OPFUSION_INDEX_H_ */

@@ -24,7 +24,13 @@
 
 #include "opfusion/opfusion_insert.h"
 
+#include "access/genam.h"
 #include "access/tableam.h"
+#include "catalog/index.h"
+#include "optimizer/clauses.h"
+#include "utils/datum.h"
+#include "utils/lsyscache.h"
+#include "utils/snapmgr.h"
 #ifdef ENABLE_HTAP
 #include "access/htap/imcstore_delta.h"
 #endif
@@ -94,6 +100,150 @@ void InsertFusion::InitBaseParam(List* targetList) {
     m_c_global->m_targetConstNum = i;
 }
 
+void InsertFusion::InitLookupPlan(Plan* subplan)
+{
+    IndexOnlyScan* scans[INSERT_LOOKUP_MAX_SCANS] = {NULL, NULL};
+    List* targetList = subplan->targetlist;
+    if (IsA(subplan, NestLoop)) {
+        m_c_global->m_nLookups = 2;
+        scans[0] = (IndexOnlyScan*)subplan->lefttree;
+        scans[1] = (IndexOnlyScan*)subplan->righttree;
+    } else {
+        m_c_global->m_nLookups = 1;
+        scans[0] = (IndexOnlyScan*)subplan;
+    }
+
+    TupleDesc idxDescs[INSERT_LOOKUP_MAX_SCANS] = {NULL, NULL};
+    Relation openedIdx[INSERT_LOOKUP_MAX_SCANS] = {NULL, NULL};
+    for (int s = 0; s < m_c_global->m_nLookups; s++) {
+        IndexOnlyScan* ios = scans[s];
+        LookupScanMeta* meta = &m_c_global->m_lookups[s];
+        meta->reloid = getrelid(ios->scan.scanrelid, m_global->m_planstmt->rtable);
+        meta->indexoid = ios->indexid;
+        meta->nkeys = 0;
+        meta->nparams = 0;
+
+        Relation idxRel = index_open(meta->indexoid, AccessShareLock);
+        openedIdx[s] = idxRel;
+        idxDescs[s] = RelationGetDescr(idxRel);
+
+        ListCell* qlc = NULL;
+        foreach (qlc, ios->indexqual) {
+            OpExpr* opexpr = (OpExpr*)lfirst(qlc);
+            Expr* leftop = (Expr*)get_leftop((Expr*)opexpr);
+            if (leftop != NULL && IsA(leftop, RelabelType)) {
+                leftop = ((RelabelType*)leftop)->arg;
+            }
+            Expr* rightop = (Expr*)get_rightop((Expr*)opexpr);
+            if (rightop != NULL && IsA(rightop, RelabelType)) {
+                rightop = ((RelabelType*)rightop)->arg;
+            }
+            Assert(IsA(leftop, Var) && ((Var*)leftop)->varno == INDEX_VAR);
+            AttrNumber varattno = ((Var*)leftop)->varattno;
+            Oid opfamily = idxRel->rd_opfamily[varattno - 1];
+            int op_strategy = 0;
+            Oid op_lefttype = InvalidOid;
+            Oid op_righttype = InvalidOid;
+            get_op_opfamily_properties(opexpr->opno, opfamily, false,
+                                       &op_strategy, &op_lefttype, &op_righttype);
+
+            uint32 flags = 0;
+            Datum scan_value = 0;
+            int k = meta->nkeys++;
+            if (IsA(rightop, Const)) {
+                scan_value = ((Const*)rightop)->constvalue;
+                if (((Const*)rightop)->constisnull) {
+                    flags |= SK_ISNULL;
+                }
+            } else {
+                Assert(IsA(rightop, Param));
+                Param* p = (Param*)rightop;
+                meta->paramLoc[meta->nparams].paramId = p->paramid;
+                meta->paramLoc[meta->nparams].scanKeyIndx = k;
+                meta->nparams++;
+            }
+            meta->opfuncids[k] = opexpr->opfuncid;
+            meta->keyAttnos[k] = varattno;
+            ScanKeyEntryInitialize(&meta->baseScanKeys[k],
+                                   flags,
+                                   varattno,
+                                   op_strategy,
+                                   op_righttype,
+                                   opexpr->inputcollid,
+                                   opexpr->opfuncid,
+                                   scan_value);
+        }
+    }
+
+    m_c_global->m_lookupVars = (LookupTargetVar*)palloc0(m_global->m_natts * sizeof(LookupTargetVar));
+    m_c_global->m_lookupVarNum = 0;
+
+    ListCell* lc = NULL;
+    int i = 0;
+    foreach (lc, targetList) {
+        TargetEntry* res = (TargetEntry*)lfirst(lc);
+        Expr* expr = res->expr;
+        while (IsA(expr, RelabelType)) {
+            expr = ((RelabelType*)expr)->arg;
+        }
+        m_c_global->m_targetConstLoc[i].constLoc = -1;
+        if (IsA(expr, Var)) {
+            Var* var = (Var*)expr;
+            int side = 0;
+            AttrNumber idxAttno = InvalidAttrNumber;
+            if (m_c_global->m_nLookups == 2) {
+                side = (var->varno == INNER_VAR) ? 1 : 0;
+                TargetEntry* childTe = (TargetEntry*)list_nth(scans[side]->scan.plan.targetlist, var->varattno - 1);
+                Expr* childExpr = childTe->expr;
+                while (IsA(childExpr, RelabelType)) {
+                    childExpr = ((RelabelType*)childExpr)->arg;
+                }
+                Assert(IsA(childExpr, Var) && ((Var*)childExpr)->varno == INDEX_VAR);
+                idxAttno = ((Var*)childExpr)->varattno;
+            } else {
+                Assert(var->varno == INDEX_VAR);
+                side = 0;
+                idxAttno = var->varattno;
+            }
+            Form_pg_attribute att = TupleDescAttr(idxDescs[side], idxAttno - 1);
+            LookupTargetVar* lv = &m_c_global->m_lookupVars[m_c_global->m_lookupVarNum++];
+            lv->targetColIdx = i;
+            lv->scanSide = side;
+            lv->idxAttno = idxAttno;
+            lv->attByVal = att->attbyval;
+            lv->attLen = att->attlen;
+        } else if (IsA(expr, FuncExpr)) {
+            FuncExpr* func = (FuncExpr*)expr;
+            m_c_global->m_targetFuncNodes[m_c_global->m_targetFuncNum].resno = res->resno;
+            m_c_global->m_targetFuncNodes[m_c_global->m_targetFuncNum].resname = res->resname;
+            m_c_global->m_targetFuncNodes[m_c_global->m_targetFuncNum].funcid = func->funcid;
+            m_c_global->m_targetFuncNodes[m_c_global->m_targetFuncNum].args = func->args;
+            ++m_c_global->m_targetFuncNum;
+        } else if (IsA(expr, Param)) {
+            Param* param = (Param*)expr;
+            m_global->m_paramLoc[m_c_global->m_targetParamNum].paramId = param->paramid;
+            m_global->m_paramLoc[m_c_global->m_targetParamNum++].scanKeyIndx = i;
+        } else if (IsA(expr, Const)) {
+            m_c_global->m_targetConstLoc[i].constValue = ((Const*)expr)->constvalue;
+            m_c_global->m_targetConstLoc[i].constIsNull = ((Const*)expr)->constisnull;
+            m_c_global->m_targetConstLoc[i].constLoc = i;
+        } else if (IsA(expr, OpExpr)) {
+            OpExpr* opexpr = (OpExpr*)expr;
+            m_c_global->m_targetFuncNodes[m_c_global->m_targetFuncNum].resno = res->resno;
+            m_c_global->m_targetFuncNodes[m_c_global->m_targetFuncNum].resname = res->resname;
+            m_c_global->m_targetFuncNodes[m_c_global->m_targetFuncNum].funcid = opexpr->opfuncid;
+            m_c_global->m_targetFuncNodes[m_c_global->m_targetFuncNum].args = opexpr->args;
+            ++m_c_global->m_targetFuncNum;
+        }
+        i++;
+    }
+    m_c_global->m_targetConstNum = i;
+
+    for (int s = 0; s < m_c_global->m_nLookups; s++) {
+        index_close(openedIdx[s], AccessShareLock);
+    }
+}
+
 void InsertFusion::InitGlobals()
 {
     m_c_global = (InsertFusionGlobalVariable*)palloc0(sizeof(InsertFusionGlobalVariable));
@@ -101,8 +251,7 @@ void InsertFusion::InitGlobals()
     m_global->m_reloid = getrelid(linitial_int((List*)linitial(m_global->m_planstmt->resultRelations)),
                                   m_global->m_planstmt->rtable);
     ModifyTable* node = (ModifyTable*)m_global->m_planstmt->planTree;
-    BaseResult* baseresult = (BaseResult*)linitial(node->plans);
-    List* targetList = baseresult->plan.targetlist;
+    Plan* subplan = (Plan*)linitial(node->plans);
 
     Relation rel = heap_open(m_global->m_reloid, AccessShareLock);
     m_global->m_table_type = RelationIsUstoreFormat(rel) ? TAM_USTORE : TAM_HEAP;
@@ -122,9 +271,16 @@ void InsertFusion::InitGlobals()
     m_c_global->m_targetFuncNodes = (FuncExprInfo*)palloc0(m_global->m_natts * sizeof(FuncExprInfo));
     m_c_global->m_targetConstNum = 0;
     m_c_global->m_targetConstLoc = (ConstLoc*)palloc0(m_global->m_natts * sizeof(ConstLoc));
+    m_c_global->m_nLookups = 0;
+    m_c_global->m_lookupVarNum = 0;
+    m_c_global->m_lookupVars = NULL;
 
-    InitBaseParam(targetList);
-
+    if (IsA(subplan, BaseResult)) {
+        BaseResult* baseresult = (BaseResult*)subplan;
+        InitBaseParam(baseresult->plan.targetlist);
+    } else {
+        InitLookupPlan(subplan);
+    }
 }
 void InsertFusion::InitLocals(ParamListInfo params)
 {
@@ -139,6 +295,7 @@ void InsertFusion::InitLocals(ParamListInfo params)
     m_local.m_isnull = (bool*)palloc0(m_global->m_natts * sizeof(bool));
     m_c_local.m_curVarValue = (Datum*)palloc0(m_global->m_natts * sizeof(Datum));
     m_c_local.m_curVarIsnull = (bool*)palloc0(m_global->m_natts * sizeof(bool));
+    m_c_local.m_lookupKeysInited = false;
     initParams(params);
     m_local.m_receiver = NULL;
     m_local.m_isInsideRec = true;
@@ -284,8 +441,263 @@ static void ExecReleaseResource(Tuple tuple, TupleTableSlot *slot, ResultRelInfo
 }
 
 
+static bool FetchLookupIndexTuple(IndexScanDesc scan, Relation idxRel, int nkeys,
+                                  ScanKeyData* keys, const Oid* opfuncids, const AttrNumber* keyAttnos,
+                                  TupleTableSlot** tmpslotP)
+{
+    ItemPointer tid;
+    TupleDesc idxDesc = RelationGetDescr(idxRel);
+    while ((tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
+        if (unlikely(scan->xs_recheck_itup)) {
+            if (*tmpslotP == NULL) {
+                *tmpslotP = MakeSingleTupleTableSlot(RelationGetDescr(scan->heapRelation),
+                                                     false, scan->heapRelation->rd_tam_ops);
+            }
+            if (!IndexFetchUHeap(scan, *tmpslotP)) {
+                continue;
+            }
+            if (!RecheckIndexTuple(scan, *tmpslotP)) {
+                continue;
+            }
+        }
+        if (unlikely(scan->xs_recheck)) {
+            bool match = true;
+            for (int k = 0; k < nkeys; k++) {
+                bool isnull = false;
+                Datum val = index_getattr(scan->xs_itup, keyAttnos[k], idxDesc, &isnull);
+                if (isnull || (keys[k].sk_flags & SK_ISNULL) ||
+                    !DatumGetBool(FunctionCall2Coll(&keys[k].sk_func, keys[k].sk_collation,
+                                                    val, keys[k].sk_argument))) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) {
+                continue;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+unsigned long InsertFusion::ExecInsertLookupJoin(Relation rel, ResultRelInfo* result_rel_info)
+{
+    int nlookups = m_c_global->m_nLookups;
+    ParamListInfo parms = m_local.m_outParams != NULL ? m_local.m_outParams : m_local.m_params;
+
+    if (unlikely(!m_c_local.m_lookupKeysInited)) {
+        for (int s = 0; s < nlookups; s++) {
+            const LookupScanMeta* meta = &m_c_global->m_lookups[s];
+            for (int k = 0; k < meta->nkeys; k++) {
+                m_c_local.m_lookupScanKeys[s][k] = meta->baseScanKeys[k];
+            }
+        }
+        m_c_local.m_lookupKeysInited = true;
+    }
+
+    for (int s = 0; s < nlookups; s++) {
+        const LookupScanMeta* meta = &m_c_global->m_lookups[s];
+        for (int p = 0; p < meta->nparams; p++) {
+            int kidx = meta->paramLoc[p].scanKeyIndx;
+            int pid = meta->paramLoc[p].paramId - 1;
+            m_c_local.m_lookupScanKeys[s][kidx].sk_argument = parms->params[pid].value;
+            if (parms->params[pid].isnull) {
+                m_c_local.m_lookupScanKeys[s][kidx].sk_flags |= SK_ISNULL;
+            } else {
+                m_c_local.m_lookupScanKeys[s][kidx].sk_flags &= ~SK_ISNULL;
+            }
+        }
+    }
+
+    Relation lookupRel[INSERT_LOOKUP_MAX_SCANS] = {NULL, NULL};
+    Relation lookupIdx[INSERT_LOOKUP_MAX_SCANS] = {NULL, NULL};
+    bool sharedRel = (nlookups == 2 && m_c_global->m_lookups[0].reloid == m_c_global->m_lookups[1].reloid);
+    bool sharedIdx = (nlookups == 2 && m_c_global->m_lookups[0].indexoid == m_c_global->m_lookups[1].indexoid);
+
+    lookupRel[0] = heap_open(m_c_global->m_lookups[0].reloid, AccessShareLock);
+    lookupIdx[0] = index_open(m_c_global->m_lookups[0].indexoid, AccessShareLock);
+    if (nlookups == 2) {
+        lookupRel[1] = sharedRel ? lookupRel[0] : heap_open(m_c_global->m_lookups[1].reloid, AccessShareLock);
+        lookupIdx[1] = sharedIdx ? lookupIdx[0] : index_open(m_c_global->m_lookups[1].indexoid, AccessShareLock);
+    }
+
+    Snapshot snapshot = GetActiveSnapshot();
+    CommandId mycid = GetCurrentCommandId(true);
+    init_gtt_storage(CMD_INSERT, result_rel_info);
+
+    IndexScanDesc scan0 = index_beginscan(lookupRel[0], lookupIdx[0], snapshot,
+                                          m_c_global->m_lookups[0].nkeys, 0);
+    scan0->xs_want_itup = true;
+    index_rescan(scan0, m_c_local.m_lookupScanKeys[0], m_c_global->m_lookups[0].nkeys, NULL, 0);
+
+    IndexScanDesc scan1 = NULL;
+    TupleTableSlot* tmpslot0 = NULL;
+    TupleTableSlot* tmpslot1 = NULL;
+    TupleDesc idxDesc0 = RelationGetDescr(lookupIdx[0]);
+    TupleDesc idxDesc1 = (nlookups == 2) ? RelationGetDescr(lookupIdx[1]) : NULL;
+
+    unsigned long nprocessed = 0;
+    const LookupScanMeta* m0 = &m_c_global->m_lookups[0];
+    const LookupScanMeta* m1 = (nlookups == 2) ? &m_c_global->m_lookups[1] : NULL;
+
+    while (FetchLookupIndexTuple(scan0, lookupIdx[0], m0->nkeys,
+                                 m_c_local.m_lookupScanKeys[0], m0->opfuncids, m0->keyAttnos, &tmpslot0)) {
+        /* Populate outer lookup values */
+        for (int v = 0; v < m_c_global->m_lookupVarNum; v++) {
+            const LookupTargetVar* lv = &m_c_global->m_lookupVars[v];
+            if (lv->scanSide == 0) {
+                bool isnull = false;
+                Datum val = index_getattr(scan0->xs_itup, lv->idxAttno, idxDesc0, &isnull);
+                m_local.m_values[lv->targetColIdx] = val;
+                m_local.m_isnull[lv->targetColIdx] = isnull;
+            }
+        }
+
+        if (nlookups == 2) {
+            if (scan1 == NULL) {
+                scan1 = index_beginscan(lookupRel[1], lookupIdx[1], snapshot, m1->nkeys, 0);
+                scan1->xs_want_itup = true;
+            }
+            index_rescan(scan1, m_c_local.m_lookupScanKeys[1], m1->nkeys, NULL, 0);
+            while (FetchLookupIndexTuple(scan1, lookupIdx[1], m1->nkeys,
+                                         m_c_local.m_lookupScanKeys[1], m1->opfuncids, m1->keyAttnos, &tmpslot1)) {
+                for (int v = 0; v < m_c_global->m_lookupVarNum; v++) {
+                    const LookupTargetVar* lv = &m_c_global->m_lookupVars[v];
+                    if (lv->scanSide == 1) {
+                        bool isnull = false;
+                        Datum val = index_getattr(scan1->xs_itup, lv->idxAttno, idxDesc1, &isnull);
+                        m_local.m_values[lv->targetColIdx] = val;
+                        m_local.m_isnull[lv->targetColIdx] = isnull;
+                    }
+                }
+
+                Tuple tuple = tableam_tops_form_tuple(m_global->m_tupDesc, m_local.m_values,
+                                                      m_local.m_isnull, rel->rd_tam_ops);
+                (void)ExecStoreTuple(tuple, m_local.m_reslot, InvalidBuffer, false);
+                if (rel->rd_att->constr) {
+                    if (rel->rd_att->constr->has_generated_stored) {
+                        ExecComputeStoredGenerated(result_rel_info, m_c_local.m_estate, m_local.m_reslot, tuple, CMD_INSERT);
+                        if (tuple != m_local.m_reslot->tts_tuple) {
+                            tableam_tops_free_tuple(tuple);
+                            tuple = m_local.m_reslot->tts_tuple;
+                        }
+                    }
+                    (void)ExecConstraints(result_rel_info, m_local.m_reslot, m_c_local.m_estate, true);
+                    tuple = ExecAutoIncrement(rel, m_c_local.m_estate, m_local.m_reslot, tuple);
+                    if (tuple != m_local.m_reslot->tts_tuple) {
+                        tableam_tops_free_tuple(tuple);
+                        tuple = m_local.m_reslot->tts_tuple;
+                    }
+                    if (unlikely(rel->rd_att->constr->has_disable_constr) && !IGNORE_UNUSED_INDEX_CHECK_ON_DML) {
+                        CheckIndexDisableValid(result_rel_info, m_c_local.m_estate);
+                    }
+                }
+
+                (void)tableam_tuple_insert(rel, tuple, mycid, 0, NULL);
+                if (rel->rd_mlogoid != InvalidOid) {
+                    HeapTuple htuple = (rel->rd_tam_ops == TableAmUstore)
+                        ? UHeapToHeap(rel->rd_att, (UHeapTuple)tuple)
+                        : (HeapTuple)tuple;
+                    insert_into_mlog_table(rel, rel->rd_mlogoid, htuple, &htuple->t_self,
+                                           GetCurrentTransactionId(), 'I');
+                }
+                if (result_rel_info->ri_NumIndices > 0) {
+                    List* recheck_indexes = ExecInsertIndexTuples(m_local.m_reslot,
+                                                                  tableam_tops_get_t_self(rel, tuple),
+                                                                  m_c_local.m_estate,
+                                                                  NULL, NULL, InvalidBktId, NULL, NULL);
+                    list_free_ext(recheck_indexes);
+                }
+#ifdef ENABLE_HTAP
+                if (ExecNeedImcsWriteHook(result_rel_info, rel)) {
+                    IMCStoreInsertHook(RelationGetRelid(rel), tableam_tops_get_t_self(rel, tuple));
+                }
+#endif
+                tableam_tops_free_tuple(tuple);
+                (void)ExecClearTuple(m_local.m_reslot);
+                nprocessed++;
+            }
+        } else {
+            Tuple tuple = tableam_tops_form_tuple(m_global->m_tupDesc, m_local.m_values,
+                                                  m_local.m_isnull, rel->rd_tam_ops);
+            (void)ExecStoreTuple(tuple, m_local.m_reslot, InvalidBuffer, false);
+            if (rel->rd_att->constr) {
+                if (rel->rd_att->constr->has_generated_stored) {
+                    ExecComputeStoredGenerated(result_rel_info, m_c_local.m_estate, m_local.m_reslot, tuple, CMD_INSERT);
+                    if (tuple != m_local.m_reslot->tts_tuple) {
+                        tableam_tops_free_tuple(tuple);
+                        tuple = m_local.m_reslot->tts_tuple;
+                    }
+                }
+                (void)ExecConstraints(result_rel_info, m_local.m_reslot, m_c_local.m_estate, true);
+                tuple = ExecAutoIncrement(rel, m_c_local.m_estate, m_local.m_reslot, tuple);
+                if (tuple != m_local.m_reslot->tts_tuple) {
+                    tableam_tops_free_tuple(tuple);
+                    tuple = m_local.m_reslot->tts_tuple;
+                }
+                if (unlikely(rel->rd_att->constr->has_disable_constr) && !IGNORE_UNUSED_INDEX_CHECK_ON_DML) {
+                    CheckIndexDisableValid(result_rel_info, m_c_local.m_estate);
+                }
+            }
+            (void)tableam_tuple_insert(rel, tuple, mycid, 0, NULL);
+            if (rel->rd_mlogoid != InvalidOid) {
+                HeapTuple htuple = (rel->rd_tam_ops == TableAmUstore)
+                    ? UHeapToHeap(rel->rd_att, (UHeapTuple)tuple)
+                    : (HeapTuple)tuple;
+                insert_into_mlog_table(rel, rel->rd_mlogoid, htuple, &htuple->t_self,
+                                       GetCurrentTransactionId(), 'I');
+            }
+            if (result_rel_info->ri_NumIndices > 0) {
+                List* recheck_indexes = ExecInsertIndexTuples(m_local.m_reslot,
+                                                              tableam_tops_get_t_self(rel, tuple),
+                                                              m_c_local.m_estate,
+                                                              NULL, NULL, InvalidBktId, NULL, NULL);
+                list_free_ext(recheck_indexes);
+            }
+#ifdef ENABLE_HTAP
+            if (ExecNeedImcsWriteHook(result_rel_info, rel)) {
+                IMCStoreInsertHook(RelationGetRelid(rel), tableam_tops_get_t_self(rel, tuple));
+            }
+#endif
+            tableam_tops_free_tuple(tuple);
+            (void)ExecClearTuple(m_local.m_reslot);
+            nprocessed++;
+        }
+    }
+
+    if (tmpslot1 != NULL) {
+        ExecDropSingleTupleTableSlot(tmpslot1);
+    }
+    if (tmpslot0 != NULL) {
+        ExecDropSingleTupleTableSlot(tmpslot0);
+    }
+    if (scan1 != NULL) {
+        index_endscan(scan1);
+    }
+    index_endscan(scan0);
+
+    if (nlookups == 2) {
+        if (!sharedIdx) {
+            index_close(lookupIdx[1], AccessShareLock);
+        }
+        if (!sharedRel) {
+            heap_close(lookupRel[1], AccessShareLock);
+        }
+    }
+    index_close(lookupIdx[0], AccessShareLock);
+    heap_close(lookupRel[0], AccessShareLock);
+
+    ExecCloseIndices(result_rel_info);
+    ExecDoneStepInFusion(m_c_local.m_estate);
+    return nprocessed;
+}
+
 unsigned long InsertFusion::ExecInsert(Relation rel, ResultRelInfo* result_rel_info)
 {
+    if (m_c_global->m_nLookups > 0) {
+        return ExecInsertLookupJoin(rel, result_rel_info);
+    }
     /*******************
      * step 1: prepare *
      *******************/
@@ -532,9 +944,12 @@ bool InsertFusion::execute(long max_rows, char* completionTag)
 bool InsertFusion::ResetReuseFusion(MemoryContext context, CachedPlanSource* psrc, List* plantree_list, ParamListInfo params)
 {
     PlannedStmt *curr_plan = (PlannedStmt *)linitial(plantree_list);
+    ModifyTable* node = (ModifyTable*)curr_plan->planTree;
+    if (m_c_global->m_nLookups > 0 || !IsA(linitial(node->plans), BaseResult)) {
+        return false;
+    }
     m_global->m_planstmt = curr_plan;
 
-    ModifyTable* node = (ModifyTable*)m_global->m_planstmt->planTree;
     BaseResult* baseresult = (BaseResult*)linitial(node->plans);
     List* targetList = baseresult->plan.targetlist;
 

@@ -47,7 +47,11 @@ static const uint32 HALF_K = 512;
 
 static const uint32 DW_TRY_WRITE_TIMES = 8;
 #ifndef WIN32
+#ifdef O_DSYNC
+static const int DW_FILE_FLAG = (O_RDWR | O_DSYNC | O_DIRECT | PG_BINARY);
+#else
 static const int DW_FILE_FLAG = (O_RDWR | O_SYNC | O_DIRECT | PG_BINARY);
+#endif
 #endif
 static const mode_t DW_FILE_PERM = (S_IRUSR | S_IWUSR);
 

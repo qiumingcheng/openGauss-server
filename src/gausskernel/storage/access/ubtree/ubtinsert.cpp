@@ -19,6 +19,7 @@
 #include "access/heapam.h"
 #include "access/nbtree.h"
 #include "access/ubtree.h"
+#include "access/ubtreepcr.h"
 #include "access/transam.h"
 #include "access/xlog.h"
 #include "access/xloginsert.h"
@@ -42,7 +43,13 @@ static TransactionId UBTreeCheckUnique(Relation rel, IndexTuple itup, Relation h
 static OffsetNumber UBTreeFindInsertLoc(Relation rel, Buffer *bufptr, OffsetNumber firstlegaloff, BTScanInsert itup_key,
     IndexTuple newtup, bool checkingunique, BTStack stack, Relation heapRel);
 static OffsetNumber UBTreeFindDeleteLoc(Relation rel, Buffer* bufP, OffsetNumber offset,
-    BTScanInsert itup_key, IndexTuple itup);
+    BTScanInsert itup_key, IndexTuple itup, int *postingIdxOut = NULL);
+static bool UBTreeDeleteFromPosting(Relation rel, Buffer buf, OffsetNumber offset, int postingIdx,
+    bool isRollbackIndex, BTStack stack, BTScanInsert itupKey);
+static bool UBTreeDedupOnePage(Relation rel, Buffer buf, const UBTreePostingLayout *layout, Size minFreeNeeded);
+static int UBTreeSplitPostingIfNeeded(Relation rel, Buffer buf, BTScanInsert itup_key, IndexTuple itup,
+    OffsetNumber *newitemoffP, const UBTreePostingLayout *layout);
+static void UBTreeSplitLeafClean(Relation rel, Buffer buf, BTStack stack, BTScanInsert itup_key);
 static void UBTreeInsertOnPage(Relation rel, BTScanInsert itup_key, Buffer buf, Buffer cbuf, BTStack stack,
     IndexTuple itup, OffsetNumber newitemoff, bool split_only_page);
 static Buffer UBTreeSplit(Relation rel, Buffer buf, Buffer cbuf, OffsetNumber firstright, OffsetNumber newitemoff,
@@ -599,6 +606,15 @@ top:
              * so don't try again until we get an updated rightmost leaf.
              */
             RelationSetTargetBlock(rel, InvalidBlockNumber);
+        }
+    }
+
+    if (!fastpath) {
+        Size itemsz = MAXALIGN(IndexTupleSize(itup));
+        bool from_l1 = false;
+        if (UBTreeTrySeekLeafWriteInt8L1(rel, itupKey, &buf, true, itemsz, &from_l1)) {
+            fastpath = true;
+            stack = NULL;
         }
     }
 
@@ -1163,6 +1179,36 @@ static void UBTreeInsertOnPage(Relation rel, BTScanInsert itup_key, Buffer buf, 
 
     itemsz = IndexTupleDSize(*itup);
     itemsz = MAXALIGN(itemsz);
+
+    UBTreePostingLayout postingLayout;
+    bool postingEligible = P_ISLEAF(lpageop) && UBTreeGetPostingLayout(rel, &postingLayout);
+    Size splitNeed = itemsz;
+
+    if (postingEligible) {
+        int split_rc = UBTreeSplitPostingIfNeeded(rel, buf, itup_key, itup, &newitemoff, &postingLayout);
+        if (split_rc < 0 || PageGetFreeSpace(page) < splitNeed) {
+            if (UBTreeDedupOnePage(rel, buf, &postingLayout, splitNeed)) {
+                newitemoff = UBTreeBinarySearch(rel, itup_key, buf, false);
+                split_rc = UBTreeSplitPostingIfNeeded(rel, buf, itup_key, itup, &newitemoff, &postingLayout);
+            }
+        }
+        if (split_rc < 0) {
+            /*
+             * Leaf page is too full to split an existing posting tuple in place
+             * for an interior TID insert. Split the leaf cleanly first, then
+             * re-descend to the resulting half-full page and insert normally.
+             */
+            UBTreeSplitLeafClean(rel, buf, stack, itup_key);
+            BTStack retry_stack = UBTreeSearch(rel, itup_key, &buf, BT_WRITE, false);
+            page = BufferGetPage(buf);
+            (void)IndexPagePrepareForXid(rel, page, GetCurrentTransactionId(), RelationNeedsWAL(rel), buf);
+            newitemoff = UBTreeBinarySearch(rel, itup_key, buf, true);
+            UBTreeInsertOnPage(rel, itup_key, buf, InvalidBuffer, retry_stack, itup, newitemoff, false);
+            _bt_freestack(retry_stack);
+            return;
+        }
+    }
+
     /*
      * Do we need to split the page to fit the item on it?
      *
@@ -1170,7 +1216,7 @@ static void UBTreeInsertOnPage(Relation rel, BTScanInsert itup_key, Buffer buf, 
      * so this comparison is correct even though we appear to be accounting
      * only for the item and not for its line pointer.
      */
-    if (PageGetFreeSpace(page) < itemsz) {
+    if (PageGetFreeSpace(page) < splitNeed) {
         bool is_root = P_ISROOT(lpageop) > 0 ? true : false;
         bool is_only = P_LEFTMOST(lpageop) && P_RIGHTMOST(lpageop);
         bool newitemonleft = false;
@@ -1242,6 +1288,7 @@ static void UBTreeInsertOnPage(Relation rel, BTScanInsert itup_key, Buffer buf, 
 
         /* update active hint */
         lpageop->activeTupleCount++;
+        lpageop->btpo_flags &= ~UBTP_ALL_FROZEN;
         MarkBufferDirty(buf);
 
         if (BufferIsValid(metabuf)) {
@@ -1427,7 +1474,7 @@ static Buffer UBTreeSplit(Relation rel, Buffer buf, Buffer cbuf, OffsetNumber fi
     /* if we're splitting this page, it won't be the root when we're done */
     /* also, clear the SPLIT_END and HAS_GARBAGE flags in both pages */
     lopaque->btpo_flags = oopaque->btpo_flags;
-    lopaque->btpo_flags &= ~(BTP_ROOT | BTP_SPLIT_END | BTP_HAS_GARBAGE);
+    lopaque->btpo_flags &= ~(BTP_ROOT | BTP_SPLIT_END | BTP_HAS_GARBAGE | UBTP_ALL_FROZEN);
     ropaque->btpo_flags = lopaque->btpo_flags;
     /* set flag in left page indicating that the right page has no downlink */
     lopaque->btpo_flags |= BTP_INCOMPLETE_SPLIT;
@@ -1626,7 +1673,7 @@ static Buffer UBTreeSplit(Relation rel, Buffer buf, Buffer cbuf, OffsetNumber fi
         item = (IndexTuple)PageGetItem(origpage, itemid);
 
         /* does new item belong before this one? */
-        if (i == newitemoff) {
+        if (newitem != NULL && i == newitemoff) {
             Assert(actualInsertBuf == InvalidBuffer);
             Assert(actualInsertOff == InvalidOffsetNumber);
             if (newitemonleft) {
@@ -1687,7 +1734,7 @@ static Buffer UBTreeSplit(Relation rel, Buffer buf, Buffer cbuf, OffsetNumber fi
 
 
     /* cope with possibility that newitem goes at the end */
-    if (i <= newitemoff) {
+    if (newitem != NULL && i <= newitemoff) {
         /*
          * Can't have newitemonleft here; that would imply we were told to put
          * *everything* on the left page, which cannot fit (if it could, we'd
@@ -1875,8 +1922,10 @@ static Buffer UBTreeSplit(Relation rel, Buffer buf, Buffer cbuf, OffsetNumber fi
     }
 
     END_CRIT_SECTION();
-    Page page = BufferGetPage(actualInsertBuf);
-    UBTreeVerify(rel, page, BufferGetBlockNumber(actualInsertBuf), actualInsertOff, true);
+    if (newitem != NULL) {
+        Page page = BufferGetPage(actualInsertBuf);
+        UBTreeVerify(rel, page, BufferGetBlockNumber(actualInsertBuf), actualInsertOff, true);
+    }
 
     /* discard this page from the Recycle Queue */
     UBTreeRecordUsedPage(rel, addr);
@@ -1934,41 +1983,64 @@ bool UBTreeDoDelete(Relation rel, IndexTuple itup, bool isRollbackIndex)
     /* we need an insertion scan key to do our search, so build one */
     itupKey = UBTreeMakeScanKey(rel, itup);
 
-    /* STEP 1: find the first page may containing this key */
-    (void)UBTreeSearch(rel, itupKey, &buf, BT_WRITE, false);
-
-    /*
-     * STEP 2: look for the exact itup that needs to be deleted.
-     *      Note: 1. the key, tid and partOid of the to-be-delete tuple must exactly matches.
-     *            2. we may need to try again because we prune the page when preparing xid-base.
-     */
-    bool retried = false;
-    while (true) {
-        /* looking for the first item >= scankey */
-        offset = UBTreeBinarySearch(rel, itupKey, buf, true);
-
-        WHITEBOX_TEST_STUB("UBTreeDoDelete-found", WhiteboxDefaultErrorEmit);
-
-        /* looking for itup with the same key, tid and partOid */
-        offset = UBTreeFindDeleteLoc(rel, &buf, offset, itupKey, itup);
-        page = BufferGetPage(buf); /* get the page now, and disable optimize */
-        if (offset == InvalidOffsetNumber) {
-            ReportFailedToDelete(rel, buf, itup, "can't find it");
+    bool try_l1 = true;
+    for (;;) {
+        /* STEP 1: find the first page may containing this key */
+        BTStack stack = NULL;
+        bool from_l1 = false;
+        if (!try_l1 || !UBTreeTrySeekLeafWriteInt8L1(rel, itupKey, &buf, false, 0, &from_l1)) {
+            stack = UBTreeSearch(rel, itupKey, &buf, BT_WRITE, false);
         }
-        /* shift xid-base if necessary */
-        bool pruned = IndexPagePrepareForXid(rel, page, GetCurrentTransactionId(), RelationNeedsWAL(rel), buf);
-        if (!pruned) {
-            break; /* no page pruning, continue to delete */
-        } else if (!retried) {
-            /* pruned for the first time, we need to re-find the offset of this tuple */
-            retried = true;
+
+        /*
+         * STEP 2: look for the exact itup that needs to be deleted.
+         *      Note: 1. the key, tid and partOid of the to-be-delete tuple must exactly matches.
+         *            2. we may need to try again because we prune the page when preparing xid-base.
+         */
+        bool retried = false;
+        int postingIdx = -1;
+        while (true) {
+            /* looking for the first item >= scankey */
+            offset = UBTreeBinarySearch(rel, itupKey, buf, true);
+
+            WHITEBOX_TEST_STUB("UBTreeDoDelete-found", WhiteboxDefaultErrorEmit);
+
+            /* looking for itup with the same key, tid and partOid */
+            postingIdx = -1;
+            offset = UBTreeFindDeleteLoc(rel, &buf, offset, itupKey, itup, &postingIdx);
+            page = BufferGetPage(buf); /* get the page now, and disable optimize */
+            if (offset == InvalidOffsetNumber) {
+                _bt_freestack(stack);
+                ReportFailedToDelete(rel, buf, itup, "can't find it");
+            }
+            /* shift xid-base if necessary */
+            bool pruned = IndexPagePrepareForXid(rel, page, GetCurrentTransactionId(), RelationNeedsWAL(rel), buf);
+            if (!pruned) {
+                break; /* no page pruning, continue to delete */
+            } else if (!retried) {
+                /* pruned for the first time, we need to re-find the offset of this tuple */
+                retried = true;
+            } else {
+                _bt_freestack(stack);
+                ReportFailedToDelete(rel, buf, itup, "can't fit xid-base");
+            }
+        }
+
+        /* STEP 3: mark xmax for the target tuple (unpacking posting entry if compressed) */
+        if (postingIdx >= 0) {
+            bool done = UBTreeDeleteFromPosting(rel, buf, offset, postingIdx, isRollbackIndex, stack, itupKey);
+            _bt_freestack(stack);
+            if (!done) {
+                /* Leaf page was cleanly split to make room for posting unpack; retry via full search. */
+                try_l1 = false;
+                continue;
+            }
         } else {
-            ReportFailedToDelete(rel, buf, itup, "can't fit xid-base");
+            _bt_freestack(stack);
+            UBTreeDeleteOnPage(rel, buf, offset, isRollbackIndex);
         }
+        break;
     }
-
-    /* STEP 3: mark xmax for the target tuple */
-    UBTreeDeleteOnPage(rel, buf, offset, isRollbackIndex);
 
     /* be tidy */
     pfree(itupKey);
@@ -1990,7 +2062,7 @@ bool UBTreeDoDelete(Relation rel, IndexTuple itup, bool isRollbackIndex)
  *      If we found a tuple whose xmin is aborted, we will mark it as dead.
  */
 static OffsetNumber UBTreeFindDeleteLoc(Relation rel, Buffer* bufP, OffsetNumber offset,
-    BTScanInsert itup_key, IndexTuple itup)
+    BTScanInsert itup_key, IndexTuple itup, int *postingIdxOut)
 {
     OffsetNumber maxoff;
     Page page;
@@ -1998,6 +2070,9 @@ static OffsetNumber UBTreeFindDeleteLoc(Relation rel, Buffer* bufP, OffsetNumber
     TransactionId xmin, xmax;
 
     WHITEBOX_TEST_STUB("UBTreeFindDeleteLoc", WhiteboxDefaultErrorEmit);
+    if (postingIdxOut != NULL) {
+        *postingIdxOut = -1;
+    }
 
     page = BufferGetPage(*bufP);
     opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
@@ -2043,17 +2118,27 @@ static OffsetNumber UBTreeFindDeleteLoc(Relation rel, Buffer* bufP, OffsetNumber
                                                &xmin, &xmax, &xminCommitted, &xmaxCommitted,
                                                RelationGetNamespace(rel) == PG_TOAST_NAMESPACE);
 
-                if (!isDead && ItemPointerEquals(&itup->t_tid, &curitup->t_tid) && !TransactionIdIsValid(xmax)) {
-                    /* check partOid match for global index */
-                    if (RelationIsGlobalIndex(rel)) {
-                        Oid curPartOid = DatumGetUInt32(index_getattr(curitup, partitionOidAttr, tupdesc, &isnull));
-                        Assert(!isnull);
-
-                        if (partOid == curPartOid)
+                if (!isDead && !TransactionIdIsValid(xmax)) {
+                    if (UBTreeTupleIsPosting(curitup)) {
+                        int pidx = UBTreePostingFindTID(curitup, &itup->t_tid);
+                        if (pidx >= 0) {
+                            if (postingIdxOut != NULL) {
+                                *postingIdxOut = pidx;
+                            }
                             return offset;
-                    } else {
-                        /* t_tid is correct, and there is no xmax on it, we found it */
-                        return offset;
+                        }
+                    } else if (ItemPointerEquals(&itup->t_tid, &curitup->t_tid)) {
+                        /* check partOid match for global index */
+                        if (RelationIsGlobalIndex(rel)) {
+                            Oid curPartOid = DatumGetUInt32(index_getattr(curitup, partitionOidAttr, tupdesc, &isnull));
+                            Assert(!isnull);
+
+                            if (partOid == curPartOid)
+                                return offset;
+                        } else {
+                            /* t_tid is correct, and there is no xmax on it, we found it */
+                            return offset;
+                        }
                     }
                 }
             }
@@ -2192,6 +2277,7 @@ static void UBTreeDeleteOnPage(Relation rel, Buffer buf, OffsetNumber offset, bo
 
     /* update active hint */
     opaque->activeTupleCount--;
+    opaque->btpo_flags &= ~UBTP_ALL_FROZEN;
     if (TransactionIdPrecedes(opaque->last_delete_xid, xid))
         opaque->last_delete_xid = xid;
 
@@ -2232,6 +2318,555 @@ static void UBTreeDeleteOnPage(Relation rel, Buffer buf, OffsetNumber offset, bo
         /* just release buffer */
         _bt_relbuf(rel, buf);
     }
+}
+
+/*
+ * Atomically replace [start_off .. start_off + ndel - 1] on a write-locked
+ * UBTree leaf page with nnew replacement items (each already carrying its
+ * trailing TXNINFOSIZE UstoreIndexXid), WAL-logged via XLOG_UBTREE2_POSTING_REPLACE.
+ */
+static void UBTreePostingApplyReplace(Relation rel, Buffer buf, OffsetNumber start_off, uint16 ndel,
+    char **items, const uint16 *itemlens, const uint16 *itemflags, uint16 nnew,
+    TransactionId last_delete_xid, int16 active_delta)
+{
+    Page page = BufferGetPage(buf);
+    UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+    Size payload_bytes = 0;
+    for (uint16 k = 0; k < nnew; k++) {
+        payload_bytes += sizeof(xl_ubtree2_posting_item_hdr) + itemlens[k];
+    }
+
+    char *walbuf = NULL;
+    if (RelationNeedsWAL(rel) && payload_bytes > 0) {
+        walbuf = (char *)palloc(payload_bytes);
+        char *wp = walbuf;
+        for (uint16 k = 0; k < nnew; k++) {
+            xl_ubtree2_posting_item_hdr hdr;
+            hdr.itemlen = itemlens[k];
+            hdr.itemflags = itemflags[k];
+            memcpy(wp, &hdr, sizeof(hdr));
+            wp += sizeof(hdr);
+            memcpy(wp, items[k], itemlens[k]);
+            wp += itemlens[k];
+        }
+    }
+
+    START_CRIT_SECTION();
+
+    if (ndel > 0) {
+        OffsetNumber deloffs[MaxIndexTuplesPerPage];
+        Assert(ndel <= MaxIndexTuplesPerPage);
+        for (uint16 i = 0; i < ndel; i++) {
+            deloffs[i] = (OffsetNumber)(start_off + i);
+        }
+        PageIndexMultiDelete(page, deloffs, ndel);
+    }
+
+    for (uint16 k = 0; k < nnew; k++) {
+        OffsetNumber off = (OffsetNumber)(start_off + k);
+        if (PageAddItem(page, (Item)items[k], itemlens[k], off, false, false) == InvalidOffsetNumber) {
+            ereport(PANIC, (errcode(ERRCODE_INDEX_CORRUPTED),
+                errmsg("UBTreePostingApplyReplace: failed to add item %u/%u (len %u) at blk %u off %u of \"%s\"",
+                       k, nnew, itemlens[k], BufferGetBlockNumber(buf), off, RelationGetRelationName(rel))));
+        }
+        ItemId iid = PageGetItemId(page, off);
+        if (itemflags[k] & UBT_POSTING_ITEM_FROZEN) {
+            IndexItemIdSetFrozen(iid);
+        }
+        if (itemflags[k] & UBT_POSTING_ITEM_DEAD) {
+            ItemIdMarkDead(iid);
+        }
+    }
+
+    opaque->activeTupleCount += active_delta;
+    if (TransactionIdIsValid(last_delete_xid) &&
+        TransactionIdPrecedes(opaque->last_delete_xid, last_delete_xid)) {
+        opaque->last_delete_xid = last_delete_xid;
+    }
+    opaque->btpo_flags &= ~UBTP_ALL_FROZEN;
+    MarkBufferDirty(buf);
+
+    if (RelationNeedsWAL(rel)) {
+        xl_ubtree2_posting_replace xlrec;
+        xlrec.start_off = start_off;
+        xlrec.ndel = ndel;
+        xlrec.nnew = nnew;
+        xlrec.last_delete_xid = last_delete_xid;
+        xlrec.active_delta = active_delta;
+        xlrec.clear_flags = UBTP_ALL_FROZEN;
+
+        XLogBeginInsert();
+        XLogRegisterData((char *)&xlrec, SizeOfUBTree2PostingReplace);
+        XLogRegisterBuffer(UBTREE2_POSTING_REPLACE_BLOCK_NUM, buf, REGBUF_STANDARD);
+        if (payload_bytes > 0) {
+            XLogRegisterBufData(UBTREE2_POSTING_REPLACE_BLOCK_NUM, walbuf, payload_bytes);
+        }
+        XLogRecPtr recptr = XLogInsert(RM_UBTREE2_ID, XLOG_UBTREE2_POSTING_REPLACE);
+        PageSetLSN(page, recptr);
+    }
+
+    END_CRIT_SECTION();
+
+    if (walbuf != NULL) {
+        pfree(walbuf);
+    }
+}
+
+/*
+ * Cleanly split an overfull leaf page without inserting a new tuple, using the
+ * standard XLOG_UBTREE_SPLIT_R record and Lehman-Yao parent insertion.
+ * Releases buf (and the newly allocated rbuf) before returning.
+ */
+static void UBTreeSplitLeafClean(Relation rel, Buffer buf, BTStack stack, BTScanInsert itup_key)
+{
+    Page page = BufferGetPage(buf);
+    UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+    OffsetNumber firstoff = P_FIRSTDATAKEY(opaque);
+    OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+
+    Assert(P_ISLEAF(opaque));
+    if (maxoff <= firstoff) {
+        ereport(ERROR, (errcode(ERRCODE_INDEX_CORRUPTED),
+            errmsg("UBTreeSplitLeafClean: cannot split single-item leaf block %u in \"%s\"",
+                   BufferGetBlockNumber(buf), RelationGetRelationName(rel))));
+    }
+
+    OffsetNumber firstright = (OffsetNumber)((firstoff + maxoff + 1) / 2);
+    bool is_root = P_ISROOT(opaque) > 0;
+    bool is_only = P_LEFTMOST(opaque) && P_RIGHTMOST(opaque);
+
+    Buffer rbuf = UBTreeSplit(rel, buf, InvalidBuffer, firstright, InvalidOffsetNumber, 0, NULL, false, itup_key);
+    PredicateLockPageSplit(rel, BufferGetBlockNumber(buf), BufferGetBlockNumber(rbuf));
+    UBTreeInsertParent(rel, buf, rbuf, stack, is_root, is_only);
+    UBTreeTryRecycleEmptyPage(rel);
+}
+
+/*
+ * If a live INSERT falls strictly inside an existing posting tuple's heap-TID
+ * range, split that posting tuple in place into [left, right] so the new tuple
+ * can be inserted between them preserving strict heapkeyspace ordering.
+ * Returns: 0 = no split needed, 1 = split performed, -1 = insufficient free space.
+ */
+static int UBTreeSplitPostingIfNeeded(Relation rel, Buffer buf, BTScanInsert itup_key, IndexTuple itup,
+    OffsetNumber *newitemoffP, const UBTreePostingLayout *layout)
+{
+    Page page = BufferGetPage(buf);
+    OffsetNumber off = *newitemoffP;
+    OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+
+    if (off > maxoff) {
+        return 0;
+    }
+    ItemId cur_iid = PageGetItemId(page, off);
+    if (ItemIdIsDead(cur_iid)) {
+        return 0;
+    }
+    IndexTuple cur = (IndexTuple)PageGetItem(page, cur_iid);
+    if (!UBTreeTupleIsPosting(cur)) {
+        return 0;
+    }
+    if (!UBTreeIsEqual<UBTPageOpaqueInternal>(rel, page, off, itup_key->keysz, itup_key->scankeys)) {
+        return 0;
+    }
+    /* If itup->t_tid <= min_tid(cur), normal insertion before cur preserves TID order without splitting cur. */
+    if (ItemPointerCompare(&itup->t_tid, UBTreeTupleGetHeapTID(cur)) <= 0) {
+        return 0;
+    }
+    /* If itup->t_tid > max_tid(cur), normal insertion belongs after cur. */
+    if (ItemPointerCompare(&itup->t_tid, UBTreeTupleGetMaxHeapTID(cur)) > 0) {
+        return 0;
+    }
+
+    uint16 n = UBTreeTupleGetNPosting(cur);
+    uint16 split_idx = 1;
+    while (split_idx < n && ItemPointerCompare(&itup->t_tid, UBTreeTupleGetPostingTID(cur, split_idx)) > 0) {
+        split_idx++;
+    }
+    if (split_idx >= n) {
+        /* Falls right at/after last entry: insert cleanly after cur. */
+        *newitemoffP = OffsetNumberNext(off);
+        return 0;
+    }
+
+    uint16 left_len = (split_idx == 1)
+        ? (uint16)(layout->normal_itupsz + TXNINFOSIZE)
+        : (uint16)(MAXALIGN(layout->posting_off + (Size)split_idx * layout->entry_size) + TXNINFOSIZE);
+    uint16 right_cnt = (uint16)(n - split_idx);
+    uint16 right_len = (right_cnt == 1)
+        ? (uint16)(layout->normal_itupsz + TXNINFOSIZE)
+        : (uint16)(MAXALIGN(layout->posting_off + (Size)right_cnt * layout->entry_size) + TXNINFOSIZE);
+
+    Size old_space = MAXALIGN(ItemIdGetLength(cur_iid)) + sizeof(ItemIdData);
+    Size new_space = MAXALIGN(left_len) + MAXALIGN(right_len) + 2 * sizeof(ItemIdData);
+    if (new_space > old_space && PageGetFreeSpace(page) < (new_space - old_space)) {
+        return -1;
+    }
+
+    START_CRIT_SECTION();
+    UBTreePostingApplySplitOnPage(page, off, split_idx, layout->include_data_off, layout->normal_itupsz);
+    MarkBufferDirty(buf);
+    if (RelationNeedsWAL(rel)) {
+        xl_ubtree2_posting_split xlrec;
+        xlrec.offset = off;
+        xlrec.split_idx = split_idx;
+        xlrec.include_data_off = layout->include_data_off;
+        xlrec.normal_itupsz = layout->normal_itupsz;
+
+        XLogBeginInsert();
+        XLogRegisterData((char *)&xlrec, SizeOfUBTree2PostingSplit);
+        XLogRegisterBuffer(UBTREE2_POSTING_SPLIT_BLOCK_NUM, buf, REGBUF_STANDARD);
+        XLogRecPtr recptr = XLogInsert(RM_UBTREE2_ID, XLOG_UBTREE2_POSTING_SPLIT);
+        PageSetLSN(page, recptr);
+    }
+    END_CRIT_SECTION();
+
+    *newitemoffP = OffsetNumberNext(off);
+    return 1;
+}
+
+/*
+ * Unpack a single deleted entry out of a posting tuple and mark its xmax = curxid
+ * in one atomic WAL-logged page update. Preserves 100% RCR MVCC & rollback semantics.
+ * Returns true if delete completed (buf released); false if leaf was split and caller must retry.
+ */
+static bool UBTreeDeleteFromPosting(Relation rel, Buffer buf, OffsetNumber offset, int postingIdx,
+    bool isRollbackIndex, BTStack stack, BTScanInsert itupKey)
+{
+    Page page = BufferGetPage(buf);
+    UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+    ItemId iid = PageGetItemId(page, offset);
+    IndexTuple orig = (IndexTuple)PageGetItem(page, iid);
+    UBTreePostingLayout layout;
+
+    if (!UBTreeGetPostingLayout(rel, &layout) || !UBTreeTupleIsPosting(orig)) {
+        ereport(ERROR, (errcode(ERRCODE_INDEX_CORRUPTED),
+            errmsg("UBTreeDeleteFromPosting: invalid posting tuple at blk %u off %u",
+                   BufferGetBlockNumber(buf), offset)));
+    }
+
+    /* Save target TID before any page compaction (prune/dedup) can move pointers. */
+    ItemPointerData target_tid = *UBTreeTupleGetPostingTID(orig, (uint16)postingIdx);
+    TransactionId xid = GetCurrentTransactionId();
+
+    Size old_space = 0;
+    Size new_space = 0;
+
+    auto compute_space = [&]() {
+        uint16 n = UBTreeTupleGetNPosting(orig);
+        Assert(postingIdx >= 0 && postingIdx < (int)n);
+        old_space = MAXALIGN(ItemIdGetLength(iid)) + sizeof(ItemIdData);
+        new_space = 0;
+        if (postingIdx > 0) {
+            uint16 lcnt = (uint16)postingIdx;
+            uint16 llen = (lcnt == 1)
+                ? (uint16)(layout.normal_itupsz + TXNINFOSIZE)
+                : (uint16)(MAXALIGN(layout.posting_off + (Size)lcnt * layout.entry_size) + TXNINFOSIZE);
+            new_space += MAXALIGN(llen) + sizeof(ItemIdData);
+        }
+        new_space += MAXALIGN(layout.normal_itupsz + TXNINFOSIZE) + sizeof(ItemIdData);
+        if (postingIdx + 1 < (int)n) {
+            uint16 rcnt = (uint16)(n - 1 - postingIdx);
+            uint16 rlen = (rcnt == 1)
+                ? (uint16)(layout.normal_itupsz + TXNINFOSIZE)
+                : (uint16)(MAXALIGN(layout.posting_off + (Size)rcnt * layout.entry_size) + TXNINFOSIZE);
+            new_space += MAXALIGN(rlen) + sizeof(ItemIdData);
+        }
+    };
+
+    compute_space();
+
+    if (new_space > old_space && PageGetFreeSpace(page) < (new_space - old_space)) {
+        Size need = new_space - old_space;
+        bool compacted = UBTreePagePruneOpt(rel, buf, false);
+        if (PageGetFreeSpace(page) < need) {
+            if (UBTreeDedupOnePage(rel, buf, &layout, need)) {
+                compacted = true;
+            }
+        }
+        if (compacted) {
+            /* Re-locate target_tid after prune/dedup compaction. */
+            page = BufferGetPage(buf);
+            opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+            OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+            bool refound = false;
+            for (OffsetNumber o = P_FIRSTDATAKEY(opaque); o <= maxoff; o = OffsetNumberNext(o)) {
+                ItemId ciid = PageGetItemId(page, o);
+                if (ItemIdIsDead(ciid)) {
+                    continue;
+                }
+                IndexTuple cit = (IndexTuple)PageGetItem(page, ciid);
+                UstoreIndexXid cuxid = (UstoreIndexXid)UstoreIndexTupleGetXid(cit);
+                if (TransactionIdIsValid(cuxid->xmax)) {
+                    continue;
+                }
+                if (UBTreeTupleIsPosting(cit)) {
+                    int np = UBTreePostingFindTID(cit, &target_tid);
+                    if (np >= 0) {
+                        offset = o;
+                        postingIdx = np;
+                        orig = cit;
+                        iid = ciid;
+                        refound = true;
+                        break;
+                    }
+                } else if (ItemPointerEquals(&cit->t_tid, &target_tid)) {
+                    UBTreeDeleteOnPage(rel, buf, o, isRollbackIndex);
+                    return true;
+                }
+            }
+            if (!refound) {
+                _bt_relbuf(rel, buf);
+                return true;
+            }
+            compute_space();
+        }
+        if (new_space > old_space && PageGetFreeSpace(page) < (new_space - old_space)) {
+            /* Still full (e.g., active RR snapshots pin dead tuples): cleanly split leaf and retry. */
+            UBTreeSplitLeafClean(rel, buf, stack, itupKey);
+            return false;
+        }
+    }
+
+    START_CRIT_SECTION();
+    UBTreePostingApplyDeleteOnPage(page, offset, (uint16)postingIdx,
+        layout.include_data_off, layout.normal_itupsz, xid, xid, isRollbackIndex);
+    MarkBufferDirty(buf);
+    if (RelationNeedsWAL(rel)) {
+        xl_ubtree2_posting_delete xlrec;
+        xlrec.offset = offset;
+        xlrec.posting_idx = (uint16)postingIdx;
+        xlrec.include_data_off = layout.include_data_off;
+        xlrec.normal_itupsz = layout.normal_itupsz;
+        xlrec.xid = xid;
+        xlrec.last_delete_xid = xid;
+        xlrec.flags = isRollbackIndex ? UBT_POSTING_DEL_ROLLBACK : 0;
+
+        XLogBeginInsert();
+        XLogRegisterData((char *)&xlrec, SizeOfUBTree2PostingDelete);
+        XLogRegisterBuffer(UBTREE2_POSTING_DELETE_BLOCK_NUM, buf, REGBUF_STANDARD);
+        XLogRecPtr recptr = XLogInsert(RM_UBTREE2_ID, XLOG_UBTREE2_POSTING_DELETE);
+        PageSetLSN(page, recptr);
+    }
+    END_CRIT_SECTION();
+
+    UBTreeVerify(rel, page, BufferGetBlockNumber(buf), offset);
+
+    bool needRecordEmpty = (opaque->activeTupleCount == 0);
+    if (needRecordEmpty) {
+        UBTreeRecordEmptyPage(rel, BufferGetBlockNumber(buf), opaque->last_delete_xid);
+        _bt_relbuf(rel, buf);
+        UBTreeTryRecycleEmptyPage(rel);
+    } else {
+        _bt_relbuf(rel, buf);
+    }
+    return true;
+}
+
+/*
+ * Lazy page-level deduplication before leaf split: pack consecutive runs of
+ * equal-key live tuples with matching xmin (and invalid xmax) into posting
+ * tuples to reclaim free space and avoid premature splits.
+ */
+static bool UBTreeDedupOnePage(Relation rel, Buffer buf, const UBTreePostingLayout *layout, Size minFreeNeeded)
+{
+    Page page = BufferGetPage(buf);
+    UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+    OffsetNumber firstoff = P_FIRSTDATAKEY(opaque);
+    OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+    if (maxoff <= firstoff) {
+        return false;
+    }
+
+    uint16 norig = (uint16)(maxoff - firstoff + 1);
+    char **out_items = (char **)palloc(sizeof(char *) * norig);
+    uint16 *out_lens = (uint16 *)palloc(sizeof(uint16) * norig);
+    uint16 *out_flags = (uint16 *)palloc(sizeof(uint16) * norig);
+    uint16 nout = 0;
+    int16 old_active = 0;
+    int16 new_active = 0;
+    Size old_bytes = 0;
+    Size new_bytes = 0;
+    bool any_merged = false;
+
+    /* Working run buffer for packing consecutive matching tuples. */
+    char *run_buf = (char *)palloc0(UBT_MAX_POSTING_SIZE + TXNINFOSIZE + 32);
+    uint16 run_entries = 0;
+    uint16 run_orig_slots = 0;
+    UstoreIndexXidData run_uxid = {0, 0};
+    uint16 run_flags = 0;
+    ItemPointerData run_last_tid;
+    ItemPointerSetInvalid(&run_last_tid);
+    char run_first_raw[UBT_MAX_POSTING_SIZE + TXNINFOSIZE + 32];
+    uint16 run_first_len = 0;
+
+    auto flush_run = [&]() {
+        if (run_orig_slots == 0) {
+            return;
+        }
+        if (run_orig_slots == 1) {
+            char *cp = (char *)palloc(run_first_len);
+            memcpy(cp, run_first_raw, run_first_len);
+            out_items[nout] = cp;
+            out_lens[nout] = run_first_len;
+            out_flags[nout] = run_flags;
+            new_bytes += MAXALIGN(run_first_len) + sizeof(ItemIdData);
+            nout++;
+            new_active++;
+        } else {
+            Size ptup_sz = MAXALIGN(layout->posting_off + (Size)run_entries * layout->entry_size);
+            uint16 tot = (uint16)(ptup_sz + TXNINFOSIZE);
+            char *cp = (char *)palloc0(tot);
+            memcpy(cp, run_buf, ptup_sz);
+            IndexTuple ptup = (IndexTuple)cp;
+            ptup->t_info = (unsigned short)ptup_sz;
+            UBTreeTupleSetPosting(ptup, run_entries, layout->posting_off, layout->entry_size);
+            memcpy(cp + ptup_sz, &run_uxid, TXNINFOSIZE);
+            out_items[nout] = cp;
+            out_lens[nout] = tot;
+            out_flags[nout] = run_flags;
+            new_bytes += MAXALIGN(tot) + sizeof(ItemIdData);
+            nout++;
+            new_active++;
+            any_merged = true;
+        }
+        run_entries = 0;
+        run_orig_slots = 0;
+    };
+
+    TransactionId oldestXmin = u_sess->utils_cxt.RecentGlobalDataXmin;
+    bool isToast = (RelationGetNamespace(rel) == PG_TOAST_NAMESPACE);
+
+    for (OffsetNumber off = firstoff; off <= maxoff; off = OffsetNumberNext(off)) {
+        ItemId iid = PageGetItemId(page, off);
+        uint16 ilen = ItemIdGetLength(iid);
+        IndexTuple itup = (IndexTuple)PageGetItem(page, iid);
+        UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
+
+        old_bytes += MAXALIGN(ilen) + sizeof(ItemIdData);
+
+        /*
+         * Check tuple xid state so globally-visible committed tuples from
+         * distinct transactions can be frozen and merged into shared posting
+         * tuples (just like FreezeSingleIndexPage, respecting RecentGlobalDataXmin).
+         */
+        UstoreIndexXidData eff_uxid = *uxid;
+        bool is_active = (!ItemIdIsDead(iid) && !TransactionIdIsValid(uxid->xmax));
+        if (is_active) {
+            old_active++;
+        }
+
+        if (is_active && !IndexItemIdIsFrozen(iid)) {
+            TransactionId xmin_full = InvalidTransactionId;
+            TransactionId xmax_full = InvalidTransactionId;
+            bool xmin_committed = false;
+            bool xmax_committed = false;
+            bool is_dead = UBTreeItupGetXminXmax(page, off, oldestXmin,
+                                                 &xmin_full, &xmax_full,
+                                                 &xmin_committed, &xmax_committed, isToast);
+            if (is_dead) {
+                is_active = false;
+            } else if (IndexItemIdIsFrozen(iid)) {
+                eff_uxid.xmin = FrozenTransactionId;
+            }
+        } else if (is_active && IndexItemIdIsFrozen(iid)) {
+            eff_uxid.xmin = FrozenTransactionId;
+        }
+
+        uint16 iflags = (IndexItemIdIsFrozen(iid) ? UBT_POSTING_ITEM_FROZEN : 0) |
+                        (ItemIdIsDead(iid) ? UBT_POSTING_ITEM_DEAD : 0);
+
+        bool packable = is_active && !IndexTupleHasNulls(itup) &&
+            (UBTreeTupleIsPosting(itup) || IndexTupleSize(itup) == layout->normal_itupsz);
+
+        if (!packable) {
+            flush_run();
+            char *cp = (char *)palloc(ilen);
+            memcpy(cp, itup, ilen);
+            out_items[nout] = cp;
+            out_lens[nout] = ilen;
+            out_flags[nout] = iflags;
+            new_bytes += MAXALIGN(ilen) + sizeof(ItemIdData);
+            nout++;
+            if (is_active) {
+                new_active++;
+            }
+            continue;
+        }
+
+        uint16 cur_cnt = UBTreeTupleIsPosting(itup) ? UBTreeTupleGetNPosting(itup) : 1;
+        ItemPointer cur_min_tid = UBTreeTupleGetHeapTID(itup);
+        ItemPointer cur_max_tid = UBTreeTupleGetMaxHeapTID(itup);
+
+        if (run_orig_slots > 0 &&
+            (uint32)run_entries + cur_cnt <= layout->max_items &&
+            run_uxid.xmin == eff_uxid.xmin &&
+            run_flags == iflags &&
+            memcmp((char *)itup + MAXALIGN(sizeof(IndexTupleData)),
+                   run_buf + MAXALIGN(sizeof(IndexTupleData)),
+                   layout->key_data_len) == 0 &&
+            ItemPointerCompare(&run_last_tid, cur_min_tid) < 0) {
+            char *dst = run_buf + layout->posting_off + (Size)run_entries * layout->entry_size;
+            if (UBTreeTupleIsPosting(itup)) {
+                memcpy(dst, UBTreeTupleGetPostingBase(itup), (Size)cur_cnt * layout->entry_size);
+            } else {
+                memcpy(dst, &itup->t_tid, sizeof(ItemPointerData));
+                if (layout->payload_len > 0) {
+                    memcpy(dst + sizeof(ItemPointerData),
+                           (char *)itup + MAXALIGN(sizeof(IndexTupleData)) + layout->include_data_off,
+                           layout->payload_len);
+                }
+            }
+            run_entries += cur_cnt;
+            run_orig_slots++;
+            run_last_tid = *cur_max_tid;
+        } else {
+            flush_run();
+            memcpy(run_first_raw, itup, ilen);
+            memcpy(run_first_raw + (ilen - TXNINFOSIZE), &eff_uxid, TXNINFOSIZE);
+            run_first_len = ilen;
+            memset(run_buf, 0, layout->posting_off);
+            memcpy(run_buf + MAXALIGN(sizeof(IndexTupleData)),
+                   (char *)itup + MAXALIGN(sizeof(IndexTupleData)),
+                   layout->include_data_off);
+            char *dst = run_buf + layout->posting_off;
+            if (UBTreeTupleIsPosting(itup)) {
+                memcpy(dst, UBTreeTupleGetPostingBase(itup), (Size)cur_cnt * layout->entry_size);
+            } else {
+                memcpy(dst, &itup->t_tid, sizeof(ItemPointerData));
+                if (layout->payload_len > 0) {
+                    memcpy(dst + sizeof(ItemPointerData),
+                           (char *)itup + MAXALIGN(sizeof(IndexTupleData)) + layout->include_data_off,
+                           layout->payload_len);
+                }
+            }
+            run_entries = cur_cnt;
+            run_orig_slots = 1;
+            run_uxid = eff_uxid;
+            run_flags = iflags;
+            run_last_tid = *cur_max_tid;
+        }
+    }
+    flush_run();
+
+    bool applied = false;
+    Size cur_free = PageGetFreeSpace(page);
+    Size min_savings = Max(minFreeNeeded, (Size)(BLCKSZ / 8));
+    if (any_merged && old_bytes > new_bytes &&
+        (old_bytes - new_bytes) >= min_savings &&
+        cur_free + (old_bytes - new_bytes) >= minFreeNeeded) {
+        UBTreePostingApplyReplace(rel, buf, firstoff, norig, out_items, out_lens, out_flags, nout,
+                                  InvalidTransactionId, (int16)(new_active - old_active));
+        applied = true;
+    }
+
+    for (uint16 k = 0; k < nout; k++) {
+        pfree(out_items[k]);
+    }
+    pfree(out_items);
+    pfree(out_lens);
+    pfree(out_flags);
+    pfree(run_buf);
+    return applied;
 }
 
 /*
@@ -2693,5 +3328,237 @@ Buffer UBTreeGetStackBuf(Relation rel, BTStack stack)
         blkno = opaque->btpo_next;
         start = InvalidOffsetNumber;
         _bt_relbuf(rel, buf);
+    }
+}
+
+typedef struct UBTreeBatchItem {
+    int64 key;
+    uint16 idx;
+} UBTreeBatchItem;
+
+/*
+ * General-purpose sorted leaf-coalesced batch insert for non-unique RCR
+ * INT8-leading UBTrees. Uses validated L1 direct leaf seek to eliminate root
+ * & internal page lock contention, and coalesces multiple tuples landing on
+ * the same leaf page into a single leaf lock and single XLOG_UBTREE2_MULTI_INSERT
+ * WAL record. Falls back cleanly to UBTreeDoInsert for boundary/split/null cases.
+ */
+void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int ntups)
+{
+    if (ntups <= 0) {
+        return;
+    }
+    bool eligible = (ntups >= 2 && rel != NULL && rel->rd_index != NULL &&
+                     RelationIsUBTree(rel) && !UBTreeIndexIsPCRType(rel) &&
+                     !rel->rd_index->indisunique && !RelationIsGlobalIndex(rel) &&
+                     RelationGetNamespace(rel) != PG_CATALOG_NAMESPACE &&
+                     RelationGetNamespace(rel) != PG_TOAST_NAMESPACE &&
+                     !rel->rd_rel->relisshared &&
+                     IndexRelationGetNumberOfKeyAttributes(rel) == 1 &&
+                     TupleDescAttr(RelationGetDescr(rel), 0)->atttypid == INT8OID &&
+                     (rel->rd_indoption[0] & INDOPTION_DESC) == 0);
+    if (!eligible) {
+        for (int i = 0; i < ntups; i++) {
+            (void)UBTreeDoInsert(rel, itups[i], UNIQUE_CHECK_NO, heapRel);
+        }
+        return;
+    }
+
+    UBTreeBatchItem stack_items[256];
+    UBTreeBatchItem *items = (ntups <= 256) ? stack_items
+        : (UBTreeBatchItem *)palloc(sizeof(UBTreeBatchItem) * (Size)ntups);
+    int nvalid = 0;
+    for (int i = 0; i < ntups; i++) {
+        if (unlikely(IndexTupleHasNulls(itups[i]))) {
+            (void)UBTreeDoInsert(rel, itups[i], UNIQUE_CHECK_NO, heapRel);
+            continue;
+        }
+        int64 kval;
+        memcpy(&kval, (char *)itups[i] + MAXALIGN(sizeof(IndexTupleData)), sizeof(kval));
+        items[nvalid].key = kval;
+        items[nvalid].idx = (uint16)i;
+        nvalid++;
+    }
+    if (nvalid == 0) {
+        if (items != stack_items) {
+            pfree(items);
+        }
+        return;
+    }
+
+    /* Shell sort by (key, idx) in L1 cache so same-leaf tuples are adjacent. */
+    for (int gap = nvalid >> 1; gap > 0; gap >>= 1) {
+        for (int i = gap; i < nvalid; i++) {
+            UBTreeBatchItem tmp = items[i];
+            int j = i;
+            while (j >= gap && (items[j - gap].key > tmp.key ||
+                   (items[j - gap].key == tmp.key && items[j - gap].idx > tmp.idx))) {
+                items[j] = items[j - gap];
+                j -= gap;
+            }
+            items[j] = tmp;
+        }
+    }
+
+    BTScanInsert itupKey = UBTreeMakeScanKey(rel, itups[items[0].idx]);
+    TransactionId curxid = GetCurrentTransactionId();
+    bool needs_wal = RelationNeedsWAL(rel);
+
+    int pos = 0;
+    while (pos < nvalid) {
+        IndexTuple first_itup = itups[items[pos].idx];
+        Size first_sz = MAXALIGN(IndexTupleDSize(*first_itup));
+        itupKey->scankeys[0].sk_argument = Int64GetDatum(items[pos].key);
+        itupKey->scantid = &first_itup->t_tid;
+
+        Buffer buf = InvalidBuffer;
+        bool from_l1 = false;
+        if (!UBTreeTrySeekLeafWriteInt8L1(rel, itupKey, &buf, true, first_sz, &from_l1)) {
+            (void)UBTreeDoInsert(rel, first_itup, UNIQUE_CHECK_NO, heapRel);
+            pos++;
+            continue;
+        }
+
+        CheckForSerializableConflictIn(rel, NULL, buf);
+        Page page = BufferGetPage(buf);
+        UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+        (void)IndexPagePrepareForXid(rel, page, curxid, needs_wal, buf);
+
+        bool has_hikey = !P_RIGHTMOST(opaque);
+        int64 hval = PG_INT64_MAX;
+        if (has_hikey) {
+            IndexTuple hikey = (IndexTuple)PageGetItem(page, PageGetItemId(page, P_HIKEY));
+            if (!IndexTupleHasNulls(hikey) && UBTreeTupleGetNAtts(hikey, rel) >= 1) {
+                memcpy(&hval, (char *)hikey + MAXALIGN(sizeof(IndexTupleData)), sizeof(hval));
+            } else {
+                has_hikey = false;
+            }
+        }
+
+        int run_end = pos;
+        Size run_bytes = 0;
+        Size avail = PageGetFreeSpace(page);
+        while (run_end < nvalid) {
+            int64 k = items[run_end].key;
+            if (has_hikey && k >= hval) {
+                break;
+            }
+            IndexTuple cur_itup = itups[items[run_end].idx];
+            Size csz = MAXALIGN(IndexTupleDSize(*cur_itup));
+            Size need = csz + sizeof(ItemIdData);
+            if (run_bytes + need + 64 > avail) {
+                break;
+            }
+            itupKey->scankeys[0].sk_argument = Int64GetDatum(k);
+            itupKey->scantid = &cur_itup->t_tid;
+            OffsetNumber probe = UBTreeBinarySearch(rel, itupKey, buf, true);
+            OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+            bool interior_posting = false;
+            if (probe <= maxoff) {
+                ItemId piid = PageGetItemId(page, probe);
+                if (!ItemIdIsDead(piid)) {
+                    IndexTuple pit = (IndexTuple)PageGetItem(page, piid);
+                    if (UBTreeTupleIsPosting(pit) && !IndexTupleHasNulls(pit)) {
+                        int64 pkey;
+                        memcpy(&pkey, (char *)pit + MAXALIGN(sizeof(IndexTupleData)), sizeof(pkey));
+                        if (pkey == k &&
+                            ItemPointerCompare(&cur_itup->t_tid, UBTreeTupleGetHeapTID(pit)) > 0 &&
+                            ItemPointerCompare(&cur_itup->t_tid, UBTreeTupleGetMaxHeapTID(pit)) <= 0) {
+                            interior_posting = true;
+                        }
+                    }
+                }
+            }
+            if (interior_posting) {
+                break;
+            }
+            run_bytes += need;
+            run_end++;
+        }
+
+        int nrun = run_end - pos;
+        if (nrun == 0) {
+            _bt_relbuf(rel, buf);
+            (void)UBTreeDoInsert(rel, first_itup, UNIQUE_CHECK_NO, heapRel);
+            pos++;
+            continue;
+        }
+
+        if (nrun == 1) {
+            itupKey->scankeys[0].sk_argument = Int64GetDatum(items[pos].key);
+            itupKey->scantid = &first_itup->t_tid;
+            OffsetNumber newoff = UBTreeBinarySearch(rel, itupKey, buf, true);
+
+            START_CRIT_SECTION();
+            if (!UBTreePageAddTuple(page, first_sz, first_itup, newoff, true)) {
+                ereport(PANIC, (errcode(ERRCODE_INDEX_CORRUPTED),
+                    errmsg("UBTreeBatchInsert: failed to add item to blk %u of \"%s\"",
+                           BufferGetBlockNumber(buf), RelationGetRelationName(rel))));
+            }
+            opaque->activeTupleCount++;
+            opaque->btpo_flags &= ~UBTP_ALL_FROZEN;
+            MarkBufferDirty(buf);
+            if (needs_wal) {
+                xl_btree_insert xlrec;
+                xlrec.offnum = newoff;
+                XLogBeginInsert();
+                XLogRegisterData((char *)&xlrec, SizeOfBtreeInsert);
+                XLogRegisterBuffer(0, buf, REGBUF_STANDARD);
+                ItemId iid = PageGetItemId(page, newoff);
+                XLogRegisterBufData(0, (char *)PageGetItem(page, iid), first_sz);
+                XLogRecPtr recptr = XLogInsert(RM_UBTREE_ID, XLOG_UBTREE_INSERT_LEAF);
+                PageSetLSN(page, recptr);
+            }
+            END_CRIT_SECTION();
+            _bt_relbuf(rel, buf);
+        } else {
+            char walbuf[BLCKSZ + 512];
+            Size walpos = 0;
+
+            START_CRIT_SECTION();
+            for (int r = pos; r < run_end; r++) {
+                IndexTuple cur_itup = itups[items[r].idx];
+                Size csz = MAXALIGN(IndexTupleDSize(*cur_itup));
+                itupKey->scankeys[0].sk_argument = Int64GetDatum(items[r].key);
+                itupKey->scantid = &cur_itup->t_tid;
+                OffsetNumber newoff = UBTreeBinarySearch(rel, itupKey, buf, true);
+                if (!UBTreePageAddTuple(page, csz, cur_itup, newoff, true)) {
+                    ereport(PANIC, (errcode(ERRCODE_INDEX_CORRUPTED),
+                        errmsg("UBTreeBatchInsert: failed to add multi item to blk %u of \"%s\"",
+                               BufferGetBlockNumber(buf), RelationGetRelationName(rel))));
+                }
+                if (needs_wal) {
+                    xl_ubtree2_multi_insert_item_hdr ihdr;
+                    ihdr.offnum = newoff;
+                    ihdr.itemlen = (uint16)csz;
+                    memcpy(walbuf + walpos, &ihdr, sizeof(ihdr));
+                    walpos += sizeof(ihdr);
+                    ItemId iid = PageGetItemId(page, newoff);
+                    memcpy(walbuf + walpos, (char *)PageGetItem(page, iid), csz);
+                    walpos += csz;
+                }
+            }
+            opaque->activeTupleCount += (int16)nrun;
+            opaque->btpo_flags &= ~UBTP_ALL_FROZEN;
+            MarkBufferDirty(buf);
+            if (needs_wal) {
+                xl_ubtree2_multi_insert xlrec;
+                xlrec.nitems = (uint16)nrun;
+                XLogBeginInsert();
+                XLogRegisterData((char *)&xlrec, SizeOfUBTree2MultiInsert);
+                XLogRegisterBuffer(UBTREE2_MULTI_INSERT_BLOCK_NUM, buf, REGBUF_STANDARD);
+                XLogRegisterBufData(UBTREE2_MULTI_INSERT_BLOCK_NUM, walbuf, walpos);
+                XLogRecPtr recptr = XLogInsert(RM_UBTREE2_ID, XLOG_UBTREE2_MULTI_INSERT);
+                PageSetLSN(page, recptr);
+            }
+            END_CRIT_SECTION();
+            _bt_relbuf(rel, buf);
+        }
+        pos = run_end;
+    }
+
+    pfree(itupKey);
+    if (items != stack_items) {
+        pfree(items);
     }
 }

@@ -29,6 +29,8 @@
 #include "access/nbtree.h"
 #include "access/relscan.h"
 #include "access/tableam.h"
+#include "access/ubtree.h"
+#include "access/ubtreepcr.h"
 #include "catalog/pg_partition_fn.h"
 #include "commands/cluster.h"
 #include "executor/exec/execdebug.h"
@@ -571,6 +573,18 @@ void ExecReScanIndexScan(IndexScanState* node)
     /* reset index scan */
     scan_handler_idx_rescan(node->iss_ScanDesc, node->iss_ScanKeys, node->iss_NumScanKeys, node->iss_OrderByKeys,
                             node->iss_NumOrderByKeys, node->m_dop, node->m_plan_node_id);
+
+    if (node->iss_ScanDesc != NULL && node->ss.ps.plan->qual != NIL &&
+        node->iss_RelationDesc != NULL && RelationIsUBTree(node->iss_RelationDesc) &&
+        !UBTreeIndexIsPCRType(node->iss_RelationDesc)) {
+        UBTreeIdxFilterKey fkeys[UBT_MAX_IDX_FILTER_KEYS];
+        int nf = 0;
+        bool all_cov = false;
+        if (UBTreeExtractIdxFilterKeys(node->iss_RelationDesc, node->ss.ps.plan->qual,
+                node->ss.ps.state->es_param_list_info, fkeys, NULL, NULL, &nf, &all_cov)) {
+            UBTreeSetIndexFilterKeys(GetIndexScanDesc(node->iss_ScanDesc), fkeys, nf);
+        }
+    }
 
     scan_handler_idx_rescan_parallel(node->iss_ScanDesc);
 
@@ -1190,6 +1204,17 @@ IndexScanState* ExecInitIndexScan(IndexScan* node, EState* estate, int eflags)
             index_state->iss_NumScanKeys,
             index_state->iss_OrderByKeys,
             index_state->iss_NumOrderByKeys, node->scan.plan.dop, node->scan.plan.plan_node_id);
+        if (node->scan.plan.qual != NIL && index_state->iss_RelationDesc != NULL &&
+            RelationIsUBTree(index_state->iss_RelationDesc) &&
+            !UBTreeIndexIsPCRType(index_state->iss_RelationDesc)) {
+            UBTreeIdxFilterKey fkeys[UBT_MAX_IDX_FILTER_KEYS];
+            int nf = 0;
+            bool all_cov = false;
+            if (UBTreeExtractIdxFilterKeys(index_state->iss_RelationDesc, node->scan.plan.qual,
+                    estate->es_param_list_info, fkeys, NULL, NULL, &nf, &all_cov)) {
+                UBTreeSetIndexFilterKeys(GetIndexScanDesc(index_state->iss_ScanDesc), fkeys, nf);
+            }
+        }
     }
 
     /*

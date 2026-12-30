@@ -318,16 +318,13 @@ void ExtendUndoFile(SMgrRelation reln, ForkNumber forknum, BlockNumber blockno, 
         return;
     }
 
-    char undoBuffer[BLCKSZ] = {'\0'};
+    char undoBuffer[8 * BLCKSZ] = {'\0'};
 
-    /* Extend file to undoFileSize. */
+    /* Extend file to undoFileSize in 64KB chunks (8x fewer syscalls). */
     while (seekpos < (off_t)undoFileSize) {
         off_t diffSize = (off_t)undoFileSize - seekpos;
-        if (diffSize < BLCKSZ) {
-            nbytes = FilePWrite(fd, (char *)undoBuffer, (int)diffSize, seekpos, (uint32)WAIT_EVENT_UNDO_FILE_EXTEND);
-        } else {
-            nbytes = FilePWrite(fd, (char *)undoBuffer, BLCKSZ, seekpos, (uint32)WAIT_EVENT_UNDO_FILE_EXTEND);
-        }
+        int chunk = (diffSize < (off_t)sizeof(undoBuffer)) ? (int)diffSize : (int)sizeof(undoBuffer);
+        nbytes = FilePWrite(fd, (char *)undoBuffer, chunk, seekpos, (uint32)WAIT_EVENT_UNDO_FILE_EXTEND);
         if (nbytes < 0) {
             CloseUndoFile(reln, forknum, InvalidBlockNumber);
             if (unlink(path) != 0) {
@@ -336,6 +333,9 @@ void ExtendUndoFile(SMgrRelation reln, ForkNumber forknum, BlockNumber blockno, 
             ereport(ERROR, (errmsg(UNDOFORMAT("could not initialize undo log segment file \"%s\": %m."), path)));
         }
         seekpos += (off_t)nbytes;
+    }
+    if (!skipFsync && !SmgrIsTemp(reln)) {
+        FileWriteback(fd, 0, (off_t)undoFileSize);
     }
 
     if (!skipFsync && !SmgrIsTemp(reln)) {

@@ -1182,6 +1182,58 @@ static void UBTree2XlogFreeze(XLogReaderState *record)
     }
 }
 
+static void UBTree2XlogPostingReplace(XLogReaderState *record)
+{
+    RedoBufferInfo buf;
+    if (XLogReadBufferForRedo(record, UBTREE2_POSTING_REPLACE_BLOCK_NUM, &buf) == BLK_NEEDS_REDO) {
+        Size blkdatalen = 0;
+        char *blkdata = XLogRecGetBlockData(record, UBTREE2_POSTING_REPLACE_BLOCK_NUM, &blkdatalen);
+        UBTree2XlogPostingReplaceOperatorPage(&buf, (void *)XLogRecGetData(record), (void *)blkdata, blkdatalen);
+        MarkBufferDirty(buf.buf);
+    }
+    if (BufferIsValid(buf.buf)) {
+        UnlockReleaseBuffer(buf.buf);
+    }
+}
+
+static void UBTree2XlogPostingDelete(XLogReaderState *record)
+{
+    RedoBufferInfo buf;
+    if (XLogReadBufferForRedo(record, UBTREE2_POSTING_DELETE_BLOCK_NUM, &buf) == BLK_NEEDS_REDO) {
+        UBTree2XlogPostingDeleteOperatorPage(&buf, (void *)XLogRecGetData(record));
+        MarkBufferDirty(buf.buf);
+    }
+    if (BufferIsValid(buf.buf)) {
+        UnlockReleaseBuffer(buf.buf);
+    }
+}
+
+static void UBTree2XlogPostingSplit(XLogReaderState *record)
+{
+    RedoBufferInfo buf;
+    if (XLogReadBufferForRedo(record, UBTREE2_POSTING_SPLIT_BLOCK_NUM, &buf) == BLK_NEEDS_REDO) {
+        UBTree2XlogPostingSplitOperatorPage(&buf, (void *)XLogRecGetData(record));
+        MarkBufferDirty(buf.buf);
+    }
+    if (BufferIsValid(buf.buf)) {
+        UnlockReleaseBuffer(buf.buf);
+    }
+}
+
+static void UBTree2XlogMultiInsert(XLogReaderState *record)
+{
+    RedoBufferInfo buf;
+    if (XLogReadBufferForRedo(record, UBTREE2_MULTI_INSERT_BLOCK_NUM, &buf) == BLK_NEEDS_REDO) {
+        Size blkdatalen = 0;
+        char *blkdata = XLogRecGetBlockData(record, UBTREE2_MULTI_INSERT_BLOCK_NUM, &blkdatalen);
+        UBTree2XlogMultiInsertOperatorPage(&buf, (void *)XLogRecGetData(record), (void *)blkdata, blkdatalen);
+        MarkBufferDirty(buf.buf);
+    }
+    if (BufferIsValid(buf.buf)) {
+        UnlockReleaseBuffer(buf.buf);
+    }
+}
+
 void UBTreeRedo(XLogReaderState* record)
 {
     uint8 info = XLogRecGetInfo(record) & ~XLR_INFO_MASK;
@@ -1903,6 +1955,18 @@ void UBTree2Redo(XLogReaderState* record)
             break;
         case XLOG_UBTREE2_FREEZE:
             UBTree2XlogFreeze(record);
+            break;
+        case XLOG_UBTREE2_POSTING_REPLACE:
+            UBTree2XlogPostingReplace(record);
+            break;
+        case XLOG_UBTREE2_POSTING_DELETE:
+            UBTree2XlogPostingDelete(record);
+            break;
+        case XLOG_UBTREE2_POSTING_SPLIT:
+            UBTree2XlogPostingSplit(record);
+            break;
+        case XLOG_UBTREE2_MULTI_INSERT:
+            UBTree2XlogMultiInsert(record);
             break;
         default:
             ereport(PANIC, (errmsg("UBTree2Redo: unknown op code %hhu", info)));

@@ -12,6 +12,7 @@
 #include "access/genam.h"
 #include "access/htup.h"
 #include "access/heapam.h"
+#include "access/ubtree.h"
 #include "access/tableam.h"
 #include "access/tableam.h"
 #include "access/transam.h"
@@ -964,6 +965,35 @@ batch_verify_vertices(GgcTraverseStore *store, TraverseElement *vertex,
 	if (unlikely(probe->scan == NULL))
 		probe->scan = index_beginscan(probe->rel, probe->index, probe->snapshot, 1, 0);
 
+	/* Fast zero-copy UBTree batch existence verification in one pass. */
+	if (RelationIsUstoreFormat(probe->rel) && RelationIsUBTree(probe->index) &&
+		probe->type == INT8OID && nuniq > 0 &&
+		UBTreeGraphBatchExists(probe->scan, uniq, (uint32) nuniq, found, NULL, NULL))
+	{
+		for (int i = 0; i < nuniq; i++)
+		{
+			if (found[i])
+			{
+				nfound++;
+				visible_cache_put(store, uniq[i]);
+			}
+		}
+		MemoryContextSwitchTo(old);
+		if (nfound == nuniq)
+		{
+			pfree(uniq);
+			pfree(found);
+			*out_uniq = NULL;
+			*out_found = NULL;
+			*out_nuniq = 0;
+			return true;
+		}
+		*out_uniq = uniq;
+		*out_found = found;
+		*out_nuniq = nuniq;
+		return false;
+	}
+
 	/* Probe in sorted chunks of up to 128 keys (matches BT_GRAPH_ROUTE_KEYS). */
 	for (int base = 0; base < nuniq; base += 128)
 	{
@@ -1129,6 +1159,190 @@ typedef struct NeighborList
 	int			sample_left;	/* zero for all actual traversals */
 } NeighborList;
 
+typedef struct GgcTraverseFastEmitCtx
+{
+	GgcTraverseStore *store;
+	TraverseElement *edge;
+	TraverseElement *vertex;
+	NeighborList *list;
+	int64		id;
+	int			pass;
+	bool		batch_vcheck;
+	int64	  **pending_ptr;
+	int		   *npending_ptr;
+	int		   *pending_cap_ptr;
+	int64	   *pending_stack;
+} GgcTraverseFastEmitCtx;
+
+static void
+ubt_traverse_emit(uint32 ki, int64 neighbor, int64 edge_id, ItemPointer tid, void *vctx)
+{
+	GgcTraverseFastEmitCtx *c = (GgcTraverseFastEmitCtx *) vctx;
+	GgcTraverseStore *store = c->store;
+	NeighborList *list = c->list;
+
+	(void) ki;
+	(void) tid;
+	if (c->pass == 1 && neighbor == c->id)
+		return;
+	if (store->identities)
+	{
+		if (!pattern_neighbor(store, c->vertex, &neighbor))
+			return;
+	}
+	else
+	{
+		if (store->edge_filter &&
+			!hash_search(store->edge_filter, &edge_id, HASH_FIND, NULL))
+			return;
+		if (neighbor != c->id)
+		{
+			if (c->batch_vcheck)
+			{
+				bool cached = false;
+				if (store->visible)
+				{
+					VisibleVertex *e = &store->visible[murmurhash64(neighbor) & (store->nvisible - 1)];
+					if (e->valid && e->id == neighbor)
+						cached = true;
+				}
+				if (!cached)
+				{
+					if (*c->npending_ptr == *c->pending_cap_ptr)
+					{
+						int new_cap = (*c->pending_cap_ptr) * 2;
+						if (*c->pending_ptr == c->pending_stack)
+						{
+							*c->pending_ptr = palloc_array(int64, new_cap);
+							memcpy(*c->pending_ptr, c->pending_stack, sizeof(int64) * (*c->npending_ptr));
+						}
+						else
+							*c->pending_ptr = repalloc_array(*c->pending_ptr, int64, new_cap);
+						*c->pending_cap_ptr = new_cap;
+					}
+					(*c->pending_ptr)[(*c->npending_ptr)++] = neighbor;
+				}
+			}
+			else if (!GgcTraverseVertexExists(store, neighbor))
+				return;
+		}
+	}
+	if (list->count == list->capacity)
+	{
+		int size = list->count ? list->count * 2 : 16;
+		if (list->count >= list->max_neighbors)
+			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							errmsg("graph adjacency exceeds the traversal memory budget")));
+		list->capacity = Min(list->max_neighbors, size);
+		if (list->items)
+			list->items = repalloc_array(list->items, GgcNeighbor, list->capacity);
+		else
+			list->items = (GgcNeighbor *) MemoryContextAlloc(list->caller, sizeof(GgcNeighbor) * list->capacity);
+	}
+	if (store->identities)
+		edge_id = lookup_identity(store, c->edge, edge_id, true)->token;
+	list->items[list->count++] = (GgcNeighbor) {neighbor, edge_id};
+}
+
+static void
+ubt_traverse_emit_slice(uint32 ki, const char *entries, uint16 nitems, uint16 entry_size,
+						int16 v1_off, int16 v2_off, void *vctx)
+{
+	GgcTraverseFastEmitCtx *c = (GgcTraverseFastEmitCtx *) vctx;
+	GgcTraverseStore *store = c->store;
+	NeighborList *list = c->list;
+	int64		src_id = c->id;
+	int			pass = c->pass;
+
+	(void) ki;
+	if (unlikely(store->identities != NULL || !c->batch_vcheck))
+	{
+		for (uint16 j = 0; j < nitems; j++, entries += entry_size)
+		{
+			int64 v1 = 0, v2 = 0;
+			memcpy(&v1, entries + v1_off, sizeof(v1));
+			if (v2_off >= 0)
+				memcpy(&v2, entries + v2_off, sizeof(v2));
+			ubt_traverse_emit(ki, v1, v2, (ItemPointer) entries, vctx);
+		}
+		return;
+	}
+
+	HTAB	   *efilter = store->edge_filter;
+	VisibleVertex *vis = store->visible;
+	uint32		vmask = store->nvisible ? (uint32) (store->nvisible - 1) : 0;
+
+	/* Pre-reserve enough room for up to nitems edges when budget permits. */
+	if (list->count + (int) nitems > list->capacity && list->capacity < list->max_neighbors)
+	{
+		int need = list->count + (int) nitems;
+		int new_cap = list->capacity ? list->capacity : 16;
+		while (new_cap < need && new_cap < list->max_neighbors)
+			new_cap = Min(list->max_neighbors, new_cap * 2);
+		if (new_cap > list->capacity)
+		{
+			list->capacity = new_cap;
+			if (list->items)
+				list->items = repalloc_array(list->items, GgcNeighbor, list->capacity);
+			else
+				list->items = (GgcNeighbor *) MemoryContextAlloc(list->caller, sizeof(GgcNeighbor) * list->capacity);
+		}
+	}
+
+	for (uint16 j = 0; j < nitems; j++, entries += entry_size)
+	{
+		int64 neighbor;
+		int64 edge_id = 0;
+
+		memcpy(&neighbor, entries + v1_off, sizeof(neighbor));
+		if (pass == 1 && neighbor == src_id)
+			continue;
+		if (v2_off >= 0)
+			memcpy(&edge_id, entries + v2_off, sizeof(edge_id));
+		if (efilter && !hash_search(efilter, &edge_id, HASH_FIND, NULL))
+			continue;
+		if (neighbor != src_id)
+		{
+			bool cached = false;
+			if (vis)
+			{
+				VisibleVertex *e = &vis[murmurhash64(neighbor) & vmask];
+				if (e->valid && e->id == neighbor)
+					cached = true;
+			}
+			if (!cached)
+			{
+				if (*c->npending_ptr == *c->pending_cap_ptr)
+				{
+					int new_cap = (*c->pending_cap_ptr) * 2;
+					if (*c->pending_ptr == c->pending_stack)
+					{
+						*c->pending_ptr = palloc_array(int64, new_cap);
+						memcpy(*c->pending_ptr, c->pending_stack, sizeof(int64) * (*c->npending_ptr));
+					}
+					else
+						*c->pending_ptr = repalloc_array(*c->pending_ptr, int64, new_cap);
+					*c->pending_cap_ptr = new_cap;
+				}
+				(*c->pending_ptr)[(*c->npending_ptr)++] = neighbor;
+			}
+		}
+		if (unlikely(list->count == list->capacity))
+		{
+			if (list->count >= list->max_neighbors)
+				ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+								errmsg("graph adjacency exceeds the traversal memory budget")));
+			int size = list->count ? list->count * 2 : 16;
+			list->capacity = Min(list->max_neighbors, size);
+			if (list->items)
+				list->items = repalloc_array(list->items, GgcNeighbor, list->capacity);
+			else
+				list->items = (GgcNeighbor *) MemoryContextAlloc(list->caller, sizeof(GgcNeighbor) * list->capacity);
+		}
+		list->items[list->count++] = (GgcNeighbor) {neighbor, edge_id};
+	}
+}
+
 static bool
 scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 			   GgcSearchDir direction, NeighborList *list)
@@ -1178,6 +1392,42 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 			pending_cap = 64;
 		}
 
+		/* Fast zero-copy UBTree neighbor expansion (zero rescan, persistent L1 route cache). */
+		bool		ubt_fast_done = false;
+		if (index_only && edge->quals == NULL && list->weights == NULL &&
+			list->sample_left == 0 && list->limit < 0 &&
+			RelationIsUBTree(probe->index) &&
+			probe->other_index_offset >= 0 && probe->other_is_int8 &&
+			probe->key_index_offset >= 0 && probe->key_is_int8)
+		{
+			MemoryContext old_ctx = MemoryContextSwitchTo(store->context);
+			if (unlikely(probe->scan == NULL))
+				probe->scan = index_beginscan(probe->rel, probe->index, probe->snapshot, 1, 0);
+			MemoryContextSwitchTo(old_ctx);
+
+			GgcTraverseFastEmitCtx tctx;
+			tctx.store = store;
+			tctx.edge = edge;
+			tctx.vertex = incoming ? edge->source : edge->destination;
+			tctx.list = list;
+			tctx.id = id;
+			tctx.pass = pass;
+			tctx.batch_vcheck = batch_vcheck;
+			tctx.pending_ptr = &pending_verts;
+			tctx.npending_ptr = &npending;
+			tctx.pending_cap_ptr = &pending_cap;
+			tctx.pending_stack = pending_stack;
+
+			if (UBTreeGraphBatchExpand(probe->scan, &id, 1,
+					probe->other_index_offset, true,
+					probe->key_index_offset, true,
+					false, 0, ubt_traverse_emit, &tctx, NULL, NULL,
+					ubt_traverse_emit_slice))
+				ubt_fast_done = true;
+		}
+
+		if (!ubt_fast_done)
+		{
 		if (indexed)
 			start_probe(probe, id, index_only);
 		else
@@ -1374,6 +1624,7 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 		}
 		else
 			tableam_scan_end(heap);
+		}
 
 		if (batch_vcheck && npending > 0)
 		{

@@ -233,6 +233,34 @@ bool IndexFusion::EpqCheck(Datum* values, const bool* isnull)
         i++;
     }
 
+    /* Also re-verify any pushed UBTree index-tuple filter clauses for EPQ safety. */
+    for (int k = 0; k < m_filterNum; k++) {
+        const UBTreeIdxFilterKey *fk = &m_filterKeys[k];
+        AttrNumber att = m_filterTableAttnos[k] - 1;
+        if (fk->is_null || isnull[att]) {
+            return false;
+        }
+        switch (fk->typid) {
+            case INT8OID:
+                if (DatumGetInt64(values[att]) != DatumGetInt64(fk->value)) return false;
+                break;
+            case INT4OID:
+                if (DatumGetInt32(values[att]) != DatumGetInt32(fk->value)) return false;
+                break;
+            case OIDOID:
+                if (DatumGetObjectId(values[att]) != DatumGetObjectId(fk->value)) return false;
+                break;
+            case INT2OID:
+                if (DatumGetInt16(values[att]) != DatumGetInt16(fk->value)) return false;
+                break;
+            case BOOLOID:
+                if (DatumGetBool(values[att]) != DatumGetBool(fk->value)) return false;
+                break;
+            default:
+                break;
+        }
+    }
+
     return true;
 }
 

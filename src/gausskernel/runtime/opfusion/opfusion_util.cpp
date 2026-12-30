@@ -26,6 +26,8 @@
 #include "opfusion/opfusion_util.h"
 
 #include "access/printtup.h"
+#include "access/ubtree.h"
+#include "access/ubtreepcr.h"
 #include "access/transam.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_partition_fn.h"
@@ -36,6 +38,7 @@
 #include "mb/pg_wchar.h"
 #include "nodes/makefuncs.h"
 #include "optimizer/clauses.h"
+#include "optimizer/var.h"
 #include "parser/parsetree.h"
 #include "utils/dynahash.h"
 #include "utils/lsyscache.h"
@@ -580,6 +583,25 @@ template <bool is_dml, bool isonlyindex> FusionType checkFusionIndexScan(Node *n
         index_close(index, NoLock);
         return NOBYPASS_ONLY_SUPPORT_BTREE_INDEX;
     }
+    bool qual_covered_by_ubtree = false;
+    if (qual != NULL && !isonlyindex && RelationIsUBTree(index) && !UBTreeIndexIsPCRType(index)) {
+        UBTreeIdxFilterKey fkeys[UBT_MAX_IDX_FILTER_KEYS];
+        int fparams[UBT_MAX_IDX_FILTER_KEYS];
+        int nf = 0;
+        bool all_cov = false;
+        if (UBTreeExtractIdxFilterKeys(index, qual, params, fkeys, fparams, NULL, &nf, &all_cov) && all_cov) {
+            bool params_ok = true;
+            if (params != NULL) {
+                for (int k = 0; k < nf; k++) {
+                    if (fparams[k] > 0 && fparams[k] > params->numParams) {
+                        params_ok = false;
+                        break;
+                    }
+                }
+            }
+            qual_covered_by_ubtree = params_ok;
+        }
+    }
     index_close(index, NoLock);
 
     ListCell *lc = NULL;
@@ -669,7 +691,7 @@ template <bool is_dml, bool isonlyindex> FusionType checkFusionIndexScan(Node *n
     if (qual != NULL) {
         if (isonlyindex) {
             return NOBYPASS_INDEXONLYSCAN_WITH_QUAL;
-        } else {
+        } else if (!qual_covered_by_ubtree) {
             return NOBYPASS_INDEXSCAN_WITH_QUAL;
         }
     }
@@ -1138,6 +1160,215 @@ FusionType checkBaseResult(Plan* top_plan)
     return result;
 }
 
+static bool checkInsertLookupScan(IndexOnlyScan *ios, PlannedStmt *plannedstmt, Oid targetRelOid,
+                                  ParamListInfo params)
+{
+    if (ios->scan.plan.lefttree != NULL || ios->scan.plan.righttree != NULL ||
+        ios->scan.plan.initPlan != NIL || ios->scan.isPartTbl) {
+        return false;
+    }
+    if (checkFusionIndexScan<false, true>((Node *)ios, params) != BYPASS_OK) {
+        return false;
+    }
+    int nquals = list_length(ios->indexqual);
+    if (nquals < 1 || nquals > 4) {
+        return false;
+    }
+    ListCell *lc = NULL;
+    foreach (lc, ios->indexqual) {
+        if (!IsA(lfirst(lc), OpExpr)) {
+            return false;
+        }
+        OpExpr *op = (OpExpr *)lfirst(lc);
+        Expr *leftop = (Expr *)get_leftop((Expr *)op);
+        if (leftop != NULL && IsA(leftop, RelabelType)) {
+            leftop = ((RelabelType *)leftop)->arg;
+        }
+        if (leftop == NULL || !IsA(leftop, Var) || ((Var *)leftop)->varno != INDEX_VAR) {
+            return false;
+        }
+    }
+
+    Oid lookupRelOid = getrelid(ios->scan.scanrelid, plannedstmt->rtable);
+    if (lookupRelOid == targetRelOid) {
+        return false;
+    }
+    Relation lookupRel = heap_open(lookupRelOid, AccessShareLock);
+    bool rel_ok = (RelationIsUstoreFormat(lookupRel) &&
+                   lookupRel->rd_rel->relkind == RELKIND_RELATION &&
+                   !RELATION_IS_PARTITIONED(lookupRel) &&
+                   !RELATION_OWN_BUCKET(lookupRel) &&
+                   !lookupRel->rd_rel->relhassubclass &&
+                   !RelationInRedistribute(lookupRel));
+    heap_close(lookupRel, AccessShareLock);
+    if (!rel_ok) {
+        return false;
+    }
+
+    Relation lookupIdx = index_open(ios->indexid, AccessShareLock);
+    bool idx_ok = (RelationIsUBTree(lookupIdx) &&
+                   !RelationIsGlobalIndex(lookupIdx) &&
+                   !RELATION_IS_PARTITIONED(lookupIdx) &&
+                   !RELATION_OWN_BUCKET(lookupIdx));
+    int idxNatts = RelationGetDescr(lookupIdx)->natts;
+    index_close(lookupIdx, AccessShareLock);
+    if (!idx_ok) {
+        return false;
+    }
+
+    foreach (lc, ios->scan.plan.targetlist) {
+        TargetEntry *te = (TargetEntry *)lfirst(lc);
+        if (te->resjunk) {
+            return false;
+        }
+        Expr *e = te->expr;
+        while (IsA(e, RelabelType)) {
+            e = ((RelabelType *)e)->arg;
+        }
+        if (!IsA(e, Var) || ((Var *)e)->varno != INDEX_VAR ||
+            ((Var *)e)->varattno < 1 || ((Var *)e)->varattno > idxNatts) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool checkInsertLookupTargetlist(Plan *subplan, bool isNestLoop, ParamListInfo params)
+{
+    IndexOnlyScan *leftScan = isNestLoop ? (IndexOnlyScan *)subplan->lefttree : NULL;
+    IndexOnlyScan *rightScan = isNestLoop ? (IndexOnlyScan *)subplan->righttree : NULL;
+    ListCell *lc = NULL;
+    foreach (lc, subplan->targetlist) {
+        TargetEntry *te = (TargetEntry *)lfirst(lc);
+        if (te->resjunk) {
+            return false;
+        }
+        Expr *e = te->expr;
+        while (IsA(e, RelabelType)) {
+            e = ((RelabelType *)e)->arg;
+        }
+        if (IsA(e, Var)) {
+            Var *v = (Var *)e;
+            if (isNestLoop) {
+                IndexOnlyScan *child = NULL;
+                if (v->varno == OUTER_VAR) {
+                    child = leftScan;
+                } else if (v->varno == INNER_VAR) {
+                    child = rightScan;
+                } else {
+                    return false;
+                }
+                if (v->varattno < 1 || v->varattno > list_length(child->scan.plan.targetlist)) {
+                    return false;
+                }
+                TargetEntry *cte = (TargetEntry *)list_nth(child->scan.plan.targetlist, v->varattno - 1);
+                Expr *ce = cte->expr;
+                while (IsA(ce, RelabelType)) {
+                    ce = ((RelabelType *)ce)->arg;
+                }
+                if (!IsA(ce, Var) || ((Var *)ce)->varno != INDEX_VAR) {
+                    return false;
+                }
+            } else {
+                if (v->varno != INDEX_VAR) {
+                    return false;
+                }
+            }
+        } else if (IsA(e, Param)) {
+            if (!checkFusionParam((Param *)e, params)) {
+                return false;
+            }
+        } else if (IsA(e, Const)) {
+            continue;
+        } else {
+            if (contain_var_clause((Node *)e) || contain_volatile_functions((Node *)e) || !checkExpr((Node *)e, true)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool checkInsertLookupJoinPlan(ModifyTable *node, PlannedStmt *plannedstmt, Oid targetRelOid,
+                                      ParamListInfo params)
+{
+    if (list_length(node->plans) != 1 || node->upsertAction != UPSERT_NONE || node->isReplace ||
+        node->withCheckOptionLists != NIL || plannedstmt->hasIgnore) {
+        return false;
+    }
+    Plan *subplan = (Plan *)linitial(node->plans);
+    if (IsA(subplan, NestLoop)) {
+        NestLoop *nl = (NestLoop *)subplan;
+        if (nl->join.jointype != JOIN_INNER || nl->join.joinqual != NIL ||
+            nl->join.plan.qual != NIL || nl->nestParams != NIL || nl->join.plan.initPlan != NIL) {
+            return false;
+        }
+        if (nl->join.plan.lefttree == NULL || nl->join.plan.righttree == NULL ||
+            !IsA(nl->join.plan.lefttree, IndexOnlyScan) || !IsA(nl->join.plan.righttree, IndexOnlyScan)) {
+            return false;
+        }
+        if (!checkInsertLookupScan((IndexOnlyScan *)nl->join.plan.lefttree, plannedstmt, targetRelOid, params) ||
+            !checkInsertLookupScan((IndexOnlyScan *)nl->join.plan.righttree, plannedstmt, targetRelOid, params)) {
+            return false;
+        }
+        return checkInsertLookupTargetlist(subplan, true, params);
+    }
+    if (IsA(subplan, IndexOnlyScan)) {
+        IndexOnlyScan *ios = (IndexOnlyScan *)subplan;
+        if (ios->scan.plan.lefttree != NULL || ios->scan.plan.righttree != NULL ||
+            ios->scan.plan.initPlan != NIL || ios->scan.isPartTbl) {
+            return false;
+        }
+        if (checkFusionIndexScan<true, true>((Node *)ios, params) != BYPASS_OK) {
+            return false;
+        }
+        int nquals = list_length(ios->indexqual);
+        if (nquals < 1 || nquals > 4) {
+            return false;
+        }
+        ListCell *lc = NULL;
+        foreach (lc, ios->indexqual) {
+            if (!IsA(lfirst(lc), OpExpr)) {
+                return false;
+            }
+            OpExpr *op = (OpExpr *)lfirst(lc);
+            Expr *leftop = (Expr *)get_leftop((Expr *)op);
+            if (leftop != NULL && IsA(leftop, RelabelType)) {
+                leftop = ((RelabelType *)leftop)->arg;
+            }
+            if (leftop == NULL || !IsA(leftop, Var) || ((Var *)leftop)->varno != INDEX_VAR) {
+                return false;
+            }
+        }
+        Oid lookupRelOid = getrelid(ios->scan.scanrelid, plannedstmt->rtable);
+        if (lookupRelOid == targetRelOid) {
+            return false;
+        }
+        Relation lookupRel = heap_open(lookupRelOid, AccessShareLock);
+        bool rel_ok = (RelationIsUstoreFormat(lookupRel) &&
+                       lookupRel->rd_rel->relkind == RELKIND_RELATION &&
+                       !RELATION_IS_PARTITIONED(lookupRel) &&
+                       !RELATION_OWN_BUCKET(lookupRel) &&
+                       !lookupRel->rd_rel->relhassubclass &&
+                       !RelationInRedistribute(lookupRel));
+        heap_close(lookupRel, AccessShareLock);
+        if (!rel_ok) {
+            return false;
+        }
+        Relation lookupIdx = index_open(ios->indexid, AccessShareLock);
+        bool idx_ok = (RelationIsUBTree(lookupIdx) &&
+                       !RelationIsGlobalIndex(lookupIdx) &&
+                       !RELATION_IS_PARTITIONED(lookupIdx) &&
+                       !RELATION_OWN_BUCKET(lookupIdx));
+        index_close(lookupIdx, AccessShareLock);
+        if (!idx_ok) {
+            return false;
+        }
+        return checkInsertLookupTargetlist(subplan, false, params);
+    }
+    return false;
+}
+
 FusionType getInsertFusionType(List *stmt_list, ParamListInfo params)
 {
     FusionType ftype = INSERT_FUSION;
@@ -1161,15 +1392,20 @@ FusionType getInsertFusionType(List *stmt_list, ParamListInfo params)
 
     /* check subquery num */
     /* we also check SeqScan here, so ftype may be INSERT_SUB_FUSION */
-    ftype = checkBaseResult(top_plan);
-    if (ftype > BYPASS_OK) {
-        return ftype;
-    }
     ModifyTable *node = (ModifyTable *)top_plan;
-
-    /* check relation */
     Index res_rel_idx = linitial_int((List*)linitial(plannedstmt->resultRelations));
     Oid relid = getrelid(res_rel_idx, plannedstmt->rtable);
+
+    bool is_lookup_join = false;
+    ftype = checkBaseResult(top_plan);
+    if (ftype == NOBYPASS_NO_SIMPLE_INSERT && checkInsertLookupJoinPlan(node, plannedstmt, relid, params)) {
+        ftype = INSERT_FUSION;
+        is_lookup_join = true;
+    } else if (ftype > BYPASS_OK) {
+        return ftype;
+    }
+
+    /* check relation */
     Relation rel = heap_open(relid, RowExclusiveLock);
 
     for (int i = 0; i < rel->rd_att->natts; i++) {
@@ -1194,6 +1430,10 @@ FusionType getInsertFusionType(List *stmt_list, ParamListInfo params)
         heap_close(rel, NoLock);
         return NOBYPASS_DML_RELATION_NOT_SUPPORT;
     }
+    if (is_lookup_join && (RELATION_IS_PARTITIONED(rel) || RELATION_OWN_BUCKET(rel) || rel->rd_isblockchain)) {
+        heap_close(rel, NoLock);
+        return NOBYPASS_DML_RELATION_NOT_SUPPORT;
+    }
     if (RELATION_IS_PARTITIONED(rel) && !u_sess->attr.attr_sql.enable_partition_opfusion) {
         heap_close(rel, NoLock);
         return NOBYPASS_PARTITION_BYPASS_NOT_OPEN;
@@ -1215,6 +1455,9 @@ FusionType getInsertFusionType(List *stmt_list, ParamListInfo params)
      * check targetlist
      * maybe expr type is FuncExpr because of type conversion.
      */
+    if (is_lookup_join) {
+        return ftype;
+    }
     List *targetlist = NIL;
     if (IsA(linitial(node->plans), SeqScan)) {
         targetlist = ((SeqScan*)linitial(node->plans))->plan.targetlist;

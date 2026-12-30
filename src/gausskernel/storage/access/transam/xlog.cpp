@@ -2771,11 +2771,20 @@ static void XLogWrite(const XLogwrtRqst &WriteRqst, bool flexible)
             const int fullThreshold = 100;
             int threshold = u_sess->attr.attr_storage.walFilePreinitThreshold;
             int initNum = g_instance.attr.attr_storage.wal_file_init_num;
-            if (threshold < fullThreshold && initNum > 0 &&
+            if (initNum > 0 &&
                 g_instance.wal_cxt.globalEndPosSegNo != InvalidXLogSegPtr &&
                 g_instance.wal_cxt.globalEndPosSegNo >= t_thrd.xlog_cxt.openLogSegNo) {
-                segs_enough = (g_instance.wal_cxt.globalEndPosSegNo - t_thrd.xlog_cxt.openLogSegNo) >
-                              (1.0 * initNum * (fullThreshold - threshold) / fullThreshold);
+                XLogSegNo ahead = g_instance.wal_cxt.globalEndPosSegNo - t_thrd.xlog_cxt.openLogSegNo;
+                if (threshold < fullThreshold) {
+                    segs_enough = ahead > (1.0 * initNum * (fullThreshold - threshold) / fullThreshold);
+                } else {
+                    /*
+                     * Proactively wake WalAuxiliary as segments are consumed so pre-init
+                     * trickles 1 segment at a time instead of stalling commits with a
+                     * synchronous init + 10-segment burst at 100% exhaustion.
+                     */
+                    segs_enough = ahead >= (XLogSegNo)initNum;
+                }
             }
 
             /*
@@ -3496,6 +3505,18 @@ void UpdateMinRecoveryPoint(XLogRecPtr lsn, bool force)
     LWLockRelease(ControlFileLock);
 }
 
+static volatile uint64 g_wal_requested_flush_lsn = InvalidXLogRecPtr;
+
+bool XLogHasPendingFlushRequest(void)
+{
+    XLogRecPtr reqFlush = pg_atomic_read_u64(&g_wal_requested_flush_lsn);
+    if (XLogRecPtrIsInvalid(reqFlush)) {
+        return false;
+    }
+    XLogRecPtr flushTo = gs_compare_and_swap_u64(&g_instance.wal_cxt.flushResult, 0, 0);
+    return XLByteLT(flushTo, reqFlush);
+}
+
 void XLogWaitFlush(XLogRecPtr recptr)
 {
     /*
@@ -3526,12 +3547,30 @@ void XLogWaitFlush(XLogRecPtr recptr)
 
     volatile XLogRecPtr flushTo = gs_compare_and_swap_u64(&g_instance.wal_cxt.flushResult, 0, 0);
 
+    if (XLByteLT(flushTo, recptr)) {
+        uint64 prevReq = pg_atomic_read_u64(&g_wal_requested_flush_lsn);
+        while (XLByteLT(prevReq, recptr)) {
+            if (pg_atomic_compare_exchange_u64(&g_wal_requested_flush_lsn, &prevReq, recptr)) {
+                break;
+            }
+        }
+        pg_memory_barrier();
+    }
+
     while (XLByteLT(flushTo, recptr)) {
         if (!g_instance.wal_cxt.isWalWriterUp) {
             XLogSelfFlush();
-        } else if (LWLockAcquireOrWait(g_instance.wal_cxt.walFlushWaitLock->l.lock, LW_EXCLUSIVE)) {
-            PGSemaphoreLock(&g_instance.wal_cxt.walFlushWaitLock->l.sem, true);
-            LWLockRelease(g_instance.wal_cxt.walFlushWaitLock->l.lock);
+        } else {
+            if (unlikely(g_instance.wal_cxt.isWalWriterSleeping)) {
+                WakeupWalWriter();
+            }
+            if (LWLockAcquireOrWait(g_instance.wal_cxt.walFlushWaitLock->l.lock, LW_EXCLUSIVE)) {
+                if (unlikely(g_instance.wal_cxt.isWalWriterSleeping)) {
+                    WakeupWalWriter();
+                }
+                PGSemaphoreLock(&g_instance.wal_cxt.walFlushWaitLock->l.sem, true);
+                LWLockRelease(g_instance.wal_cxt.walFlushWaitLock->l.lock);
+            }
         }
         flushTo = pg_atomic_barrier_read_u64(&g_instance.wal_cxt.flushResult);
     }
@@ -3682,8 +3721,17 @@ bool XLogBackgroundFlush(bool fsync)
     pg_read_barrier();
     /*
      * Bail out if the very first entry is not copied.
+     * If an explicit XLogWaitFlush waiter (e.g. PageWriter / SLRU / commit) is
+     * waiting on already-written unflushed WAL, flush immediately so it never stalls.
      */
     if (start_entry_ptr->endLSN == 0) {
+        XLogRecPtr reqFlush = pg_atomic_read_u64(&g_wal_requested_flush_lsn);
+        if (!XLogRecPtrIsInvalid(reqFlush) &&
+            XLByteLT(t_thrd.xlog_cxt.LogwrtResult->Flush, reqFlush) &&
+            XLByteLT(t_thrd.xlog_cxt.LogwrtResult->Flush, t_thrd.xlog_cxt.LogwrtResult->Write)) {
+            XLogDoFlush();
+            WakeupWalSemaphore(&g_instance.wal_cxt.walFlushWaitLock->l.sem);
+        }
         return false;
     }
 
@@ -3854,7 +3902,12 @@ bool XLogBackgroundFlush(bool fsync)
     g_instance.wal_cxt.lastWalStatusEntryFlushed = curr_entry_idx;
     g_instance.wal_cxt.lastLRCWrited = curr_entry_ptr->LRC;
 
-    if (ENABLE_DMS || !g_instance.attr.attr_common.xlog_write_flush_split || need_flush) {
+    XLogRecPtr reqFlush = pg_atomic_read_u64(&g_wal_requested_flush_lsn);
+    bool waiter_needs_flush = (!XLogRecPtrIsInvalid(reqFlush) &&
+                               XLByteLT(t_thrd.xlog_cxt.LogwrtResult->Flush, reqFlush));
+    bool large_unflushed = (t_thrd.xlog_cxt.LogwrtResult->Write > t_thrd.xlog_cxt.LogwrtResult->Flush &&
+                            (t_thrd.xlog_cxt.LogwrtResult->Write - t_thrd.xlog_cxt.LogwrtResult->Flush) >= (4 * 1024 * 1024));
+    if (ENABLE_DMS || need_flush || waiter_needs_flush || large_unflushed) {
         XLogDoFlush();
         WakeupWalSemaphore(&g_instance.wal_cxt.walFlushWaitLock->l.sem);
     }
@@ -4213,17 +4266,19 @@ static int XLogFileInitInternal(XLogSegNo logsegno, bool *use_existent, bool use
             pfree(ss_zero_buffer_raw);
         }
     } else {
-        char zbuffer_raw[XLOG_BLCKSZ + ALIGNOF_BUFFER];
+        const uint32 zero_step = 16 * XLOG_BLCKSZ; /* 128KB chunks: 16x fewer write() syscalls */
+        const uint32 sfr_step = 1024 * 1024;       /* 1MB async writeback pacing */
+        char *zbuffer_raw = (char *)palloc0(zero_step + ALIGNOF_BUFFER);
         char *zbuffer = (char *)BUFFERALIGN(zbuffer_raw);
-        rc = memset_s(zbuffer, XLOG_BLCKSZ, 0, XLOG_BLCKSZ);
-        securec_check(rc, "\0", "\0");
 
-        for (nbytes = 0; (uint32)nbytes < XLogSegSize; nbytes += XLOG_BLCKSZ) {
+        for (nbytes = 0; (uint32)nbytes < XLogSegSize; ) {
+            uint32 chunk = Min(zero_step, XLogSegSize - (uint32)nbytes);
             errno = 0;
             pgstat_report_waitevent(WAIT_EVENT_WAL_INIT_WRITE);
-            if ((int)write(fd, zbuffer, XLOG_BLCKSZ) != (int)XLOG_BLCKSZ) {
+            if ((uint32)write(fd, zbuffer, chunk) != chunk) {
                 int save_errno = errno;
 
+                pfree(zbuffer_raw);
                 // If we fail to make the file, delete it to release disk space
                 close(fd);
                 unlink(tmppath);
@@ -4234,7 +4289,15 @@ static int XLogFileInitInternal(XLogSegNo logsegno, bool *use_existent, bool use
                                                                     tmppath, TRANSLATE_ERRNO)));
             }
             pgstat_report_waitevent(WAIT_EVENT_END);
+            nbytes += chunk;
+#if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
+            if (((uint32)nbytes % sfr_step) == 0) {
+                (void)sync_file_range(fd, (off64_t)((uint32)nbytes - sfr_step), (off64_t)sfr_step,
+                                      SYNC_FILE_RANGE_WRITE);
+            }
+#endif
         }
+        pfree(zbuffer_raw);
     }
 
     pgstat_report_waitevent(WAIT_EVENT_WAL_INIT_SYNC);
@@ -4354,17 +4417,29 @@ bool PreInitXlogFileForStandby(XLogRecPtr requestLsn)
 
 void PreInitXlogFileForPrimary(int wal_file_init_num)
 {
-    XLogSegNo startSegNo, nextSegNo, target;
+    XLogSegNo startSegNo, nextSegNo, target, curWriteSegNo;
+    XLogRecPtr writePtr;
     int lf;
     bool use_existent;
 
     g_xlog_stat_shared->walAuxWakeNum++;
 
-    if (g_instance.wal_cxt.globalEndPosSegNo == InvalidXLogSegPtr || (ENABLE_DMS && !SS_NORMAL_PRIMARY)) {
+    if (wal_file_init_num <= 0 ||
+        g_instance.wal_cxt.globalEndPosSegNo == InvalidXLogSegPtr ||
+        (ENABLE_DMS && !SS_NORMAL_PRIMARY)) {
         return;
     }
-    startSegNo = g_instance.wal_cxt.globalEndPosSegNo + 1;
-    target = startSegNo + wal_file_init_num - 1;
+    writePtr = GetXLogWriteRecPtr();
+    if (XLogRecPtrIsInvalid(writePtr)) {
+        curWriteSegNo = g_instance.wal_cxt.globalEndPosSegNo;
+    } else {
+        XLByteToPrevSeg(writePtr, curWriteSegNo);
+    }
+    startSegNo = Max(g_instance.wal_cxt.globalEndPosSegNo, curWriteSegNo) + 1;
+    target = curWriteSegNo + (XLogSegNo)wal_file_init_num;
+    if (startSegNo > target) {
+        return;
+    }
     for (nextSegNo = startSegNo; nextSegNo <= target; nextSegNo++) {
         use_existent = true;
         lf = XLogFileInit(nextSegNo, &use_existent, true);

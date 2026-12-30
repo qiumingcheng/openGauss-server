@@ -1011,8 +1011,6 @@ bool IndexGetnextSlot(IndexScanDesc scan, ScanDirection direction, TupleTableSlo
 {
     ItemPointer tid;
     TupleTableSlot* tmpslot = NULL;
-    tmpslot = MakeSingleTupleTableSlot(RelationGetDescr(scan->heapRelation),
-        false, scan->heapRelation->rd_tam_ops);
     for (;;) {
         /* IO collector and IO scheduler */
 #ifdef ENABLE_MULTIPLE_NODES
@@ -1055,16 +1053,24 @@ bool IndexGetnextSlot(IndexScanDesc scan, ScanDirection direction, TupleTableSlo
         if (IndexFetchUHeap(scan, slot, has_cur_xact_write)) {
             /* recheck IndexTuple when necessary */
             if (scan->xs_recheck_itup) {
+                if (tmpslot == NULL) {
+                    tmpslot = MakeSingleTupleTableSlot(RelationGetDescr(scan->heapRelation),
+                        false, scan->heapRelation->rd_tam_ops);
+                }
                 if (!IndexFetchUHeap(scan, tmpslot, has_cur_xact_write))
                     ereport(PANIC, (errmsg("Failed to refetch UHeapTuple. This shouldn't happen.")));
                 if (!RecheckIndexTuple(scan, tmpslot))
                     continue;
             }
-            ExecDropSingleTupleTableSlot(tmpslot);
+            if (tmpslot != NULL) {
+                ExecDropSingleTupleTableSlot(tmpslot);
+            }
             return true;
         }
     }
-    ExecDropSingleTupleTableSlot(tmpslot);
+    if (tmpslot != NULL) {
+        ExecDropSingleTupleTableSlot(tmpslot);
+    }
     return false; /* failure exit */
 }
 

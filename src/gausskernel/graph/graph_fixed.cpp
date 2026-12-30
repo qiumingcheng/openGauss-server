@@ -12,6 +12,7 @@
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "access/nbtree.h"
+#include "access/ubtree.h"
 #include "access/tableam.h"
 #include "access/xact.h"
 #include "access/visibilitymap.h"
@@ -307,12 +308,120 @@ typedef struct GgcMeetCoverScan
 	bool		scan_active;
 	bool		multi_key;
 	bool		batch_eof;
-	int64		out_keys[GGC_MEET_COVER_OUT_BUF];
+	int64	   *out_keys;
+	uint32		out_cap;
 	uint32		out_pos;
 	uint32		out_count;
 	int64		repeat_key;
 	uint64		repeat_left;
 } GgcMeetCoverScan;
+
+/* Fast O(N) 8-bit LSB radix sort for signed int64 arrays (handles negative keys via sign-bit flip). */
+static void
+graph_radix_sort_int64(int64 *arr, uint32 n)
+{
+	if (n <= 1)
+		return;
+	if (n <= 64)
+	{
+		for (uint32 i = 1; i < n; i++)
+		{
+			int64 v = arr[i];
+			uint32 j = i;
+			while (j > 0 && arr[j - 1] > v)
+			{
+				arr[j] = arr[j - 1];
+				j--;
+			}
+			arr[j] = v;
+		}
+		return;
+	}
+	int64 *tmp = (int64 *) palloc(sizeof(int64) * n);
+	uint64 *src = (uint64 *) arr;
+	uint64 *dst = (uint64 *) tmp;
+	for (uint32 i = 0; i < n; i++)
+		src[i] ^= UINT64CONST(0x8000000000000000);
+	for (int shift = 0; shift < 64; shift += 8)
+	{
+		uint32 cnt[256] = {0};
+		for (uint32 i = 0; i < n; i++)
+			cnt[(src[i] >> shift) & 0xFF]++;
+		bool single = false;
+		for (int b = 0; b < 256; b++)
+		{
+			if (cnt[b] == n)
+			{
+				single = true;
+				break;
+			}
+		}
+		if (single)
+			continue;
+		uint32 sum = 0;
+		for (int b = 0; b < 256; b++)
+		{
+			uint32 c = cnt[b];
+			cnt[b] = sum;
+			sum += c;
+		}
+		for (uint32 i = 0; i < n; i++)
+			dst[cnt[(src[i] >> shift) & 0xFF]++] = src[i];
+		uint64 *sw = src;
+		src = dst;
+		dst = sw;
+	}
+	if (src != (uint64 *) arr)
+		memcpy(arr, src, sizeof(int64) * n);
+	for (uint32 i = 0; i < n; i++)
+		((uint64 *) arr)[i] ^= UINT64CONST(0x8000000000000000);
+	pfree(tmp);
+}
+
+static void
+graph_radix_sort_meet(GgcMeetKeyMult *arr, uint32 n)
+{
+	GgcMeetKeyMult *tmp = (GgcMeetKeyMult *) palloc(sizeof(GgcMeetKeyMult) * n);
+	GgcMeetKeyMult *src = arr;
+	GgcMeetKeyMult *dst = tmp;
+
+	for (uint32 i = 0; i < n; i++)
+		src[i].key = (int64)((uint64)src[i].key ^ UINT64CONST(0x8000000000000000));
+	for (int shift = 0; shift < 64; shift += 8)
+	{
+		uint32 cnt[256] = {0};
+		for (uint32 i = 0; i < n; i++)
+			cnt[((uint64)src[i].key >> shift) & 0xFF]++;
+		bool single = false;
+		for (int b = 0; b < 256; b++)
+		{
+			if (cnt[b] == n)
+			{
+				single = true;
+				break;
+			}
+		}
+		if (single)
+			continue;
+		uint32 sum = 0;
+		for (int b = 0; b < 256; b++)
+		{
+			uint32 c = cnt[b];
+			cnt[b] = sum;
+			sum += c;
+		}
+		for (uint32 i = 0; i < n; i++)
+			dst[cnt[((uint64)src[i].key >> shift) & 0xFF]++] = src[i];
+		GgcMeetKeyMult *sw = src;
+		src = dst;
+		dst = sw;
+	}
+	if (src != arr)
+		memcpy(arr, src, sizeof(GgcMeetKeyMult) * n);
+	for (uint32 i = 0; i < n; i++)
+		arr[i].key = (int64)((uint64)arr[i].key ^ UINT64CONST(0x8000000000000000));
+	pfree(tmp);
+}
 
 struct GgcFixedState
 {
@@ -2490,6 +2599,8 @@ meet_sort_and_merge(GgcMeetKeyMult *items, uint32 count)
 			items[j] = cur;
 		}
 	}
+	else if (count >= 256)
+		graph_radix_sort_meet(items, count);
 	else
 		qsort(items, count, sizeof(*items), meet_key_mult_cmp);
 
@@ -2521,6 +2632,8 @@ meet_cover_prepare_scan(GgcFixedState *state, uint32 stage_index)
 		mc->batch_ctx = AllocSetContextCreate(ctx, "fixed meet cover batch",
 			ALLOCSET_SMALL_SIZES);
 		mc->vm_buf = InvalidBuffer;
+		mc->out_cap = GGC_MEET_COVER_OUT_BUF;
+		mc->out_keys = (int64 *) MemoryContextAlloc(ctx, sizeof(int64) * mc->out_cap);
 		state->meet_cover = mc;
 	}
 	if (mc->scan && (mc->edge_relid != stage->plan.edge_relid ||
@@ -2719,6 +2832,43 @@ meet_cover_check_vertices_batch(GgcFixedState *state, uint32 stage_index,
 
 	memset(visible, 0, count * sizeof(bool));
 	instr->vertex_probes += count;
+
+	/* Fast zero-copy UBTree batch existence probe (single pass, persistent L1 route cache). */
+	if (RelationIsUstoreFormat(owned->vertex_relation) &&
+		RelationIsUBTree(owned->vertex_index) &&
+		owned->vertex_index->rd_opcintype[0] == INT8OID)
+	{
+		MemoryContext old = MemoryContextSwitchTo(state->context);
+		int64	   *vkeys = (int64 *) palloc(sizeof(int64) * count);
+		uint64		io_cnt = 0;
+
+		for (uint32 i = 0; i < count; i++)
+			vkeys[i] = cands[i].key;
+		if (!owned->vertex_scan)
+		{
+			owned->vertex_scan = index_beginscan(owned->vertex_relation,
+				owned->vertex_index, state->startup_snapshot, 1, 0);
+			instr->vertex_scan_starts++;
+		}
+		if (UBTreeGraphBatchExists(owned->vertex_scan, vkeys, count, visible, &io_cnt, NULL))
+		{
+			pfree(vkeys);
+			MemoryContextSwitchTo(old);
+			instr->vertex_index_only += io_cnt;
+			instr->vertex_array_batches++;
+			{
+				uint32 rej = 0;
+				for (uint32 i = 0; i < count; i++)
+					if (!visible[i])
+						rej++;
+				instr->vertex_rejections += rej;
+			}
+			return;
+		}
+		pfree(vkeys);
+		MemoryContextSwitchTo(old);
+	}
+
 	{
 		Oid			vtype = owned->vertex_index->rd_opcintype[0];
 		bool		vint8 = (vtype == INT8OID);
@@ -2834,6 +2984,69 @@ meet_cover_check_vertices_batch(GgcFixedState *state, uint32 stage_index,
 	}
 }
 
+typedef struct GgcMeetBatchEmitCtx
+{
+	MemoryContext ctx;
+	const GgcMeetKeyMult *parents;
+	GgcMeetKeyMult **cands_ptr;
+	uint32	   *cand_count_ptr;
+	uint32	   *cand_cap_ptr;
+} GgcMeetBatchEmitCtx;
+
+static void
+ubt_meet_stage_emit(uint32 ki, int64 opp, int64 unused_v2, ItemPointer tid, void *vctx)
+{
+	GgcMeetBatchEmitCtx *c = (GgcMeetBatchEmitCtx *) vctx;
+	uint32		cnt = *c->cand_count_ptr;
+	uint32		cap = *c->cand_cap_ptr;
+
+	(void) unused_v2;
+	(void) tid;
+	if (unlikely(cnt == cap))
+	{
+		MemoryContext old = MemoryContextSwitchTo(c->ctx);
+		cap = cap ? cap * 2 : 256U;
+		*c->cands_ptr = (GgcMeetKeyMult *) repalloc(*c->cands_ptr, sizeof(GgcMeetKeyMult) * cap);
+		*c->cand_cap_ptr = cap;
+		MemoryContextSwitchTo(old);
+	}
+	(*c->cands_ptr)[cnt].key = opp;
+	(*c->cands_ptr)[cnt].mult = c->parents[ki].mult;
+	*c->cand_count_ptr = cnt + 1;
+}
+
+static void
+ubt_meet_stage_emit_slice(uint32 ki, const char *entries, uint16 nitems, uint16 entry_size,
+						  int16 v1_off, int16 v2_off, void *vctx)
+{
+	GgcMeetBatchEmitCtx *c = (GgcMeetBatchEmitCtx *) vctx;
+	uint32		cnt = *c->cand_count_ptr;
+	uint32		cap = *c->cand_cap_ptr;
+	uint32		need = cnt + (uint32) nitems;
+	uint64		mult = c->parents[ki].mult;
+
+	(void) v2_off;
+	if (unlikely(need > cap))
+	{
+		MemoryContext old = MemoryContextSwitchTo(c->ctx);
+		uint32 newcap = cap ? cap : 256U;
+		while (newcap < need)
+			newcap *= 2;
+		*c->cands_ptr = (GgcMeetKeyMult *) repalloc(*c->cands_ptr, sizeof(GgcMeetKeyMult) * newcap);
+		*c->cand_cap_ptr = newcap;
+		MemoryContextSwitchTo(old);
+	}
+	GgcMeetKeyMult *dst = *c->cands_ptr + cnt;
+	for (uint16 j = 0; j < nitems; j++, entries += entry_size)
+	{
+		int64 opp;
+		memcpy(&opp, entries + v1_off, sizeof(opp));
+		dst[j].key = opp;
+		dst[j].mult = mult;
+	}
+	*c->cand_count_ptr = need;
+}
+
 static void
 expand_stage_meet_cover(GgcFixedState *state, uint32 stage_index)
 {
@@ -2879,7 +3092,7 @@ expand_stage_meet_cover(GgcFixedState *state, uint32 stage_index)
 	}
 	pcount = meet_sort_and_merge(parents, input.count);
 
-	cand_cap = 128U;
+	cand_cap = Max(pcount * 4U, 256U);
 	cands = (GgcMeetKeyMult *) palloc(sizeof(*cands) * cand_cap);
 	MemoryContextSwitchTo(old);
 
@@ -2888,7 +3101,35 @@ expand_stage_meet_cover(GgcFixedState *state, uint32 stage_index)
 	instr->batch.parent_bindings += input.count;
 	instr->batch.endpoint_requests += pcount;
 
-	for (uint32 bstart = 0; bstart < pcount; )
+	/* Fast zero-copy UBTree batch expansion for entire meet stage in one pass. */
+	bool		fast_done = false;
+	if (stage->array_index_eligible && stage->cover_offset[0] >= 0 && stage->cover_int8[0] &&
+		RelationIsUstoreFormat(mc->edge_rel) && RelationIsUBTree(mc->index_rel))
+	{
+		old = MemoryContextSwitchTo(mc->batch_ctx);
+		int64	   *pkeys = (int64 *) palloc(sizeof(int64) * pcount);
+		for (uint32 i = 0; i < pcount; i++)
+			pkeys[i] = parents[i].key;
+		MemoryContextSwitchTo(old);
+
+		GgcMeetBatchEmitCtx ectx = { mc->context, parents, &cands, &cand_count, &cand_cap };
+		uint64		io_cnt = 0;
+		if (UBTreeGraphBatchExpand(mc->scan, pkeys, pcount,
+				stage->cover_offset[0], stage->cover_int8[0], -1, false,
+				true, stage->cover_index[1], ubt_meet_stage_emit, &ectx,
+				&io_cnt, NULL, ubt_meet_stage_emit_slice))
+		{
+			instr->batch.endpoint_batches++;
+			instr->edge_array_batches++;
+			instr->edge_index_only += io_cnt;
+			instr->batch.candidates_received += io_cnt;
+			state->batched_edges += io_cnt;
+			fast_done = true;
+		}
+		MemoryContextReset(mc->batch_ctx);
+	}
+
+	for (uint32 bstart = 0; !fast_done && bstart < pcount; )
 	{
 		uint32		bcount = stage->array_index_eligible ?
 			Min(GGC_MEET_COVER_BATCH_MAX, pcount - bstart) : 1U;
@@ -4052,6 +4293,43 @@ flush_pending_vertices(GgcFixedState *state, uint32 depth,
 		scan_nkeys = range ? 2 : 1;
 		instr->vertex_probes += nkeys;
 		instr->vertex_array_batches++;
+
+		/* Fast zero-copy UBTree batch existence probe for endpoint-set pending vertices. */
+		bool		fast_vdone = false;
+		if (!range && RelationIsUstoreFormat(owned->vertex_relation) &&
+			RelationIsUBTree(owned->vertex_index) &&
+			owned->vertex_index->rd_opcintype[0] == INT8OID)
+		{
+			int64		vkeys_stack[GGC_ENDPOINT_BATCH_MAX];
+			int64	   *vkeys = nkeys <= GGC_ENDPOINT_BATCH_MAX ? vkeys_stack :
+				(int64 *) palloc(sizeof(int64) * nkeys);
+			uint64		io_cnt = 0;
+
+			for (uint32 i = 0; i < nkeys; i++)
+				vkeys[i] = DatumGetInt64(keys[i]);
+			if (!owned->vertex_scan)
+			{
+				owned->vertex_scan = index_beginscan(owned->vertex_relation,
+					owned->vertex_index, state->startup_snapshot, 1, 0);
+				instr->vertex_scan_starts++;
+			}
+			if (UBTreeGraphBatchExists(owned->vertex_scan, vkeys, nkeys, visible, &io_cnt, NULL))
+			{
+				instr->vertex_index_only += io_cnt;
+				fast_vdone = true;
+			}
+			if (vkeys != vkeys_stack)
+				pfree(vkeys);
+		}
+		if (fast_vdone)
+		{
+			MemoryContextSwitchTo(old);
+			for (uint32 i = 0; i < nkeys; i++)
+				if (!visible[i])
+					instr->vertex_rejections++;
+		}
+		else
+		{
 		if (range)
 		{
 			GgcIntegerScanKey(&scan_keys[0], owned->vertex_index->rd_opcintype[0],
@@ -4153,6 +4431,7 @@ flush_pending_vertices(GgcFixedState *state, uint32 depth,
 		for (uint32 i = 0; i < nkeys; i++)
 			if (!visible[i])
 				instr->vertex_rejections++;
+		}
 	}
 	pos = 0;
 	for (uint32 i = 0; i < count; i++)
@@ -4336,6 +4615,57 @@ vertex_mask_word(GgcVertexMask *mask, uint64 key, bool create)
 	return &mask->pages[mask->used - 1].bits[word];
 }
 
+/* Append a vertex already proven unique by GgcVertexMask without redundant hash probing. */
+static inline void
+factor_node_masked_append(GgcFixedState *state, GgcFactorLayer *layer, int64 endpoint)
+{
+	GgcFactorNode *node;
+	Size		entrysize = MAXALIGN(factor_node_size(true));
+
+	if (unlikely(!layer->nodes))
+	{
+		node = &layer->singleton;
+		node->endpoint = endpoint;
+		node->next = NULL;
+		node->hash_next = NULL;
+		layer->nodes = 1;
+		layer->head = layer->last = node;
+		return;
+	}
+	if (unlikely(!layer->nbuckets))
+		endpoint_build_hash(state, layer);
+	if (unlikely(layer->nodes >= layer->nbuckets))
+	{
+		uint32 nbuckets = layer->nbuckets * 2;
+		if (nbuckets < layer->nbuckets)
+			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							errmsg("graph factor hash size overflow")));
+		factor_grow_buckets(state, layer, nbuckets);
+	}
+	if (unlikely(!layer->nodes_available))
+	{
+		if (!layer->context)
+			layer->context = AllocSetContextCreate(state->endpoint_context,
+				"graph endpoint frontier", ALLOCSET_SMALL_SIZES);
+		layer->node_next = (char *) MemoryContextAllocZero(layer->context,
+			mul_size(entrysize, GGC_ENDPOINT_NODES_PER_CHUNK));
+		check_endpoint_memory(state);
+		layer->nodes_available = GGC_ENDPOINT_NODES_PER_CHUNK;
+	}
+	node = (GgcFactorNode *) layer->node_next;
+	layer->node_next += entrysize;
+	layer->nodes_available--;
+	node->endpoint = endpoint;
+	{
+		uint32 bucket = factor_bucket(endpoint) & (layer->nbuckets - 1);
+		node->hash_next = layer->buckets[bucket];
+		layer->buckets[bucket] = node;
+	}
+	layer->nodes++;
+	layer->last->next = node;
+	layer->last = node;
+}
+
 static inline void
 admit_masked_key(GgcFixedState *state, GgcFactorLayer *output,
 				 GgcVertexMask *mask, int64 key)
@@ -4346,8 +4676,203 @@ admit_masked_key(GgcFixedState *state, GgcFactorLayer *output,
 	if (word && (*word & bit))
 	{
 		*word &= ~bit;
-		(void) factor_node(state, output, key);
+		factor_node_masked_append(state, output, key);
 	}
+}
+
+static GgcVertexMask *build_vertex_mask(GgcFixedState *state, uint32 depth, uint32 parents, bool *failed);
+
+typedef struct GgcEndpointBatchCtx
+{
+	GgcFixedState *state;
+	uint32		depth;
+	GgcFactorLayer *input;
+	GgcFactorLayer *output;
+	GgcVertexMask **mask_ptr;
+	bool	   *mask_failed_ptr;
+	GgcPendingVertex *pending;
+	uint32	   *pending_count;
+	uint64		edges;
+	uint64		charge_pending;
+} GgcEndpointBatchCtx;
+
+static void
+ubt_endpoint_emit(uint32 ki, int64 opp, int64 unused_v2, ItemPointer tid, void *vctx)
+{
+	GgcEndpointBatchCtx *c = (GgcEndpointBatchCtx *) vctx;
+	GgcVertexMask *mask = *c->mask_ptr;
+
+	(void) ki;
+	(void) unused_v2;
+	(void) tid;
+	c->edges++;
+	if (unlikely(++c->charge_pending >= 512))
+	{
+		factor_charge(c->state, c->charge_pending);
+		c->charge_pending = 0;
+	}
+	if (likely(mask != NULL))
+	{
+		admit_masked_key(c->state, c->output, mask, opp);
+		return;
+	}
+	if (unlikely(!*c->mask_failed_ptr && c->depth > 0 &&
+				 c->output->nodes >= 512 && !c->state->factor_handles &&
+				 IsMVCCSnapshot(c->state->startup_snapshot) &&
+				 !IsolationIsSerializable()))
+	{
+		flush_pending_vertices(c->state, c->depth, c->output, c->pending, *c->pending_count);
+		*c->pending_count = 0;
+		mask = build_vertex_mask(c->state, c->depth, Max(c->input->nodes, 2048U), c->mask_failed_ptr);
+		if (mask != NULL)
+		{
+			for (GgcFactorNode *n = c->output->head; n; n = n->next)
+			{
+				uint64 *w = vertex_mask_word(mask, (uint64) n->endpoint, false);
+				if (w)
+					*w &= ~(UINT64CONST(1) << ((uint64) n->endpoint & 63));
+			}
+			*c->mask_ptr = mask;
+			admit_masked_key(c->state, c->output, mask, opp);
+			return;
+		}
+	}
+	consume_endpoint_key(c->state, c->depth, c->output, c->pending, c->pending_count, opp, NULL);
+}
+
+static void
+ubt_endpoint_emit_slice(uint32 ki, const char *entries, uint16 nitems, uint16 entry_size,
+						int16 v1_off, int16 v2_off, void *vctx)
+{
+	GgcEndpointBatchCtx *c = (GgcEndpointBatchCtx *) vctx;
+	GgcVertexMask *mask = *c->mask_ptr;
+
+	(void) ki;
+	(void) v2_off;
+	c->edges += nitems;
+	c->charge_pending += nitems;
+	if (unlikely(c->charge_pending >= 512))
+	{
+		factor_charge(c->state, c->charge_pending);
+		c->charge_pending = 0;
+	}
+	if (likely(mask != NULL))
+	{
+		GgcFixedState *state = c->state;
+		GgcFactorLayer *output = c->output;
+		const uint16 *slots = mask->slots;
+		GgcVertexPage *pages = mask->pages;
+		const uint32 smask = lengthof(mask->slots) - 1;
+		uint64		last_tag = UINT64CONST(0xFFFFFFFFFFFFFFFF);
+		GgcVertexPage *last_page = NULL;
+
+		for (uint16 j = 0; j < nitems; j++, entries += entry_size)
+		{
+			int64		opp;
+			uint64		key;
+			uint64		tag;
+			GgcVertexPage *pg;
+
+			memcpy(&opp, entries + v1_off, sizeof(opp));
+			key = (uint64) opp;
+			tag = key >> 12;
+			if (tag == last_tag)
+			{
+				pg = last_page;
+			}
+			else
+			{
+				uint32 slot = factor_bucket(tag) & smask;
+				pg = NULL;
+				while (slots[slot])
+				{
+					GgcVertexPage *cand = &pages[slots[slot] - 1];
+					if (cand->tag == tag)
+					{
+						pg = cand;
+						break;
+					}
+					slot = (slot + 1) & smask;
+				}
+				last_tag = tag;
+				last_page = pg;
+			}
+			if (likely(pg != NULL))
+			{
+				uint64 *word = &pg->bits[(key >> 6) & 63];
+				uint64 bit = UINT64CONST(1) << (key & 63);
+				if (*word & bit)
+				{
+					*word &= ~bit;
+					factor_node_masked_append(state, output, opp);
+				}
+			}
+		}
+		return;
+	}
+	for (uint16 j = 0; j < nitems; j++, entries += entry_size)
+	{
+		int64 opp;
+		memcpy(&opp, entries + v1_off, sizeof(opp));
+		ubt_endpoint_emit(ki, opp, 0, (ItemPointer) entries, vctx);
+		/* If build_vertex_mask succeeded mid-slice, switch remaining entries to fast mask path. */
+		if (*c->mask_ptr != NULL && j + 1 < nitems)
+		{
+			c->edges -= (nitems - 1 - j);
+			c->charge_pending -= (nitems - 1 - j);
+			ubt_endpoint_emit_slice(ki, entries + entry_size, (uint16) (nitems - 1 - j),
+									entry_size, v1_off, v2_off, vctx);
+			return;
+		}
+	}
+}
+
+typedef struct GgcMaskScanCtx
+{
+	GgcVertexMask *mask;
+	uint32		limit;
+	uint32		scanned;
+	bool		failed;
+} GgcMaskScanCtx;
+
+static bool
+ubt_mask_scan_cb(const int64 *keys, uint32 nkeys, void *vctx)
+{
+	GgcMaskScanCtx *c = (GgcMaskScanCtx *) vctx;
+	GgcVertexMask *mask = c->mask;
+	uint64		last_tag = UINT64CONST(0xFFFFFFFFFFFFFFFF);
+	GgcVertexPage *last_page = NULL;
+
+	for (uint32 i = 0; i < nkeys; i++)
+	{
+		if (unlikely(++c->scanned > c->limit))
+		{
+			c->failed = true;
+			return false;
+		}
+		uint64 key = (uint64) keys[i];
+		uint64 tag = key >> 12;
+		uint64 *word;
+		if (tag == last_tag && last_page != NULL)
+		{
+			word = &last_page->bits[(key >> 6) & 63];
+		}
+		else
+		{
+			word = vertex_mask_word(mask, key, true);
+			if (unlikely(!word))
+			{
+				c->failed = true;
+				return false;
+			}
+			last_tag = tag;
+			/* Recover GgcVertexPage base from word pointer. */
+			last_page = (GgcVertexPage *) ((char *) word - offsetof(GgcVertexPage, bits) -
+										   (((key >> 6) & 63) * sizeof(uint64)));
+		}
+		*word |= UINT64CONST(1) << (key & 63);
+	}
+	return true;
 }
 
 static GgcVertexMask *
@@ -4376,6 +4901,35 @@ build_vertex_mask(GgcFixedState *state, uint32 depth, uint32 parents, bool *fail
 
 	mask = (GgcVertexMask *) factor_alloc(state, sizeof(*mask), true);
 	old = MemoryContextSwitchTo(state->context);
+	if (RelationIsUstoreFormat(owned->vertex_relation) &&
+		RelationIsUBTree(owned->vertex_index) &&
+		owned->vertex_index->rd_opcintype[0] == INT8OID)
+	{
+		if (!owned->vertex_scan)
+		{
+			owned->vertex_scan = index_beginscan(owned->vertex_relation,
+				owned->vertex_index, state->startup_snapshot, 1, 0);
+			instr->vertex_scan_starts++;
+		}
+		GgcMaskScanCtx mctx;
+		mctx.mask = mask;
+		mctx.limit = Min((uint32) GGC_MASK_SCAN_LIMIT, (uint32) (state->factor_capacity / 128));
+		mctx.scanned = 0;
+		mctx.failed = false;
+		uint64 io_cnt = 0;
+		if (UBTreeGraphScanAllInt8Keys(owned->vertex_scan, mctx.limit, ubt_mask_scan_cb, &mctx, &io_cnt))
+		{
+			MemoryContextSwitchTo(old);
+			instr->vertex_index_only += io_cnt;
+			if (mctx.failed)
+			{
+				*failed = true;
+				return NULL;
+			}
+			state->vertex_mask_scans++;
+			return mask;
+		}
+	}
 	rescan_vertex(state, depth, NULL, 0, true);
 	{
 		bool is_int8 = (owned->vertex_index->rd_opcintype[0] == INT8OID);
@@ -4623,8 +5177,10 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 				if (mask_template != NULL && mask_template_owner == vowner &&
 					input->nodes >= 1024 && state->factor_peak <= state->factor_capacity / 2)
 				{
-					mask = (GgcVertexMask *) factor_alloc(state, sizeof(*mask), false);
-					memcpy(mask, mask_template, sizeof(*mask));
+					Size used_sz = offsetof(GgcVertexMask, pages) +
+						(Size) mask_template->used * sizeof(GgcVertexPage);
+					mask = (GgcVertexMask *) factor_alloc(state, used_sz, false);
+					memcpy(mask, mask_template, used_sz);
 					state->vertex_mask_scans++;
 				}
 				else
@@ -4634,8 +5190,10 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 						depth + 1 < state->stage_count &&
 						state->factor_peak <= state->factor_capacity / 2)
 					{
-						mask_template = (GgcVertexMask *) factor_alloc(state, sizeof(*mask_template), false);
-						memcpy(mask_template, mask, sizeof(*mask_template));
+						Size used_sz = offsetof(GgcVertexMask, pages) +
+							(Size) mask->used * sizeof(GgcVertexPage);
+						mask_template = (GgcVertexMask *) factor_alloc(state, used_sz, false);
+						memcpy(mask_template, mask, used_sz);
 						mask_template_owner = vowner;
 					}
 				}
@@ -4645,7 +5203,88 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 			state->instrumentation.peak_frontier_bindings = Max(
 				state->instrumentation.peak_frontier_bindings,
 				input->nodes);
-			for (GgcFactorNode *cursor = input->head; cursor != stop;)
+
+			/*
+			 * Fast general-purpose UBTree covering batch expansion for the entire
+			 * hop frontier in one pass (adaptive sequential leaf sweep / L1 route
+			 * cache / zero-copy posting extraction). Falls back cleanly for PCR,
+			 * read-write transactions, non-int8 keys, or non-covering indexes.
+			 */
+			bool		hop_fast_done = false;
+			{
+				const GgcOwnedFixedStage *st = &state->stages[depth];
+				if (state->endpoint_pipeline && state->edge_index_only &&
+					!state->factor_handles && !state->options.batch_budget.preserve_order &&
+					!state->options.batch_options.first_row &&
+					btree_value_provider(st->provider) &&
+					st->array_index_eligible &&
+					st->cover_index[0] && st->cover_index[1] &&
+					st->cover_offset[0] >= 0 && st->cover_int8[0] &&
+					input->head != stop)
+				{
+					uint32 pcount = 0;
+					for (GgcFactorNode *n = input->head; n != stop; n = n->next)
+						pcount++;
+					if (pcount > 0)
+					{
+						GgcMeetCoverScan *mc = meet_cover_prepare_scan(state, depth);
+						if (RelationIsUstoreFormat(mc->edge_rel) && RelationIsUBTree(mc->index_rel))
+						{
+							MemoryContext old_ctx = MemoryContextSwitchTo(mc->batch_ctx);
+							int64 *pkeys = (int64 *) palloc(sizeof(int64) * pcount);
+							uint32 idx = 0;
+							bool sorted = true;
+							for (GgcFactorNode *n = input->head; n != stop; n = n->next)
+							{
+								int64 k = n->endpoint;
+								if (idx > 0 && k < pkeys[idx - 1])
+									sorted = false;
+								pkeys[idx++] = k;
+							}
+							if (!sorted)
+								graph_radix_sort_int64(pkeys, pcount);
+							MemoryContextSwitchTo(old_ctx);
+
+							GgcEndpointBatchCtx ectx;
+							ectx.state = state;
+							ectx.depth = depth;
+							ectx.input = input;
+							ectx.output = output;
+							ectx.mask_ptr = &mask;
+							ectx.mask_failed_ptr = &mask_failed;
+							ectx.pending = pending;
+							ectx.pending_count = &pending_count;
+							ectx.edges = 0;
+							ectx.charge_pending = 0;
+
+							uint64 io_cnt = 0;
+							if (UBTreeGraphBatchExpand(mc->scan, pkeys, pcount,
+									st->cover_offset[0], st->cover_int8[0], -1, false,
+									true, st->cover_index[1], ubt_endpoint_emit, &ectx,
+									&io_cnt, NULL, ubt_endpoint_emit_slice))
+							{
+								if (ectx.charge_pending > 0)
+									factor_charge(state, ectx.charge_pending);
+								GgcFixedStageInstrumentation *si = &state->stage_instrumentation[depth];
+								si->executions++;
+								si->input_bindings += pcount;
+								si->batch.parent_bindings += pcount;
+								si->batch.endpoint_requests += pcount;
+								si->batch.endpoint_batches++;
+								si->edge_array_batches++;
+								si->edge_index_only += io_cnt;
+								si->batch.candidates_received += io_cnt;
+								si->batch.restored_bindings += io_cnt;
+								state->batched_edges += io_cnt;
+								hop_fast_done = true;
+							}
+							MemoryContextReset(mc->batch_ctx);
+						}
+					}
+				}
+			}
+
+			for (GgcFactorNode *cursor = hop_fast_done ? stop : input->head; cursor != stop;)
 			{
 				GgcFactorRow row;
 
@@ -4777,6 +5416,7 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 		/* No pin/lease or borrowed heap slot is exposed to the scalar sink. */
 		finish_active_batch(state);
 		finish_direct_reader(state);
+		finish_meet_cover_scan(state);
 	}
 }
 
@@ -4797,6 +5437,7 @@ GgcFixedNextEndpoint(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 	{
 		MemoryContextSwitchTo(caller);
 		finish_direct_reader(state);
+		finish_meet_cover_scan(state);
 		if (state->active_batch)
 		{
 			GgcBatchEnd(state->active_batch);
@@ -5153,6 +5794,89 @@ GgcFixedMeetVisible(GgcFixedState *state, int64 key)
 	return vertex_visible(state, state->stage_count - 1, Int64GetDatum(key));
 }
 
+typedef struct GgcMeetFinalEmitCtx
+{
+	GgcMeetCoverScan *mc;
+	uint64		emitted;
+} GgcMeetFinalEmitCtx;
+
+static void
+ubt_meet_final_emit(uint32 ki, int64 opp, int64 unused_v2, ItemPointer tid, void *vctx)
+{
+	GgcMeetFinalEmitCtx *c = (GgcMeetFinalEmitCtx *) vctx;
+	GgcMeetCoverScan *mc = c->mc;
+	uint64		mult = mc->parents[ki].mult;
+
+	(void) unused_v2;
+	(void) tid;
+	if (unlikely((uint64)mc->out_count + mult > (uint64)mc->out_cap))
+	{
+		MemoryContext old = MemoryContextSwitchTo(mc->context);
+		uint64 need = (uint64)mc->out_count + mult;
+		uint64 newcap = mc->out_cap ? mc->out_cap : GGC_MEET_COVER_OUT_BUF;
+		while (newcap < need)
+			newcap *= 2;
+		mc->out_keys = (int64 *) repalloc(mc->out_keys, sizeof(int64) * newcap);
+		mc->out_cap = (uint32) newcap;
+		MemoryContextSwitchTo(old);
+	}
+	if (likely(mult == 1))
+	{
+		mc->out_keys[mc->out_count++] = opp;
+	}
+	else
+	{
+		for (uint64 m = 0; m < mult; m++)
+			mc->out_keys[mc->out_count++] = opp;
+	}
+	c->emitted += mult;
+}
+
+static void
+ubt_meet_final_emit_slice(uint32 ki, const char *entries, uint16 nitems, uint16 entry_size,
+						  int16 v1_off, int16 v2_off, void *vctx)
+{
+	GgcMeetFinalEmitCtx *c = (GgcMeetFinalEmitCtx *) vctx;
+	GgcMeetCoverScan *mc = c->mc;
+	uint64		mult = mc->parents[ki].mult;
+	uint64		add = mult * (uint64) nitems;
+	uint64		need = (uint64) mc->out_count + add;
+
+	(void) v2_off;
+	if (unlikely(need > mc->out_cap))
+	{
+		MemoryContext old = MemoryContextSwitchTo(mc->context);
+		uint64 newcap = mc->out_cap ? mc->out_cap : GGC_MEET_COVER_OUT_BUF;
+		while (newcap < need)
+			newcap *= 2;
+		mc->out_keys = mc->out_keys ?
+			(int64 *) repalloc(mc->out_keys, sizeof(int64) * newcap) :
+			(int64 *) palloc(sizeof(int64) * newcap);
+		mc->out_cap = (uint32) newcap;
+		MemoryContextSwitchTo(old);
+	}
+	int64 *dst = mc->out_keys + mc->out_count;
+	if (likely(mult == 1))
+	{
+		for (uint16 j = 0; j < nitems; j++, entries += entry_size)
+			memcpy(&dst[j], entries + v1_off, sizeof(int64));
+		mc->out_count += nitems;
+	}
+	else
+	{
+		uint32 pos = mc->out_count;
+		for (uint16 j = 0; j < nitems; j++, entries += entry_size)
+		{
+			int64 opp;
+			memcpy(&opp, entries + v1_off, sizeof(opp));
+			for (uint64 m = 0; m < mult; m++)
+				mc->out_keys[pos++] = opp;
+		}
+		mc->out_count = pos;
+	}
+	c->emitted += add;
+}
+
 static uint32
 fill_meet_cover_buf(GgcFixedState *state)
 {
@@ -5225,6 +5949,39 @@ fill_meet_cover_buf(GgcFixedState *state)
 				instr->input_bindings += fc;
 				instr->batch.parent_bindings += fc;
 				instr->batch.endpoint_requests += mc->parent_count;
+
+				/* Fast zero-copy UBTree batch expansion for the entire final meet frontier in one pass. */
+				if (stage->array_index_eligible && stage->cover_offset[0] >= 0 && stage->cover_int8[0] &&
+					RelationIsUstoreFormat(mc->edge_rel) && RelationIsUBTree(mc->index_rel) &&
+					mc->parent_count > 0)
+				{
+					old = MemoryContextSwitchTo(mc->batch_ctx);
+					int64 *pkeys = (int64 *) palloc(sizeof(int64) * mc->parent_count);
+					for (uint32 i = 0; i < mc->parent_count; i++)
+						pkeys[i] = mc->parents[i].key;
+					MemoryContextSwitchTo(old);
+
+					GgcMeetFinalEmitCtx fctx = { mc, 0 };
+					uint64 io_cnt = 0;
+					if (UBTreeGraphBatchExpand(mc->scan, pkeys, mc->parent_count,
+							stage->cover_offset[0], stage->cover_int8[0], -1, false,
+							true, stage->cover_index[1], ubt_meet_final_emit, &fctx,
+							&io_cnt, NULL, ubt_meet_final_emit_slice))
+					{
+						instr->batch.endpoint_batches++;
+						instr->edge_array_batches++;
+						instr->edge_index_only += io_cnt;
+						instr->batch.candidates_received += io_cnt;
+						state->batched_edges += io_cnt;
+						emitted += (uint32) fctx.emitted;
+						mc->scan_active = false;
+						MemoryContextReset(mc->batch_ctx);
+						if (mc->out_count > 0)
+							break;
+						continue;
+					}
+					MemoryContextReset(mc->batch_ctx);
+				}
 			}
 		}
 

@@ -614,6 +614,36 @@ static int ItemCompare(const void *item1, const void *item2)
 static void VerifyIndexCompare(Relation rel, BlockNumber blkno, UBTPageOpaqueInternal opaque,
     TupleDesc tupdes, BTScanInsert cmpKeys, int keysz, IndexTuple curKey, IndexTuple nextKey) 
 {
+    if (UBTreeTupleIsPosting(curKey) || UBTreeTupleIsPosting(nextKey)) {
+        for (int i = 1; i <= keysz; i++) {
+            bool n1 = false, n2 = false;
+            Datum d1 = index_getattr(curKey, i, tupdes, &n1);
+            Datum d2 = index_getattr(nextKey, i, tupdes, &n2);
+            if (n1 || n2) {
+                return;
+            }
+            int32 cmp = DatumGetInt32(FunctionCall2Coll(&cmpKeys->scankeys[i - 1].sk_func,
+                cmpKeys->scankeys[i - 1].sk_collation, d1, d2));
+            if (cmpKeys->scankeys[i - 1].sk_flags & SK_BT_DESC) {
+                cmp = -cmp;
+            }
+            if (cmp < 0) {
+                return;
+            }
+            if (cmp > 0) {
+                ereport(defence_errlevel(), (errcode(ERRCODE_DATA_CORRUPTED),
+                    errmsg("UBTREEVERIFY corrupted posting key order, rel %s, block %u.",
+                    NameStr(rel->rd_rel->relname), blkno)));
+                return;
+            }
+        }
+        if (ItemPointerCompare(UBTreeTupleGetMaxHeapTID(curKey), UBTreeTupleGetHeapTID(nextKey)) > 0) {
+            ereport(defence_errlevel(), (errcode(ERRCODE_DATA_CORRUPTED),
+                errmsg("UBTREEVERIFY corrupted posting TID order, rel %s, block %u.",
+                NameStr(rel->rd_rel->relname), blkno)));
+        }
+        return;
+    }
     /* current key must <= next key */
     if (!_bt_index_tuple_compare(tupdes, cmpKeys->scankeys, keysz, curKey, nextKey)) {
         Datum values[INDEX_MAX_KEYS];

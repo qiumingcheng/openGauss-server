@@ -154,15 +154,20 @@ OffsetNumber UBTreeFindsplitloc(Relation rel, Buffer buf, OffsetNumber newitemof
 
         /*
          * Will the new item go to left or right of split?
+         * Never allow an empty left page (offnum == P_FIRSTDATAKEY && !newitemonleft).
          */
         if (offnum > newitemoff) {
             UBTreeChecksplitloc(&state, offnum, true, olddataitemstoleft, itemsz);
         } else if (offnum < newitemoff) {
-            UBTreeChecksplitloc(&state, offnum, false, olddataitemstoleft, itemsz);
+            if (offnum > P_FIRSTDATAKEY(opaque)) {
+                UBTreeChecksplitloc(&state, offnum, false, olddataitemstoleft, itemsz);
+            }
         } else {
             /* need to try it both ways! */
             UBTreeChecksplitloc(&state, offnum, true, olddataitemstoleft, itemsz);
-            UBTreeChecksplitloc(&state, offnum, false, olddataitemstoleft, itemsz);
+            if (offnum > P_FIRSTDATAKEY(opaque)) {
+                UBTreeChecksplitloc(&state, offnum, false, olddataitemstoleft, itemsz);
+            }
         }
 
         /* Abort scan once we find a good-enough choice */

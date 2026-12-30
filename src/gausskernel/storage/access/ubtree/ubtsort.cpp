@@ -154,7 +154,7 @@ static Page UBTreeBlNewPage(Relation rel, uint32 level)
     opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
     opaque->btpo_prev = opaque->btpo_next = P_NONE;
     opaque->btpo.level = level;
-    opaque->btpo_flags = (level > 0) ? 0 : BTP_LEAF;
+    opaque->btpo_flags = (level > 0) ? 0 : (BTP_LEAF | UBTP_ALL_FROZEN);
     opaque->btpo_cycleid = 0;
 
     /* Make the P_HIKEY line pointer appear allocated */
@@ -407,6 +407,7 @@ static void UBTreeSortAddTuple(Page page, Size itemsize, IndexTuple itup,
 
             ItemId iid = PageGetItemId(page, itup_off);
             ItemIdSetNormal(iid, ((PageHeader)page)->pd_upper, storageSize);
+            IndexItemIdSetFrozen(iid);
         }
 
         opaque->activeTupleCount++;
@@ -462,6 +463,10 @@ void UBTreeBuildAdd(BTWriteState *wstate, BTPageState *state, IndexTuple itup, b
     bool isPivot = UBTreeTupleIsPivot(itup);
 
     UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(npage);
+
+    if (isleaf && hasxid) {
+        opaque->btpo_flags &= ~UBTP_ALL_FROZEN;
+    }
 
     if (!isPivot) {
         /* normal index tuple, need reserve space for xmin and xmax */
@@ -532,6 +537,12 @@ void UBTreeBuildAdd(BTWriteState *wstate, BTPageState *state, IndexTuple itup, b
         ii = PageGetItemId(opage, last_off);
         oitup = (IndexTuple)PageGetItem(opage, ii);
         UBTreeSortAddTuple(npage, ItemIdGetLength(ii), oitup, P_FIRSTKEY, false, false);
+        if (isleaf && IndexItemIdIsFrozen(ii)) {
+            IndexItemIdSetFrozen(PageGetItemId(npage, P_FIRSTKEY));
+        }
+        if (isleaf && !P_ALL_FROZEN((UBTPageOpaqueInternal)PageGetSpecialPointer(opage))) {
+            ((UBTPageOpaqueInternal)PageGetSpecialPointer(npage))->btpo_flags &= ~UBTP_ALL_FROZEN;
+        }
 
         /*
          * Move 'last' into the high key position on opage
@@ -661,7 +672,12 @@ void UBTreeBuildAdd(BTWriteState *wstate, BTPageState *state, IndexTuple itup, b
      */
     if (last_off == OffsetNumberNext(P_HIKEY)) {
         Assert(state->btps_minkey == NULL);
-        state->btps_minkey = CopyIndexTuple(itup);
+        if (UBTreeTupleIsPosting(itup)) {
+            state->btps_minkey = (IndexTuple)palloc0(sizeof(IndexTupleData));
+            state->btps_minkey->t_info = sizeof(IndexTupleData);
+        } else {
+            state->btps_minkey = CopyIndexTuple(itup);
+        }
         /* _bt_sortaddtup() will perform full truncation later */
         UBTreeTupleSetNAtts(state->btps_minkey, 0, false);
     }
@@ -786,12 +802,90 @@ static void UBTreeLoad(BTWriteState *wstate, BTSpool *btspool, BTSpool *btspool2
         }
     } else {
         /* merge is unnecessary */
-        while ((itup = tuplesort_getindextuple(btspool->sortstate, true)) != NULL) {
-            /* When we see first tuple, create first index page */
-            if (state == NULL)
-                state = UBTreePageState(wstate, 0);
+        UBTreePostingLayout layout;
+        bool use_posting = UBTreeGetPostingLayout(wstate->index, &layout);
+        if (use_posting) {
+            char *run_base_buf = (char *)palloc0(layout.normal_itupsz + TXNINFOSIZE + 16);
+            char *run_posting_buf = (char *)palloc0(UBT_MAX_POSTING_SIZE + TXNINFOSIZE + 32);
+            uint16 run_count = 0;
+            ItemPointerData prev_tid;
+            ItemPointerSetInvalid(&prev_tid);
 
-            UBTreeBuildAdd(wstate, state, itup, false);
+            auto flush_posting_run = [&]() {
+                if (run_count == 0) {
+                    return;
+                }
+                if (state == NULL) {
+                    state = UBTreePageState(wstate, 0);
+                }
+                if (run_count == 1) {
+                    IndexTuple single = (IndexTuple)run_base_buf;
+                    IndexTupleSetSize(single, layout.normal_itupsz);
+                    UBTreeBuildAdd(wstate, state, single, false);
+                } else {
+                    IndexTuple ptup = (IndexTuple)run_posting_buf;
+                    Size ptup_sz = MAXALIGN(layout.posting_off + (Size)run_count * layout.entry_size);
+                    ptup->t_info = (unsigned short)ptup_sz;
+                    UBTreeTupleSetPosting(ptup, run_count, layout.posting_off, layout.entry_size);
+                    UBTreeBuildAdd(wstate, state, ptup, false);
+                }
+                run_count = 0;
+            };
+
+            while ((itup = tuplesort_getindextuple(btspool->sortstate, true)) != NULL) {
+                if (IndexTupleHasNulls(itup) || IndexTupleSize(itup) != layout.normal_itupsz) {
+                    flush_posting_run();
+                    if (state == NULL) {
+                        state = UBTreePageState(wstate, 0);
+                    }
+                    UBTreeBuildAdd(wstate, state, itup, false);
+                    continue;
+                }
+
+                if (run_count > 0 &&
+                    run_count < layout.max_items &&
+                    memcmp((char *)itup + MAXALIGN(sizeof(IndexTupleData)),
+                           run_base_buf + MAXALIGN(sizeof(IndexTupleData)),
+                           layout.key_data_len) == 0 &&
+                    ItemPointerCompare(&prev_tid, &itup->t_tid) < 0) {
+                    char *dst = run_posting_buf + layout.posting_off + (Size)run_count * layout.entry_size;
+                    memcpy(dst, &itup->t_tid, sizeof(ItemPointerData));
+                    if (layout.payload_len > 0) {
+                        memcpy(dst + sizeof(ItemPointerData),
+                               (char *)itup + MAXALIGN(sizeof(IndexTupleData)) + layout.include_data_off,
+                               layout.payload_len);
+                    }
+                    prev_tid = itup->t_tid;
+                    run_count++;
+                } else {
+                    flush_posting_run();
+                    memcpy(run_base_buf, itup, layout.normal_itupsz);
+                    memset(run_posting_buf, 0, layout.posting_off);
+                    memcpy(run_posting_buf + MAXALIGN(sizeof(IndexTupleData)),
+                           (char *)itup + MAXALIGN(sizeof(IndexTupleData)),
+                           layout.include_data_off);
+                    char *dst = run_posting_buf + layout.posting_off;
+                    memcpy(dst, &itup->t_tid, sizeof(ItemPointerData));
+                    if (layout.payload_len > 0) {
+                        memcpy(dst + sizeof(ItemPointerData),
+                               (char *)itup + MAXALIGN(sizeof(IndexTupleData)) + layout.include_data_off,
+                               layout.payload_len);
+                    }
+                    prev_tid = itup->t_tid;
+                    run_count = 1;
+                }
+            }
+            flush_posting_run();
+            pfree(run_base_buf);
+            pfree(run_posting_buf);
+        } else {
+            while ((itup = tuplesort_getindextuple(btspool->sortstate, true)) != NULL) {
+                /* When we see first tuple, create first index page */
+                if (state == NULL)
+                    state = UBTreePageState(wstate, 0);
+
+                UBTreeBuildAdd(wstate, state, itup, false);
+            }
         }
     }
 

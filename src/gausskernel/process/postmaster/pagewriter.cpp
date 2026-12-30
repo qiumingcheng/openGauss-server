@@ -572,10 +572,14 @@ static uint32 ckpt_get_expected_flush_num()
 
     if (expected_flush_num > DW_DIRTY_PAGE_MAX_FOR_NOHBK) {
         flush_num = calculate_pagewriter_flush_num();
+    } else if (!FULL_CKPT) {
+        flush_num = calculate_pagewriter_flush_num();
     }
 
-    if (flush_num < DW_DIRTY_PAGE_MAX_FOR_NOHBK) {
+    if (FULL_CKPT && flush_num < DW_DIRTY_PAGE_MAX_FOR_NOHBK) {
         flush_num = DW_DIRTY_PAGE_MAX_FOR_NOHBK;
+    } else if (flush_num < 64) {
+        flush_num = 64;
     }
 
     return (uint32)Min(expected_flush_num, flush_num);
@@ -922,8 +926,9 @@ static void calculate_max_flush_num()
         cur_lsn = GetXLogInsertRecPtr();
     }
 
-    lsn_percent = (double)(cur_lsn - min_lsn) /
-            ((double)u_sess->attr.attr_storage.max_redo_log_size * BYTE_PER_KB);
+    double redo_budget = MAX((double)u_sess->attr.attr_storage.max_redo_log_size * BYTE_PER_KB,
+                             (double)u_sess->attr.attr_storage.CheckPointSegments * XLogSegSize);
+    lsn_percent = (double)(cur_lsn - min_lsn) / redo_budget;
 
     rate_lsn = 1 - HIGH_WATER / (lsn_percent + HIGH_WATER);
 
@@ -1034,8 +1039,9 @@ static uint32 calculate_pagewriter_flush_num()
         num_for_lsn_max = max_io * 2;
     }
 
-     lsn_target_percent = (double)(cur_lsn - min_lsn) /
-            ((double)u_sess->attr.attr_storage.max_redo_log_size * BYTE_PER_KB);
+    lsn_target_percent = (double)(cur_lsn - min_lsn) /
+            MAX((double)u_sess->attr.attr_storage.max_redo_log_size * BYTE_PER_KB,
+                (double)u_sess->attr.attr_storage.CheckPointSegments * XLogSegSize);
     /*
      * If the xlog generation speed is slower than dirty queue rec lsn update speed and not many dirty pages,
      * no need to scan too many dirty page, because the dirty page rec lsn is same.
@@ -1061,6 +1067,31 @@ static uint32 calculate_pagewriter_flush_num()
     prev_lsn_num = num_for_lsn;
 
     flush_num = (avg_flush_num + num_for_dirty + num_for_lsn) / 3;
+
+    /*
+     * Smooth NVMe-friendly adaptive background pacing:
+     * Keep incremental DW flushes modest and steady as buffer pressure rises so
+     * dirty pages never pile up to 100% (avoiding backend eviction stalls) while
+     * never bursting 4MB O_DIRECT|O_SYNC DW storms that starve WAL fdatasyncs.
+     */
+    if (!FULL_CKPT && !RecoveryInProgress()) {
+        float pressure = MAX(dirty_percent, (float)lsn_target_percent);
+        if (pressure < 0.80f) {
+            /* Single 64-page (512KB) DW batch per 500ms: zero multi-thread DW lock contention */
+            uint32 cap = 64;
+            if (flush_num > cap) {
+                flush_num = cap;
+            }
+            return flush_num;
+        } else if (pressure < 0.95f) {
+            float scale = (pressure - 0.80f) / 0.15f;
+            uint32 cap = 64 + (uint32)(scale * 576.0f); /* 64..640 pages */
+            if (flush_num > cap) {
+                flush_num = cap;
+            }
+            return flush_num;
+        }
+    }
 
 DEFAULT:
 
@@ -1360,6 +1391,9 @@ static bool apply_batch_flush_pages(PageWriterProc* pgwr)
     int need_flush_num;
     bool is_new_relfilenode = pgwr->thrd_dw_cxt.is_new_relfilenode;
     int dw_batch_page_max = GET_DW_DIRTY_PAGE_MAX(is_new_relfilenode);
+    if (!FULL_CKPT && dw_batch_page_max > 64) {
+        dw_batch_page_max = 64; /* 512KB DW batches (~3ms) avoid NVMe queue stalls */
+    }
     uint32 total_flush_pages = g_instance.ckpt_cxt_ctl->CkptBufferIdsFlushPages;
     start_loc = pg_atomic_fetch_add_u32(&g_instance.ckpt_cxt_ctl->CkptBufferIdsTail, dw_batch_page_max);
 
@@ -2210,6 +2244,9 @@ static void incre_ckpt_pgwr_flush_dirty_queue(WritebackContext *wb_context)
     uint32 start_loc = pgwr->start_loc;
     int need_flush_num = pgwr->need_flush_num;
     int dw_batch_page_max = GET_DW_DIRTY_PAGE_MAX(is_new_relfilenode);
+    if (!FULL_CKPT && dw_batch_page_max > 64) {
+        dw_batch_page_max = 64; /* 512KB DW batches (~3ms) avoid NVMe queue stalls */
+    }
     int runs = (need_flush_num + dw_batch_page_max - 1) / dw_batch_page_max;
     int num_actual_flush = 0;
     CkptSortItem *dirty_buf_list = g_instance.ckpt_cxt_ctl->CkptBufferIds + start_loc;
@@ -2249,6 +2286,9 @@ static void incre_ckpt_pgwr_flush_dirty_list(WritebackContext *wb_context, uint3
     PageWriterProc *pgwr = &g_instance.ckpt_cxt_ctl->pgwr_procs.writer_proc[thread_id];
     CkptSortItem *dirty_buf_list = pgwr->dirty_buf_list;
     int dw_batch_page_max = GET_DW_DIRTY_PAGE_MAX(is_new_relfilenode);
+    if (!FULL_CKPT && dw_batch_page_max > 64) {
+        dw_batch_page_max = 64; /* 512KB DW batches (~3ms) avoid NVMe queue stalls */
+    }
     int runs = (need_flush_num + dw_batch_page_max - 1) / dw_batch_page_max;
     int num_actual_flush = 0;
     int buf_id;
@@ -2394,14 +2434,20 @@ static uint32 get_list_flush_num(CandListType type)
         }
     }
 
-    if (cur_candidate_num >= high_water_mark) {
-        flush_num = min_io;  /* only flush one batch dirty page */
-    } else if (cur_candidate_num >= total_target) {
-        flush_num = min_io + (float)(high_water_mark - cur_candidate_num) /
-            (float)(high_water_mark - total_target) * (max_io - min_io);
+    uint32 mid_water_mark = MAX(1u, buffer_num / 5);  /* 20% clean candidates */
+    uint32 low_water_mark = MAX(1u, buffer_num / 10); /* 10% clean candidates floor */
+    if (cur_candidate_num >= mid_water_mark) {
+        flush_num = 0;  /* >=20% clean candidates; no eviction flush needed */
+    } else if (cur_candidate_num >= low_water_mark) {
+        /* 10%-20% clean candidates: small single-batch per subthread (<=64 pages) */
+        float ratio = (float)(mid_water_mark - cur_candidate_num) /
+                      (float)MAX(1u, mid_water_mark - low_water_mark);
+        flush_num = (uint32)(ratio * 64.0f);
     } else {
-        /* every time flush max_io dirty pages */
-        flush_num = max_io;
+        /* <10% clean candidates: real eviction pressure -> ramp smoothly to max_io */
+        float deficit = (float)(low_water_mark - cur_candidate_num) / (float)low_water_mark;
+        uint32 soft_max = (deficit < 0.70f) ? MIN(max_io, 512u) : max_io;
+        flush_num = 64 + (uint32)(deficit * (float)(soft_max > 64 ? soft_max - 64 : 0));
     }
 
     ereport(DEBUG1, (errmodule(MOD_INCRE_BG),

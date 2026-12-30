@@ -100,4 +100,6 @@ IndexFusion::IndexFusion(ParamListInfo params, PlannedStmt* planstmt, bool skip_
     m_partIndex = NULL;
     m_keyInit = false;
     m_skipjunk = skip_junk;
+    m_filterInit = false;
+    m_filterNum = 0;
 }

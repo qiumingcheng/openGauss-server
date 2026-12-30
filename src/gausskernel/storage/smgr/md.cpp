@@ -749,6 +749,15 @@ void mdextend(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
                             errhint("Check free disk space.")));
             }
         }
+        /*
+         * Kick off non-blocking kernel writeback every 512KB (64 blocks) of
+         * relation extension so delayed-allocation ext4 extents drain smoothly
+         * instead of piling up in OS dirty cache and stalling commits 30s later.
+         */
+        if (!skipFsync && !SmgrIsTemp(reln) &&
+            ((blocknum % ((BlockNumber)RELSEG_SIZE)) & 63) == 63) {
+            FileWriteback(v->mdfd_vfd, seekpos - (off_t)(63 * BLCKSZ), (off_t)(64 * BLCKSZ));
+        }
     }
     if (!skipFsync && !SmgrIsTemp(reln)) {
         register_dirty_segment(reln, forknum, v);

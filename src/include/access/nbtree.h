@@ -186,6 +186,7 @@ typedef BTVacuumPostingData *BTVacuumPosting;
 #define BTP_INCOMPLETE_SPLIT (1 << 7)	/* right sibling's downlink is missing */
 #define BTP_VACUUM_DELETING (1 << 8)    /* vacuum worker is deleting this page */
 #define BTP_PARALLEL_SCAN_END (1 << 9)
+#define UBTP_ALL_FROZEN (1 << 10) /* all leaf tuples frozen & live (xmax invalid) */
 
 /*
  * The max allowed value of a cycle ID is a bit less than 64K.	This is
@@ -1012,6 +1013,37 @@ typedef struct BTGraphRoutes {
     BTGraphRoute routes[BT_GRAPH_ROUTE_KEYS];
 } BTGraphRoutes;
 
+/* Optional persistent session-scoped Level-1 internal route cache for int8 UBTree probes. */
+#define BT_GRAPH_L1_MAX_ENTRIES 512
+#define BT_GRAPH_L1_DIR_MAX_PAGES 128
+typedef struct BTGraphL1Page {
+    BlockNumber blkno;
+    bool has_hikey;
+    int64 min_key;
+    int64 hikey;
+    int count;
+    int64 keys[BT_GRAPH_L1_MAX_ENTRIES];
+    BlockNumber children[BT_GRAPH_L1_MAX_ENTRIES];
+} BTGraphL1Page;
+
+#define UBT_MAX_IDX_FILTER_KEYS 8
+
+typedef struct UBTreeIdxFilterKey {
+    AttrNumber attno;   /* 1-based attribute number in index TupleDesc */
+    Oid typid;          /* INT8OID, INT4OID, INT2OID, OIDOID, BOOLOID */
+    uint16 data_off;    /* precomputed byte offset in non-null IndexTuple data */
+    bool is_null;       /* if true, equality against non-null is always false */
+    Datum value;        /* target Datum value */
+} UBTreeIdxFilterKey;
+
+typedef struct BTGraphL1Cache {
+    RelFileNode rnode;
+    uint32 npages;
+    uint32 last_hit_idx;
+    uint32 evict_cursor;
+    BTGraphL1Page *pages[BT_GRAPH_L1_DIR_MAX_PAGES];
+} BTGraphL1Cache;
+
 typedef struct BTScanOpaqueData {
     /* these fields are set by _bt_preprocess_keys(): */
     bool qual_ok;     /* false if qual can never be satisfied */
@@ -1084,6 +1116,10 @@ typedef struct BTScanOpaqueData {
     BTGraphRoutes* graph_routes;
     bool graph_route_enabled;
     bool graph_int8_enabled;
+    BTGraphL1Cache* graph_l1_cache;
+    uint32 currTuplesSize;
+    UBTreeIdxFilterKey idx_filter_buf[UBT_MAX_IDX_FILTER_KEYS];
+    int idx_nfilter_keys;
 } BTScanOpaqueData;
 
 typedef BTScanOpaqueData* BTScanOpaque;

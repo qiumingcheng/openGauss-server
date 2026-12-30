@@ -1041,6 +1041,12 @@ extern void UBTree2XlogRecycleQueueEndpointOperatorLeftPage(RedoBufferInfo* buff
 extern void UBTree2XlogRecycleQueueEndpointOperatorRightPage(RedoBufferInfo* buffer, void* recorddata);
 extern void UBTree2XlogRecycleQueueModifyOperatorPage(RedoBufferInfo* buffer, void* recorddata);
 extern void UBTree2XlogFreezeOperatorPage(RedoBufferInfo* buffer, void* recorddata);
+extern void UBTree2XlogPostingReplaceOperatorPage(RedoBufferInfo* buffer, void* recorddata, void* blkdata,
+    Size blkdatalen);
+extern void UBTree2XlogPostingDeleteOperatorPage(RedoBufferInfo* buffer, void* recorddata);
+extern void UBTree2XlogPostingSplitOperatorPage(RedoBufferInfo* buffer, void* recorddata);
+extern void UBTree2XlogMultiInsertOperatorPage(RedoBufferInfo* buffer, void* recorddata, void* blkdata,
+    Size blkdatalen);
 
 extern void UBTreeRestoreMetaOperatorPage(RedoBufferInfo* metabuf, void* recorddata, Size datalen);
 extern void UBTreeXlogInsertOperatorPage(RedoBufferInfo* buffer, void* recorddata, void* data, Size datalen);

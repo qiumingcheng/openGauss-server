@@ -1722,6 +1722,51 @@ bool UBTreePCRReadPage(IndexScanDesc scan, ScanDirection dir, BTScanInsert inske
         ((snapshot->satisfies == SNAPSHOT_MVCC || snapshot->satisfies == SNAPSHOT_VERSION_MVCC)
         && TransactionIdFollowsOrEquals(opaque->last_delete_xid, snapshot->xmin));
 
+    /*
+     * Fast page-level visibility check for PCR MVCC scans: when last_commit_xid
+     * and last_delete_xid are strictly older than globalRecycleXid (or both
+     * globalFrozenXid and snapshot->xmin) and every TD slot is either frozen or
+     * committed strictly before this snapshot's CSN/recycle horizon, every
+     * non-deleted tuple on the page is guaranteed visible without CRPage build.
+     */
+    bool pcrPageAllVisible = false;
+    if (!mustUsePCRScanMode && snapshot->satisfies == SNAPSHOT_MVCC) {
+        TransactionId globalRecycleXid = pg_atomic_read_u64(&g_instance.undo_cxt.globalRecycleXid);
+        TransactionId globalFrozenXid = pg_atomic_read_u64(&g_instance.undo_cxt.globalFrozenXid);
+        bool xidBoundsSafe =
+            (!TransactionIdIsValid(opaque->last_commit_xid) ||
+             TransactionIdPrecedes(opaque->last_commit_xid, globalRecycleXid) ||
+             (TransactionIdPrecedes(opaque->last_commit_xid, globalFrozenXid) &&
+              TransactionIdPrecedes(opaque->last_commit_xid, snapshot->xmin))) &&
+            (!TransactionIdIsValid(opaque->last_delete_xid) ||
+             TransactionIdPrecedes(opaque->last_delete_xid, globalRecycleXid) ||
+             (TransactionIdPrecedes(opaque->last_delete_xid, globalFrozenXid) &&
+              TransactionIdPrecedes(opaque->last_delete_xid, snapshot->xmin)));
+        if (xidBoundsSafe) {
+            bool allSafe = true;
+            for (uint8 tdid = 1; tdid <= opaque->td_count; tdid++) {
+                UBTreeTD td = UBTreePCRGetTD(page, tdid);
+                if (UBTreePCRTDIsFrozen(td)) {
+                    continue;
+                }
+                if (TransactionIdIsValid(td->xactid) &&
+                    !TransactionIdIsCurrentTransactionId(td->xactid) &&
+                    UBTreePCRTDIsCommited(td) &&
+                    (TransactionIdPrecedes(td->xactid, globalRecycleXid) ||
+                     (TransactionIdPrecedes(td->xactid, globalFrozenXid) &&
+                      TransactionIdPrecedes(td->xactid, snapshot->xmin)) ||
+                     (UBTreePCRTDHasCsn(td) &&
+                      COMMITSEQNO_IS_COMMITTED(td->combine.csn) &&
+                      td->combine.csn < snapshot->snapshotcsn))) {
+                    continue;
+                }
+                allSafe = false;
+                break;
+            }
+            pcrPageAllVisible = allSafe;
+        }
+    }
+
     Page localPage = NULL;
     uint32 checkNum = 0;
     OffsetNumber offnum = 0;
@@ -1862,7 +1907,7 @@ choose_scan_mode:
                     itemIndex++;
                 } else {
                     checkVisibleOffs[checkNum++] = offnum;
-                    if (checkNum >= SCAN_MODE_SWITCH_THRESHOLD && canUsePCRScanMode) {
+                    if (!pcrPageAllVisible && checkNum >= SCAN_MODE_SWITCH_THRESHOLD && canUsePCRScanMode) {
                         mustUsePCRScanMode = true;
                         offnum = originOffnum;
                         ereport(DEBUG5, (errmsg("pcr readpage switch scan mode, relfilenode:%u, blkno:%u, snapshot:%u",
@@ -1903,7 +1948,7 @@ choose_scan_mode:
                     UBTreePCRSaveItem(scan, itemIndex, page, offnum, itup, partOid);
                 } else {
                     checkVisibleOffs[checkNum++] = offnum;
-                    if (checkNum >= SCAN_MODE_SWITCH_THRESHOLD && canUsePCRScanMode) {
+                    if (!pcrPageAllVisible && checkNum >= SCAN_MODE_SWITCH_THRESHOLD && canUsePCRScanMode) {
                         mustUsePCRScanMode = true;
                         offnum = originOffnum;
                         ereport(DEBUG5, (errmsg("pcr readpage switch scan mode, relfilenode:%u, blkno:%u, snapshot:%u",
@@ -1934,7 +1979,10 @@ choose_scan_mode:
             int itemIndex = 0;
             for (uint32 i = 0; i < checkNum; i++) {
                 offnum = checkVisibleOffs[i];
-                if (IndexTupleSatisfiesVisibility(scan, page, offnum)) {
+                bool vis = pcrPageAllVisible
+                    ? !IsUBTreePCRItemDeleted(UBTreePCRGetRowPtr(page, offnum))
+                    : IndexTupleSatisfiesVisibility(scan, page, offnum);
+                if (vis) {
                     IndexTuple itup = UBTreePCRGetIndexTuple(page, offnum);
                     isnull = false;
                     partOid = scan->xs_want_ext_oid
@@ -1951,7 +1999,10 @@ choose_scan_mode:
             int itemIndex = MaxIndexTuplesPerPage;
             for (uint32 i = 0; i < checkNum; i++) {
                 offnum = checkVisibleOffs[i];
-                if (IndexTupleSatisfiesVisibility(scan, page, offnum)) {
+                bool vis = pcrPageAllVisible
+                    ? !IsUBTreePCRItemDeleted(UBTreePCRGetRowPtr(page, offnum))
+                    : IndexTupleSatisfiesVisibility(scan, page, offnum);
+                if (vis) {
                     IndexTuple itup = UBTreePCRGetIndexTuple(page, offnum);
                     isnull = false;
                     partOid = scan->xs_want_ext_oid

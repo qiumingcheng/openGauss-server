@@ -40,6 +40,10 @@
 #include "knl/knl_variable.h"
 #include "access/xact.h"
 #include "access/tableam.h"
+#include "access/ubtree.h"
+#include "access/ubtreepcr.h"
+#include "access/ustore/knl_uheap.h"
+#include "access/ustore/knl_utuple.h"
 #include "catalog/heap.h"
 #include "catalog/pg_attrdef.h"
 #include "catalog/pg_namespace.h"
@@ -3570,6 +3574,175 @@ static void ModifyTableFetchPlanSlot(TupleTableSlot*& planSlot, ProjectionInfo**
  *		if needed.
  * ----------------------------------------------------------------
  */
+static bool ExecCanUseUstoreBatchInsert(ModifyTableState *node, PlanState *subPlanState,
+    ResultRelInfo *result_rel_info, EState *estate, int resultRelationNum, bool use_heap_multi_insert)
+{
+    if (node->operation != CMD_INSERT || node->isReplace ||
+        (node->mt_upsert != NULL && node->mt_upsert->us_action != UPSERT_NONE) ||
+        node->isinherit || resultRelationNum != 1 || node->mt_nplans != 1 ||
+        node->mt_ProjInfos != NULL || use_heap_multi_insert || node->errorRel != NULL) {
+        return false;
+    }
+    if (estate->deleteLimitCount != 0 || estate->withLimitCount ||
+        (estate->es_plannedstmt != NULL && estate->es_plannedstmt->hasIgnore)) {
+        return false;
+    }
+    if (!IsA(subPlanState, ValuesScanState) ||
+        list_length(((ValuesScan *)subPlanState->plan)->values_lists) < 2) {
+        return false;
+    }
+    if (result_rel_info->ri_projectReturning != NULL || result_rel_info->ri_WithCheckOptions != NIL ||
+        result_rel_info->ri_junkFilter != NULL) {
+        return false;
+    }
+    Relation rel = result_rel_info->ri_RelationDesc;
+    if (rel == NULL || !RelationIsUstoreFormat(rel) || rel->rd_rel->relkind != RELKIND_RELATION ||
+        RELATION_IS_PARTITIONED(rel) || RELATION_OWN_BUCKET(rel) ||
+        rel->rd_isblockchain || rel->rd_rel->relhastriggers || rel->rd_mlogoid != InvalidOid ||
+        RelationIsForeignTable(rel) || RelationIsStream(rel) ||
+        RelationInRedistribute(rel) || rel->rd_rel->relhasoids) {
+        return false;
+    }
+    if (rel->rd_att->constr != NULL &&
+        (rel->rd_att->constr->has_generated_stored || rel->rd_att->constr->num_check > 0 ||
+         rel->rd_att->constr->has_disable_constr || rel->rd_att->constr->cons_autoinc != NULL)) {
+        return false;
+    }
+    if (CheckPluginReplaceNull()) {
+        return false;
+    }
+    for (int i = 0; i < result_rel_info->ri_NumIndices; i++) {
+        Relation idxRel = result_rel_info->ri_IndexRelationDescs[i];
+        IndexInfo *idxInfo = result_rel_info->ri_IndexRelationInfo[i];
+        if (!IndexIsReady(idxRel->rd_index) ||
+            idxInfo->ii_Expressions != NIL || idxInfo->ii_Predicate != NIL ||
+            idxInfo->ii_ExclusionOps != NULL || RelationIsGlobalIndex(idxRel) ||
+            idxRel->rd_index->indisunique || idxRel->rd_index->indisprimary) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ExecUstoreBatchInsert(ModifyTableState *node, PlanState *subPlanState,
+    ResultRelInfo *result_rel_info, EState *estate, int hi_options)
+{
+    const int BATCH_CAP = 128;
+    Relation rel = result_rel_info->ri_RelationDesc;
+    TupleDesc tupdesc = RelationGetDescr(rel);
+    int natts = tupdesc->natts;
+    bool has_not_null = (rel->rd_att->constr != NULL && rel->rd_att->constr->has_not_null);
+    bool all_byval = true;
+    for (int a = 0; a < natts; a++) {
+        if (!TupleDescAttr(tupdesc, a)->attbyval) {
+            all_byval = false;
+            break;
+        }
+    }
+    int num_indices = result_rel_info->ri_NumIndices;
+    BulkInsertState bistate = GetBulkInsertState();
+
+    UHeapTuple utuples[BATCH_CAP];
+    Datum *batch_vals = (Datum *)palloc(sizeof(Datum) * (Size)BATCH_CAP * (Size)natts);
+    bool *batch_nulls = (bool *)palloc(sizeof(bool) * (Size)BATCH_CAP * (Size)natts);
+    IndexTuple itups[BATCH_CAP];
+    Datum idx_vals[INDEX_MAX_KEYS];
+    bool idx_nulls[INDEX_MAX_KEYS];
+
+    for (;;) {
+        int nbatch = 0;
+        ResetPerTupleExprContext(estate);
+        while (nbatch < BATCH_CAP) {
+            t_thrd.xact_cxt.ActiveLobRelid = rel->rd_id;
+            TupleTableSlot *slot = ExecProcNode(subPlanState);
+            t_thrd.xact_cxt.ActiveLobRelid = InvalidOid;
+            if (TupIsNull(slot)) {
+                break;
+            }
+            if (has_not_null) {
+                (void)ExecConstraints(result_rel_info, slot, estate, true);
+            }
+            tableam_tslot_getallattrs(slot);
+            Datum *rv = batch_vals + (Size)nbatch * (Size)natts;
+            bool *rn = batch_nulls + (Size)nbatch * (Size)natts;
+            memcpy(rv, slot->tts_values, sizeof(Datum) * (Size)natts);
+            memcpy(rn, slot->tts_isnull, sizeof(bool) * (Size)natts);
+            utuples[nbatch] = UHeapFormTuple(tupdesc, rv, rn);
+            nbatch++;
+        }
+
+        if (nbatch == 0) {
+            break;
+        }
+
+        UHeapMultiInsert(rel, utuples, nbatch, estate->es_output_cid, hi_options, bistate);
+
+        if (!all_byval && num_indices > 0) {
+            for (int r = 0; r < nbatch; r++) {
+                Datum *rv = batch_vals + (Size)r * (Size)natts;
+                bool *rn = batch_nulls + (Size)r * (Size)natts;
+                UHeapDeformTuple(utuples[r], tupdesc, rv, rn);
+            }
+        }
+
+        for (int k = 0; k < num_indices; k++) {
+            Relation idxRel = result_rel_info->ri_IndexRelationDescs[k];
+            IndexInfo *idxInfo = result_rel_info->ri_IndexRelationInfo[k];
+            int indnatts = idxInfo->ii_NumIndexAttrs;
+            bool can_ubt_batch = (RelationIsUBTree(idxRel) && !UBTreeIndexIsPCRType(idxRel) &&
+                                  !idxRel->rd_index->indisunique);
+            if (can_ubt_batch) {
+                TupleDesc idxDesc = RelationGetDescr(idxRel);
+                for (int r = 0; r < nbatch; r++) {
+                    Datum *rv = batch_vals + (Size)r * (Size)natts;
+                    bool *rn = batch_nulls + (Size)r * (Size)natts;
+                    for (int a = 0; a < indnatts; a++) {
+                        AttrNumber attno = idxInfo->ii_KeyAttrNumbers[a];
+                        idx_vals[a] = rv[attno - 1];
+                        idx_nulls[a] = rn[attno - 1];
+                    }
+                    IndexTuple itup = index_form_tuple(idxDesc, idx_vals, idx_nulls, true, false);
+                    itup->t_tid = utuples[r]->ctid;
+                    Size newsize = IndexTupleSize(itup) + sizeof(ShortTransactionId) * 2;
+                    IndexTupleSetSize(itup, newsize);
+                    itups[r] = itup;
+                }
+                UBTreeBatchInsert(idxRel, rel, itups, nbatch);
+                for (int r = 0; r < nbatch; r++) {
+                    pfree(itups[r]);
+                }
+            } else {
+                for (int r = 0; r < nbatch; r++) {
+                    Datum *rv = batch_vals + (Size)r * (Size)natts;
+                    bool *rn = batch_nulls + (Size)r * (Size)natts;
+                    for (int a = 0; a < indnatts; a++) {
+                        AttrNumber attno = idxInfo->ii_KeyAttrNumbers[a];
+                        idx_vals[a] = rv[attno - 1];
+                        idx_nulls[a] = rn[attno - 1];
+                    }
+                    (void)index_insert(idxRel, idx_vals, idx_nulls, &utuples[r]->ctid, rel, UNIQUE_CHECK_NO);
+                }
+            }
+        }
+
+        for (int r = 0; r < nbatch; r++) {
+            UHeapFreeTuple(utuples[r]);
+        }
+
+        if (node->canSetTag) {
+            estate->es_processed += (uint64)nbatch;
+            estate->es_lastoid = InvalidOid;
+        }
+        if (nbatch < BATCH_CAP) {
+            break;
+        }
+    }
+
+    FreeBulkInsertState(bistate);
+    pfree(batch_vals);
+    pfree(batch_nulls);
+}
+
 static TupleTableSlot* ExecModifyTable(PlanState* state)
 {
     ModifyTableState* node = castNode(ModifyTableState, state);
@@ -3725,6 +3898,20 @@ static TupleTableSlot* ExecModifyTable(PlanState* state)
 
     if (node->isReplace) {
         checkSequenceForReplace(estate->es_result_relation_info->ri_RelationDesc);
+    }
+
+    if (ExecCanUseUstoreBatchInsert(node, subPlanState, result_rel_info, estate,
+            resultRelationNum, use_heap_multi_insert)) {
+        ExecUstoreBatchInsert(node, subPlanState, result_rel_info, estate, hi_options);
+        record_first_time();
+        estate->es_result_relation_info = saved_result_rel_info;
+#ifdef ENABLE_MULTIPLE_NODES
+        estate->es_result_remoterel = saved_result_remote_rel;
+#endif
+        subPlanState->state->es_skip_early_free = orig_early_free;
+        subPlanState->state->es_skip_early_deinit_consumer = orig_early_deinit;
+        node->mt_done = true;
+        return NULL;
     }
 
     /*

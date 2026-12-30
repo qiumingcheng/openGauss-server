@@ -165,6 +165,11 @@ typedef UBTRecycleQueueHeaderData* UBTRecycleQueueHeader;
 
 #define XLOG_UBTREE2_FREEZE 0x40
 
+#define XLOG_UBTREE2_POSTING_REPLACE 0x50
+#define XLOG_UBTREE2_POSTING_DELETE  0x60
+#define XLOG_UBTREE2_POSTING_SPLIT   0x70
+#define XLOG_UBTREE2_MULTI_INSERT    0x80
+
 #define XLOG_UBTREE3_INSERT_PCR_INTERNAL 0x00
 #define XLOG_UBTREE3_PRUNE_PAGE_PCR 0x10
 #define XLOG_UBTREE3_DELETE_PCR 0x20
@@ -220,6 +225,22 @@ enum {
 
 enum {
     UBTREE2_FREEZE_BLOCK_NUM,
+};
+
+enum {
+    UBTREE2_POSTING_REPLACE_BLOCK_NUM,
+};
+
+enum {
+    UBTREE2_POSTING_DELETE_BLOCK_NUM,
+};
+
+enum {
+    UBTREE2_POSTING_SPLIT_BLOCK_NUM,
+};
+
+enum {
+    UBTREE2_MULTI_INSERT_BLOCK_NUM,
 };
 
 enum {
@@ -320,6 +341,59 @@ typedef struct xl_ubtree2_freeze {
 } xl_ubtree2_freeze;
 
 #define SizeOfUBTree2Freeze (sizeof(xl_ubtree2_freeze))
+
+typedef struct xl_ubtree2_posting_replace {
+    OffsetNumber start_off;
+    uint16 ndel;
+    uint16 nnew;
+    TransactionId last_delete_xid;
+    int16 active_delta;
+    uint16 clear_flags;
+} xl_ubtree2_posting_replace;
+
+#define SizeOfUBTree2PostingReplace (sizeof(xl_ubtree2_posting_replace))
+
+typedef struct xl_ubtree2_posting_item_hdr {
+    uint16 itemlen;
+    uint16 itemflags;
+} xl_ubtree2_posting_item_hdr;
+
+#define UBT_POSTING_ITEM_FROZEN 0x0001
+#define UBT_POSTING_ITEM_DEAD   0x0002
+
+#define UBT_POSTING_DEL_ROLLBACK 0x0001
+
+typedef struct xl_ubtree2_posting_delete {
+    OffsetNumber offset;
+    uint16 posting_idx;
+    uint16 include_data_off;
+    uint16 normal_itupsz;
+    TransactionId xid;
+    TransactionId last_delete_xid;
+    uint16 flags;
+} xl_ubtree2_posting_delete;
+
+#define SizeOfUBTree2PostingDelete (sizeof(xl_ubtree2_posting_delete))
+
+typedef struct xl_ubtree2_posting_split {
+    OffsetNumber offset;
+    uint16 split_idx;
+    uint16 include_data_off;
+    uint16 normal_itupsz;
+} xl_ubtree2_posting_split;
+
+#define SizeOfUBTree2PostingSplit (sizeof(xl_ubtree2_posting_split))
+
+typedef struct xl_ubtree2_multi_insert {
+    uint16 nitems;
+} xl_ubtree2_multi_insert;
+
+#define SizeOfUBTree2MultiInsert (sizeof(xl_ubtree2_multi_insert))
+
+typedef struct xl_ubtree2_multi_insert_item_hdr {
+    OffsetNumber offnum;
+    uint16 itemlen;
+} xl_ubtree2_multi_insert_item_hdr;
 
 typedef struct xl_ubtree_split {
     uint32 level;            /* tree level of page being split */
@@ -472,12 +546,111 @@ const uint16 INVALID_TUPLE_OFFSET = (uint16)0xa5a5;
 
 /*
  * Note: UBTreeTupleIsPivot() can have false negatives (but not false
- * positives) when used with !heapkeyspace indexes
+ * positives) when used with !heapkeyspace indexes.
+ * Posting-list leaf tuples also set INDEX_ALT_TID_MASK, distinguished by
+ * BT_IS_POSTING in ip_posid (matching nbtree.h).
  */
 static inline bool
 UBTreeTupleIsPivot(IndexTuple itup)
 {
-    return  ((itup->t_info & INDEX_ALT_TID_MASK) != 0);
+    if ((itup->t_info & INDEX_ALT_TID_MASK) == 0) {
+        return false;
+    }
+    if ((ItemPointerGetOffsetNumberNoCheck(&itup->t_tid) & BT_IS_POSTING) != 0) {
+        return false;
+    }
+    return true;
+}
+
+static inline bool
+UBTreeTupleIsPosting(IndexTuple itup)
+{
+    if ((itup->t_info & INDEX_ALT_TID_MASK) == 0) {
+        return false;
+    }
+    return ((ItemPointerGetOffsetNumberNoCheck(&itup->t_tid) & BT_IS_POSTING) != 0);
+}
+
+#define UBT_MAX_POSTING_SIZE 2048
+#define P_ALL_FROZEN(opaque) (((opaque)->btpo_flags & UBTP_ALL_FROZEN) != 0)
+
+static inline void
+UBTreeTupleSetPosting(IndexTuple itup, uint16 nitems, uint16 posting_off, uint16 entry_size)
+{
+    Assert(nitems >= 2 && nitems <= UBT_OFFSET_MASK);
+    Assert((posting_off & 0xFFFF) == posting_off && posting_off == MAXALIGN(posting_off));
+    Assert(entry_size >= sizeof(ItemPointerData));
+    itup->t_info |= INDEX_ALT_TID_MASK;
+    ItemPointerSetOffsetNumber(&itup->t_tid, (nitems | BT_IS_POSTING));
+    ItemPointerSetBlockNumber(&itup->t_tid, (((BlockNumber)entry_size << 16) | (BlockNumber)posting_off));
+}
+
+static inline uint16
+UBTreeTupleGetNPosting(IndexTuple posting)
+{
+    Assert(UBTreeTupleIsPosting(posting));
+    return (uint16)(ItemPointerGetOffsetNumberNoCheck(&posting->t_tid) & UBT_OFFSET_MASK);
+}
+
+static inline uint16
+UBTreeTupleGetPostingOff(IndexTuple posting)
+{
+    Assert(UBTreeTupleIsPosting(posting));
+    return (uint16)(ItemPointerGetBlockNumberNoCheck(&posting->t_tid) & 0xFFFF);
+}
+
+static inline uint16
+UBTreeTupleGetPostingEntrySize(IndexTuple posting)
+{
+    Assert(UBTreeTupleIsPosting(posting));
+    return (uint16)(ItemPointerGetBlockNumberNoCheck(&posting->t_tid) >> 16);
+}
+
+static inline char *
+UBTreeTupleGetPostingBase(IndexTuple posting)
+{
+    return (char *)posting + UBTreeTupleGetPostingOff(posting);
+}
+
+static inline char *
+UBTreeTupleGetPostingEntry(IndexTuple posting, uint16 idx)
+{
+    return UBTreeTupleGetPostingBase(posting) + (Size)idx * UBTreeTupleGetPostingEntrySize(posting);
+}
+
+static inline ItemPointer
+UBTreeTupleGetPostingTID(IndexTuple posting, uint16 idx)
+{
+    return (ItemPointer)UBTreeTupleGetPostingEntry(posting, idx);
+}
+
+typedef struct UBTreePostingLayout {
+    bool eligible;
+    uint16 nkeyatts;
+    uint16 natts;
+    uint16 key_data_len;     /* bytes of attno 1..nkeyatts */
+    uint16 include_data_off; /* byte offset in tuple data where INCLUDE attrs start */
+    uint16 payload_len;      /* bytes of attno nkeyatts+1..natts (0 if none) */
+    uint16 posting_off;      /* MAXALIGN(sizeof(IndexTupleData) + include_data_off) */
+    uint16 entry_size;       /* sizeof(ItemPointerData) + payload_len */
+    uint16 normal_itupsz;    /* MAXALIGN(sizeof(IndexTupleData) + include_data_off + payload_len) */
+    uint16 max_items;        /* max entries per posting tuple (<= UBT_MAX_POSTING_SIZE) */
+} UBTreePostingLayout;
+
+static inline void
+UBTreePostingUnpackTuple(const UBTreePostingLayout *layout, IndexTuple posting, uint16 idx, IndexTuple out)
+{
+    const char *entry = UBTreeTupleGetPostingEntry(posting, idx);
+    memcpy(&out->t_tid, entry, sizeof(ItemPointerData));
+    out->t_info = layout->normal_itupsz;
+    memcpy((char *)out + MAXALIGN(sizeof(IndexTupleData)),
+           (char *)posting + MAXALIGN(sizeof(IndexTupleData)),
+           layout->include_data_off);
+    if (layout->payload_len > 0) {
+        memcpy((char *)out + MAXALIGN(sizeof(IndexTupleData)) + layout->include_data_off,
+               entry + sizeof(ItemPointerData),
+               layout->payload_len);
+    }
 }
 
 /*
@@ -572,6 +745,8 @@ UBTreeTupleGetHeapTID(IndexTuple itup)
         }
         /* Heap TID attribute was truncated */
         return NULL;
+    } else if (UBTreeTupleIsPosting(itup)) {
+        return UBTreeTupleGetPostingTID(itup, 0);
     }
 
     return &itup->t_tid;
@@ -587,6 +762,10 @@ static inline ItemPointer
 UBTreeTupleGetMaxHeapTID(IndexTuple itup)
 {
     Assert(!UBTreeTupleIsPivot(itup));
+
+    if (UBTreeTupleIsPosting(itup)) {
+        return UBTreeTupleGetPostingTID(itup, UBTreeTupleGetNPosting(itup) - 1);
+    }
 
     return &itup->t_tid;
 }
@@ -685,6 +864,39 @@ extern void BtCheckThirdPage(Relation rel, Relation heap, bool needheaptidspace,
 extern bool UBTreeItupGetXminXmax(Page page, OffsetNumber offnum, TransactionId oldest_xmin, TransactionId *xmin,
     TransactionId *xmax, bool *xminCommitted, bool *xmaxCommitted, bool isToast);
 extern TransactionIdStatus UBTreeCheckXid(TransactionId xid);
+extern bool UBTreeGetPostingLayout(Relation rel, UBTreePostingLayout *layout);
+extern IndexTuple UBTreeBuildPostingTuple(const UBTreePostingLayout *layout, IndexTuple base,
+    IndexTuple *items, uint16 nitems);
+extern int UBTreePostingFindTID(IndexTuple posting, ItemPointer target);
+extern void UBTreePostingApplyDeleteOnPage(Page page, OffsetNumber offset, uint16 posting_idx,
+    uint16 include_data_off, uint16 normal_itupsz, TransactionId xid, TransactionId last_delete_xid,
+    bool isRollbackIndex);
+extern void UBTreePostingApplySplitOnPage(Page page, OffsetNumber offset, uint16 split_idx,
+    uint16 include_data_off, uint16 normal_itupsz);
+extern bool UBTreeTrySeekLeafWriteInt8L1(Relation rel, BTScanInsert itup_key, Buffer *bufP,
+    bool for_insert, Size itemsz, bool *from_l1);
+extern void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int ntups);
+extern void UBTreeSetIndexFilterKeys(IndexScanDesc scan, const UBTreeIdxFilterKey *keys, int nkeys);
+extern bool UBTreeExtractIdxFilterKeys(Relation index, List *qual, ParamListInfo params,
+    UBTreeIdxFilterKey *out_keys, int *out_param_ids, AttrNumber *out_table_attnos,
+    int *out_nkeys, bool *all_covered);
+
+typedef void (*UBTreeBatchEmitFunc)(uint32 key_idx, int64 val1, int64 val2, ItemPointer tid, void *ctx);
+typedef void (*UBTreeBatchSliceFunc)(uint32 key_idx, const char *entries, uint16 nitems,
+    uint16 entry_size, int16 v1_off, int16 v2_off, void *ctx);
+typedef bool (*UBTreeScanKeysFunc)(const int64 *keys, uint32 nkeys, void *ctx);
+extern void *GgcSessionUbtL1CacheGet(const RelFileNode *rnode);
+extern bool UBTreeGraphBatchExpand(IndexScanDesc scan, const int64 *keys, uint32 nkeys,
+    int16 val1_off, bool val1_int8, int16 val2_off, bool val2_int8,
+    bool check_id_notnull, int16 id_attno,
+    UBTreeBatchEmitFunc emit, void *ctx,
+    uint64 *index_only_cnt, uint64 *heap_fetch_cnt,
+    UBTreeBatchSliceFunc emit_slice = NULL);
+extern bool UBTreeGraphBatchExists(IndexScanDesc scan, const int64 *keys, uint32 nkeys,
+    bool *found_out, uint64 *index_only_cnt, uint64 *heap_fetch_cnt);
+extern bool UBTreeGraphScanAllInt8Keys(IndexScanDesc scan, uint32 max_keys,
+    UBTreeScanKeysFunc emit_keys, void *ctx, uint64 *index_only_cnt);
+
 extern bool UBTreeItupEquals(IndexTuple itup1, IndexTuple itup2);
 template<typename Opaque> bool UBTreeIsEqual(Relation idxrel, Page page, OffsetNumber offnum, int keysz,
     ScanKey scankey);

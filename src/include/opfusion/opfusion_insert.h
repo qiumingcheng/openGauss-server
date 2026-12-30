@@ -46,9 +46,35 @@ public:
     void ResetEstateAutoInc();
 private:
 
+    static const int INSERT_LOOKUP_MAX_SCANS = 2;
+    static const int INSERT_LOOKUP_MAX_KEYS = 4;
+
+    struct LookupScanMeta {
+        Oid reloid;
+        Oid indexoid;
+        int nkeys;
+        int nparams;
+        ScanKeyData baseScanKeys[INSERT_LOOKUP_MAX_KEYS];
+        ParamLoc paramLoc[INSERT_LOOKUP_MAX_KEYS];
+        Oid opfuncids[INSERT_LOOKUP_MAX_KEYS];
+        AttrNumber keyAttnos[INSERT_LOOKUP_MAX_KEYS];
+    };
+
+    struct LookupTargetVar {
+        int targetColIdx;
+        int scanSide;
+        AttrNumber idxAttno;
+        bool attByVal;
+        int16 attLen;
+    };
+
     unsigned long ExecInsert(Relation rel, ResultRelInfo* resultRelInfo);
 
+    unsigned long ExecInsertLookupJoin(Relation rel, ResultRelInfo* resultRelInfo);
+
     void InitBaseParam(List* targetList);
+
+    void InitLookupPlan(Plan* subplan);
 
     struct InsertFusionGlobalVariable {
         /* for func/op expr calculation */
@@ -61,6 +87,15 @@ private:
         int m_targetConstNum;
 
         ConstLoc* m_targetConstLoc;
+
+        /* for INSERT ... SELECT lookup join over Ustore UBTree IndexOnlyScan(s) */
+        int m_nLookups;
+
+        LookupScanMeta m_lookups[INSERT_LOOKUP_MAX_SCANS];
+
+        int m_lookupVarNum;
+
+        LookupTargetVar* m_lookupVars;
     };
     InsertFusionGlobalVariable* m_c_global;
 
@@ -68,6 +103,8 @@ private:
         EState* m_estate;
         Datum* m_curVarValue;
         bool* m_curVarIsnull;
+        ScanKeyData m_lookupScanKeys[INSERT_LOOKUP_MAX_SCANS][INSERT_LOOKUP_MAX_KEYS];
+        bool m_lookupKeysInited;
     };
 
     InsertFusionLocaleVariable m_c_local;

@@ -241,6 +241,8 @@ typedef struct GraphSessionOptState
     List *route_cardinalities;
     void *ubt_workspaces[GGC_UBT_WORKSPACE_CACHE_SIZE];
     int  ubt_num_workspaces;
+    void *ubt_l1_dirs[8];
+    int  ubt_num_l1_dirs;
     const GgcGraphDiagnosticOps *diagnostic_ops;
     bool diagnostic_gucs_registered;
 } GraphSessionOptState;
@@ -306,6 +308,57 @@ GgcSessionUbtWorkspacePush(void *workspace, MemoryContext workspace_context)
     MemoryContextSetParent(workspace_context, u_sess->top_mem_cxt);
     s->ubt_workspaces[s->ubt_num_workspaces++] = workspace;
     return true;
+}
+
+void *
+GgcSessionUbtL1CacheGet(const RelFileNode *rnode)
+{
+    if (rnode == NULL || u_sess == NULL)
+        return NULL;
+    GraphSessionOptState *s = get_graph_opt_state();
+    for (int i = 0; i < s->ubt_num_l1_dirs; i++)
+    {
+        BTGraphL1Cache *d = (BTGraphL1Cache *) s->ubt_l1_dirs[i];
+        if (d != NULL && RelFileNodeEquals(d->rnode, *rnode))
+        {
+            if (i > 0)
+            {
+                /* Move to front (MRU) */
+                memmove(&s->ubt_l1_dirs[1], &s->ubt_l1_dirs[0], sizeof(void *) * i);
+                s->ubt_l1_dirs[0] = d;
+            }
+            return d;
+        }
+    }
+    MemoryContext old = MemoryContextSwitchTo(SESS_GET_MEM_CXT_GROUP(MEMORY_CONTEXT_OPTIMIZER));
+    BTGraphL1Cache *d;
+    if (s->ubt_num_l1_dirs < 8)
+    {
+        d = (BTGraphL1Cache *) palloc0(sizeof(BTGraphL1Cache));
+        if (s->ubt_num_l1_dirs > 0)
+            memmove(&s->ubt_l1_dirs[1], &s->ubt_l1_dirs[0], sizeof(void *) * s->ubt_num_l1_dirs);
+        s->ubt_l1_dirs[0] = d;
+        s->ubt_num_l1_dirs++;
+    }
+    else
+    {
+        /* Reuse LRU slot cleanly without leaking its cached L1 pages. */
+        d = (BTGraphL1Cache *) s->ubt_l1_dirs[7];
+        for (uint32 p = 0; p < d->npages; p++)
+        {
+            if (d->pages[p] != NULL)
+            {
+                pfree(d->pages[p]);
+                d->pages[p] = NULL;
+            }
+        }
+        memset(d, 0, sizeof(*d));
+        memmove(&s->ubt_l1_dirs[1], &s->ubt_l1_dirs[0], sizeof(void *) * 7);
+        s->ubt_l1_dirs[0] = d;
+    }
+    d->rnode = *rnode;
+    MemoryContextSwitchTo(old);
+    return d;
 }
 #define graph_edge_probe_batch (G_OPT->graph_edge_probe_batch)
 #define graph_vertex_probe_batch (G_OPT->graph_vertex_probe_batch)
@@ -1975,7 +2028,7 @@ pgq_btree_lookup_cost(PlannerInfo *root, Index rti, IndexOptInfo *original,
 			input_rti, tail, indexonly, batch_size, cache);
 	}
 	keys = IsA(value, Const) ? 1 : Min(Max(batch_size, 1), (int) Min(ceil(probes), 128.0));
-	scans = ceil(probes / keys);
+	scans = IsA(value, Const) ? ceil(probes / keys) : (probes / keys);
 	loop_count = IsA(value, Const) ? 1.0 :
 		Max(root->simple_rel_array[input_rti]->rows / keys, 1.0);
 
@@ -2191,6 +2244,24 @@ pgq_select_btree_index(PlannerInfo *root, Index rti, AttrNumber key,
 			 pgq_index_returns_attribute(candidate, identity)));
 		cost = pgq_btree_lookup_cost(root, rti, candidate, value,
 			input_rti, probes, indexonly, batch_size, cache);
+		/*
+		 * For batched covering Ustore+UBTree probes (batch_size > 1 on an
+		 * eligible single-key ascending UBTree), the executor sorts the batch
+		 * and routes directly via the session L1 directory without per-key
+		 * ScanKey setup or full root-to-leaf tree re-descent.  genericcostestimate()
+		 * charges 100 * cpu_operator_cost per ScalarArrayOp key for full scan
+		 * startup; reflect the amortized batch descent cost truthfully.
+		 */
+		if (indexonly && batch_size > 1 && probes > 1.0 &&
+			candidate->relam == UBTREE_AM_OID &&
+			candidate->amsearcharray && candidate->reverse_sort &&
+			GgcBtreeArrayIndexEligible(candidate->nkeycolumns,
+				candidate->reverse_sort[0]))
+		{
+			Cost descent_saved = probes * 80.0 * u_sess->attr.attr_sql.cpu_operator_cost;
+			if (cost > descent_saved)
+				cost -= descent_saved;
+		}
 		/*
 		 * For dense Ustore+UBTree vertex visibility checks (probes >= 1024),
 		 * the executor uses a sorted SAOP batch or a single sequential leaf
@@ -2591,10 +2662,11 @@ GgcGraphSelectDistinctPath(PlannerInfo *root, Path *cheapest_path,
     }
     if (best == NULL)
         return false;
-    /* If best already IS cheapest_path, or beats cheapest_path + DISTINCT overhead, adopt it. */
+    /* If best already IS cheapest_path, or beats cheapest_path + DISTINCT (HashAgg) overhead, adopt it. */
     if (best == cheapest_path || cheapest_path == NULL ||
         best->total_cost <= cheapest_path->total_cost +
-            u_sess->attr.attr_sql.cpu_operator_cost * Max(cheapest_path->rows, 1.0))
+            u_sess->attr.attr_sql.cpu_operator_cost * Max(cheapest_path->rows, 1.0) +
+            u_sess->attr.attr_sql.cpu_tuple_cost * Max(best->rows, 1.0))
     {
         *replacement_path = best;
         return true;

@@ -18,6 +18,7 @@
 
 #include "access/nbtree.h"
 #include "access/ubtree.h"
+#include "access/ubtreepcr.h"
 #include "access/relscan.h"
 #include "access/ustore/knl_uverify.h"
 #include "miscadmin.h"
@@ -43,6 +44,10 @@ static OffsetNumber ubt_binsrch_hint(Relation rel, BTScanInsert key, Buffer buf,
 static void ubt_graph_routes(IndexScanDesc scan, BTScanInsert key, Buffer buf, OffsetNumber off);
 static BTStack UBTreeSearchHint(Relation rel, BTScanInsert key, Buffer *bufP, int access, bool needStack,
     BTGraphSeekHints *hints, IndexScanDesc graphscan, BlockNumber parallel_end);
+
+static Buffer ubt_seek_leaf_int8_l1(Relation rel, BTScanInsert key, BTGraphL1Cache *dir,
+    int64 target, BlockNumber nblocks);
+static void ubt_populate_l1_cache(Relation rel, Page page, BlockNumber blkno, BTGraphL1Cache *dir);
 
 /* Non-NULL first int8 key attribute layout after graph admission. */
 static inline int32 ubt_compare_int8_tuple(int64 value, IndexTuple itup)
@@ -91,6 +96,281 @@ static inline void ubt_save_item_fast(BTScanOpaque so, int itemIndex, OffsetNumb
         so->currPos.nextTupleOffset += MAXALIGN(itupsz);
     } else {
         currItem->tupleOffset = INVALID_TUPLE_OFFSET;
+    }
+}
+
+static inline void ubt_ensure_curr_tuples(BTScanOpaque so, Size min_bytes)
+{
+    if (likely(so->currTuples != NULL && so->currTuplesSize >= min_bytes)) {
+        return;
+    }
+    MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(so));
+    Size alloc_sz = Max(min_bytes, (Size)(BLCKSZ * 4));
+    if (so->currTuples == NULL) {
+        if (!so->xs_want_xid && so->tupleWorkspace != NULL && so->currTuplesSize >= alloc_sz) {
+            so->currTuples = so->tupleWorkspace;
+            so->markTuples = so->tupleWorkspace + so->currTuplesSize;
+        } else if (!so->xs_want_xid) {
+            if (so->tupleWorkspace != NULL) {
+                pfree(so->tupleWorkspace);
+            }
+            so->tupleWorkspace = (char *)palloc(alloc_sz * 2);
+            so->currTuples = so->tupleWorkspace;
+            so->markTuples = so->tupleWorkspace + alloc_sz;
+            so->currTuplesSize = (uint32)alloc_sz;
+        } else {
+            so->currTuples = (char *)palloc(alloc_sz);
+            so->currTuplesSize = (uint32)alloc_sz;
+        }
+    } else if (so->currTuples == so->tupleWorkspace) {
+        char *newws = (char *)palloc(alloc_sz * 2);
+        if (so->currPos.nextTupleOffset > 0) {
+            memcpy(newws, so->currTuples, so->currPos.nextTupleOffset);
+        }
+        pfree(so->tupleWorkspace);
+        so->tupleWorkspace = newws;
+        so->currTuples = newws;
+        so->markTuples = newws + alloc_sz;
+        so->currTuplesSize = (uint32)alloc_sz;
+    } else {
+        so->currTuples = (char *)repalloc(so->currTuples, alloc_sz);
+        so->currTuplesSize = (uint32)alloc_sz;
+    }
+    MemoryContextSwitchTo(old);
+}
+
+static inline bool ubt_filter_match_bytes(const UBTreeIdxFilterKey *fk, const char *val_ptr)
+{
+    if (unlikely(fk->is_null)) {
+        return false;
+    }
+    switch (fk->typid) {
+        case INT8OID: {
+            int64 v;
+            memcpy(&v, val_ptr, sizeof(v));
+            return v == DatumGetInt64(fk->value);
+        }
+        case INT4OID: {
+            int32 v;
+            memcpy(&v, val_ptr, sizeof(v));
+            return v == DatumGetInt32(fk->value);
+        }
+        case OIDOID: {
+            Oid v;
+            memcpy(&v, val_ptr, sizeof(v));
+            return v == DatumGetObjectId(fk->value);
+        }
+        case INT2OID: {
+            int16 v;
+            memcpy(&v, val_ptr, sizeof(v));
+            return v == DatumGetInt16(fk->value);
+        }
+        case BOOLOID: {
+            bool v;
+            memcpy(&v, val_ptr, sizeof(v));
+            return v == DatumGetBool(fk->value);
+        }
+        default:
+            return true;
+    }
+}
+
+static inline bool ubt_posting_entry_matches_filters(BTScanOpaque so, const UBTreePostingLayout *layout,
+    IndexTuple posting, uint16 entry_idx)
+{
+    int nf = so->idx_nfilter_keys;
+    const char *entry = UBTreeTupleGetPostingEntry(posting, entry_idx);
+    const char *key_base = (const char *)posting + MAXALIGN(sizeof(IndexTupleData));
+    const char *inc_base = entry + sizeof(ItemPointerData);
+
+    for (int i = 0; i < nf; i++) {
+        const UBTreeIdxFilterKey *fk = &so->idx_filter_buf[i];
+        if (unlikely(fk->is_null)) {
+            return false;
+        }
+        const char *ptr = (fk->attno <= (AttrNumber)layout->nkeyatts)
+            ? (key_base + fk->data_off)
+            : (inc_base + (fk->data_off - layout->include_data_off));
+        if (!ubt_filter_match_bytes(fk, ptr)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline bool ubt_itup_matches_filters(Relation rel, BTScanOpaque so, IndexTuple itup)
+{
+    int nf = so->idx_nfilter_keys;
+    if (likely(nf == 0)) {
+        return true;
+    }
+    if (likely(!IndexTupleHasNulls(itup))) {
+        const char *base = (const char *)itup + MAXALIGN(sizeof(IndexTupleData));
+        for (int i = 0; i < nf; i++) {
+            const UBTreeIdxFilterKey *fk = &so->idx_filter_buf[i];
+            if (!ubt_filter_match_bytes(fk, base + fk->data_off)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    TupleDesc tupdesc = RelationGetDescr(rel);
+    for (int i = 0; i < nf; i++) {
+        const UBTreeIdxFilterKey *fk = &so->idx_filter_buf[i];
+        if (fk->is_null) {
+            return false;
+        }
+        bool isnull = false;
+        Datum d = index_getattr(itup, fk->attno, tupdesc, &isnull);
+        if (isnull) {
+            return false;
+        }
+        switch (fk->typid) {
+            case INT8OID: if (DatumGetInt64(d) != DatumGetInt64(fk->value)) return false; break;
+            case INT4OID: if (DatumGetInt32(d) != DatumGetInt32(fk->value)) return false; break;
+            case OIDOID:  if (DatumGetObjectId(d) != DatumGetObjectId(fk->value)) return false; break;
+            case INT2OID: if (DatumGetInt16(d) != DatumGetInt16(fk->value)) return false; break;
+            case BOOLOID: if (DatumGetBool(d) != DatumGetBool(fk->value)) return false; break;
+            default: break;
+        }
+    }
+    return true;
+}
+
+void UBTreeSetIndexFilterKeys(IndexScanDesc scan, const UBTreeIdxFilterKey *keys, int nkeys)
+{
+    if (scan == NULL || scan->indexRelation == NULL || scan->opaque == NULL ||
+        !RelationIsUBTree(scan->indexRelation) || UBTreeIndexIsPCRType(scan->indexRelation)) {
+        return;
+    }
+    BTScanOpaque so = (BTScanOpaque)scan->opaque;
+    if (keys == NULL || nkeys <= 0) {
+        so->idx_nfilter_keys = 0;
+        return;
+    }
+    if (nkeys > UBT_MAX_IDX_FILTER_KEYS) {
+        nkeys = UBT_MAX_IDX_FILTER_KEYS;
+    }
+    memcpy(so->idx_filter_buf, keys, sizeof(UBTreeIdxFilterKey) * (Size)nkeys);
+    so->idx_nfilter_keys = nkeys;
+}
+
+static inline void ubt_save_posting_items(Relation rel, BTScanOpaque so, int *itemIndexP,
+    OffsetNumber offnum, const IndexTuple itup, Oid partOid, bool wantItup, bool forward,
+    UBTreePostingLayout *layout, bool *hasLayout, bool needRecheck = false)
+{
+    if (unlikely(!*hasLayout)) {
+        if (!UBTreeGetPostingLayout(rel, layout)) {
+            ereport(ERROR, (errcode(ERRCODE_INDEX_CORRUPTED),
+                errmsg("posting tuple found in non-posting UBTree \"%s\"", RelationGetRelationName(rel))));
+        }
+        *hasLayout = true;
+    }
+    uint16 n = UBTreeTupleGetNPosting(itup);
+    bool hasFilter = (so->idx_nfilter_keys > 0);
+    bool needTuple = wantItup || needRecheck;
+    if (needTuple) {
+        Size stride = MAXALIGN(layout->normal_itupsz);
+        Size need = (Size)so->currPos.nextTupleOffset +
+            ((layout->payload_len == 0 && !needRecheck) ? stride : (Size)n * stride);
+        ubt_ensure_curr_tuples(so, need);
+    }
+    if (forward) {
+        int idx = *itemIndexP;
+        if (!needTuple) {
+            for (uint16 j = 0; j < n; j++) {
+                if (unlikely(hasFilter) && !ubt_posting_entry_matches_filters(so, layout, itup, j)) {
+                    continue;
+                }
+                BTScanPosItem *ci = &so->currPos.items[idx++];
+                ci->heapTid = *UBTreeTupleGetPostingTID(itup, j);
+                ci->indexOffset = offnum;
+                ci->partitionOid = partOid;
+                ci->needRecheck = false;
+                ci->tupleOffset = INVALID_TUPLE_OFFSET;
+            }
+        } else if (layout->payload_len == 0 && !needRecheck) {
+            uint16 baseOff = (uint16)so->currPos.nextTupleOffset;
+            IndexTuple out = (IndexTuple)(so->currTuples + baseOff);
+            UBTreePostingUnpackTuple(layout, itup, 0, out);
+            so->currPos.nextTupleOffset += MAXALIGN(layout->normal_itupsz);
+            for (uint16 j = 0; j < n; j++) {
+                if (unlikely(hasFilter) && !ubt_posting_entry_matches_filters(so, layout, itup, j)) {
+                    continue;
+                }
+                BTScanPosItem *ci = &so->currPos.items[idx++];
+                ci->heapTid = *UBTreeTupleGetPostingTID(itup, j);
+                ci->indexOffset = offnum;
+                ci->partitionOid = partOid;
+                ci->needRecheck = false;
+                ci->tupleOffset = baseOff;
+            }
+        } else {
+            Size stride = MAXALIGN(layout->normal_itupsz);
+            for (uint16 j = 0; j < n; j++) {
+                if (unlikely(hasFilter) && !ubt_posting_entry_matches_filters(so, layout, itup, j)) {
+                    continue;
+                }
+                BTScanPosItem *ci = &so->currPos.items[idx++];
+                ci->heapTid = *UBTreeTupleGetPostingTID(itup, j);
+                ci->indexOffset = offnum;
+                ci->partitionOid = partOid;
+                ci->needRecheck = needRecheck;
+                ci->tupleOffset = (uint16)so->currPos.nextTupleOffset;
+                UBTreePostingUnpackTuple(layout, itup, j,
+                    (IndexTuple)(so->currTuples + so->currPos.nextTupleOffset));
+                so->currPos.nextTupleOffset += (int)stride;
+            }
+        }
+        *itemIndexP = idx;
+    } else {
+        int idx = *itemIndexP;
+        if (!needTuple) {
+            for (int j = (int)n - 1; j >= 0; j--) {
+                if (unlikely(hasFilter) && !ubt_posting_entry_matches_filters(so, layout, itup, (uint16)j)) {
+                    continue;
+                }
+                BTScanPosItem *ci = &so->currPos.items[--idx];
+                ci->heapTid = *UBTreeTupleGetPostingTID(itup, (uint16)j);
+                ci->indexOffset = offnum;
+                ci->partitionOid = partOid;
+                ci->needRecheck = false;
+                ci->tupleOffset = INVALID_TUPLE_OFFSET;
+            }
+        } else if (layout->payload_len == 0 && !needRecheck) {
+            uint16 baseOff = (uint16)so->currPos.nextTupleOffset;
+            IndexTuple out = (IndexTuple)(so->currTuples + baseOff);
+            UBTreePostingUnpackTuple(layout, itup, 0, out);
+            so->currPos.nextTupleOffset += MAXALIGN(layout->normal_itupsz);
+            for (int j = (int)n - 1; j >= 0; j--) {
+                if (unlikely(hasFilter) && !ubt_posting_entry_matches_filters(so, layout, itup, (uint16)j)) {
+                    continue;
+                }
+                BTScanPosItem *ci = &so->currPos.items[--idx];
+                ci->heapTid = *UBTreeTupleGetPostingTID(itup, (uint16)j);
+                ci->indexOffset = offnum;
+                ci->partitionOid = partOid;
+                ci->needRecheck = false;
+                ci->tupleOffset = baseOff;
+            }
+        } else {
+            Size stride = MAXALIGN(layout->normal_itupsz);
+            for (int j = (int)n - 1; j >= 0; j--) {
+                if (unlikely(hasFilter) && !ubt_posting_entry_matches_filters(so, layout, itup, (uint16)j)) {
+                    continue;
+                }
+                BTScanPosItem *ci = &so->currPos.items[--idx];
+                ci->heapTid = *UBTreeTupleGetPostingTID(itup, (uint16)j);
+                ci->indexOffset = offnum;
+                ci->partitionOid = partOid;
+                ci->needRecheck = needRecheck;
+                ci->tupleOffset = (uint16)so->currPos.nextTupleOffset;
+                UBTreePostingUnpackTuple(layout, itup, (uint16)j,
+                    (IndexTuple)(so->currTuples + so->currPos.nextTupleOffset));
+                so->currPos.nextTupleOffset += (int)stride;
+            }
+        }
+        *itemIndexP = idx;
     }
 }
 
@@ -355,6 +635,18 @@ static BTStack UBTreeSearchHint(Relation rel, BTScanInsert key, Buffer *bufP, in
         par_blkno = BufferGetBlockNumber(*bufP);
         if (graphscan != NULL && opaque->btpo.level == 1) {
             ubt_graph_routes(graphscan, key, *bufP, offnum);
+        } else if (access == BT_WRITE && opaque->btpo.level == 1 &&
+                   key->heapkeyspace && rel->rd_index != NULL &&
+                   !UBTreeIndexIsPCRType(rel) && !RelationIsGlobalIndex(rel) &&
+                   RelationGetNamespace(rel) != PG_CATALOG_NAMESPACE &&
+                   RelationGetNamespace(rel) != PG_TOAST_NAMESPACE &&
+                   !rel->rd_rel->relisshared &&
+                   TupleDescAttr(RelationGetDescr(rel), 0)->atttypid == INT8OID &&
+                   (rel->rd_indoption[0] & INDOPTION_DESC) == 0) {
+            BTGraphL1Cache *dir = (BTGraphL1Cache *)GgcSessionUbtL1CacheGet(&rel->rd_node);
+            if (dir != NULL) {
+                ubt_populate_l1_cache(rel, page, par_blkno, dir);
+            }
         }
 
         /*
@@ -850,7 +1142,13 @@ int32 UBTreeCompare(Relation rel, BTScanInsert key, Page page, OffsetNumber offn
         return 1;
 
     Assert(ntupatts >= IndexRelationGetNumberOfKeyAttributes(rel));
-    return ItemPointerCompare(key->scantid, heapTid);
+    int32 tidcmp = ItemPointerCompare(key->scantid, heapTid);
+    if (tidcmp > 0 && UBTreeTupleIsPosting(itup)) {
+        if (ItemPointerCompare(key->scantid, UBTreeTupleGetMaxHeapTID(itup)) <= 0) {
+            return 0;
+        }
+    }
+    return tidcmp;
 }
 
 /*
@@ -1310,6 +1608,17 @@ bool UBTreeFirst(IndexScanDesc scan, ScanDirection dir)
                                    so->graph_seek_hints, scan, InvalidBlockNumber);
             goto graph_search_done;
         }
+        /* Persistent session-scoped multi-page L1 route cache for repeated single-key int8 probes. */
+        if (so->numArrayKeys == 0 && scan->xs_snapshot != NULL &&
+            scan->xs_snapshot->satisfies == SNAPSHOT_MVCC) {
+            if (so->graph_l1_cache == NULL) {
+                so->graph_l1_cache = (BTGraphL1Cache *)GgcSessionUbtL1CacheGet(&rel->rd_node);
+            }
+            buf = ubt_seek_leaf_int8_l1(rel, &inskey, so->graph_l1_cache,
+                                        DatumGetInt64(inskey.scankeys[0].sk_argument),
+                                        RelationGetNumberOfBlocks(rel));
+            goto graph_search_done;
+        }
     }
     if (so->graph_seek_hints != NULL && so->numArrayKeys > 0 &&
         scan->parallelScan == NULL && scan->dop <= 1 && ScanDirectionIsForward(dir)) {
@@ -1636,6 +1945,10 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
     if (!P_RIGHTMOST(opaque)) {
         UBTreeTraceTupleInRange(scan, dir, P_HIKEY, P_HIKEY);
     }
+    UBTreePostingLayout postingLayout;
+    bool hasPostingLayout = false;
+    int tupleLimit = so->currTuplesSize > 0 ? (int)so->currTuplesSize : BLCKSZ;
+
     if (ScanDirectionIsForward(dir)) {
         /* load items[] in ascending order */
         itemIndex = 0;
@@ -1657,6 +1970,7 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
             !(u_sess->attr.attr_common.XactReadOnly && u_sess->attr.attr_storage.enable_show_any_tuples) &&
             u_sess->attr.attr_storage.index_trace_level < TRACE_NORMAL &&
             !so->xs_want_xid && !scan->xs_want_ext_oid);
+        bool page_all_frozen = mvcc_fast && P_ALL_FROZEN(opaque);
         bool single_int8_eq = mvcc_fast &&
             so->numberOfKeys == 1 &&
             TupleDescAttr(tupdesc, 0)->atttypid == INT8OID &&
@@ -1699,7 +2013,7 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
                 continuescan = true;
                 while (offnum <= maxoff) {
                     ItemId iid = PageGetItemId(page, offnum);
-                    if (unlikely(ItemIdIsDead(iid) && scan->ignore_killed_tuples)) {
+                    if (unlikely(!page_all_frozen && ItemIdIsDead(iid) && scan->ignore_killed_tuples)) {
                         if (offnum < maxoff) {
                             offnum = OffsetNumberNext(offnum);
                             continue;
@@ -1723,13 +2037,29 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
                             offnum = OffsetNumberNext(offnum);
                             continue;
                         }
+                        if (likely(page_all_frozen)) {
+                            if (UBTreeTupleIsPosting(itup)) {
+                                ubt_save_posting_items(scan->indexRelation, so, &itemIndex, offnum, itup,
+                                    heapOid, scan->xs_want_itup, true, &postingLayout, &hasPostingLayout);
+                            } else if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
+                                ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                                itemIndex++;
+                            }
+                            offnum = OffsetNumberNext(offnum);
+                            continue;
+                        }
                         if (likely(mvcc_fast && !ItemIdIsDead(iid))) {
                             UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
                             if (likely(uxid->xmax == InvalidTransactionId &&
                                        (IndexItemIdIsFrozen(iid) ||
                                         (uxid->xmin != InvalidTransactionId && uxid->xmin == cached_vis_xmin)))) {
-                                ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
-                                itemIndex++;
+                                if (UBTreeTupleIsPosting(itup)) {
+                                    ubt_save_posting_items(scan->indexRelation, so, &itemIndex, offnum, itup,
+                                        heapOid, scan->xs_want_itup, true, &postingLayout, &hasPostingLayout);
+                                } else if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
+                                    ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                                    itemIndex++;
+                                }
                                 offnum = OffsetNumberNext(offnum);
                                 continue;
                             }
@@ -1738,16 +2068,28 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
                     bool needRecheck = false;
                     itup = UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
                     if (itup != NULL) {
-                        if (!needRecheck && mvcc_fast && !ItemIdIsDead(iid)) {
+                        if (UBTreeTupleIsPosting(itup)) {
+                            if (!needRecheck && mvcc_fast && !ItemIdIsDead(iid)) {
+                                UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
+                                if (uxid->xmax == InvalidTransactionId && uxid->xmin != InvalidTransactionId) {
+                                    cached_vis_xmin = uxid->xmin;
+                                }
+                            }
+                            ubt_save_posting_items(scan->indexRelation, so, &itemIndex, offnum, itup,
+                                heapOid, scan->xs_want_itup, true, &postingLayout, &hasPostingLayout, needRecheck);
+                        } else if (!needRecheck && mvcc_fast && !ItemIdIsDead(iid)) {
                             UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
                             if (uxid->xmax == InvalidTransactionId && uxid->xmin != InvalidTransactionId) {
                                 cached_vis_xmin = uxid->xmin;
                             }
-                            ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
-                        } else {
+                            if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
+                                ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                                itemIndex++;
+                            }
+                        } else if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
                             UBTreeSaveItem(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup, needRecheck);
+                            itemIndex++;
                         }
-                        itemIndex++;
                     }
                     if (!continuescan) {
                         break;
@@ -1766,9 +2108,9 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
 
                 /* cur_val is completely finished on this leaf page. Try next ascending array key on same page. */
                 if (array->cur_elem + 1 < array->num_elems &&
-                    itemIndex < MaxIndexTuplesPerPage &&
+                    itemIndex < MAX_TIDS_PER_BTREE_PAGE - 256 &&
                     (!scan->xs_want_itup ||
-                     so->currPos.nextTupleOffset + (int)UBTDefaultMaxItemSize < BLCKSZ)) {
+                     so->currPos.nextTupleOffset + (int)UBTDefaultMaxItemSize * 2 < tupleLimit)) {
                     int64 next_val = DatumGetInt64(array->elem_values[array->cur_elem + 1]);
                     if (next_val > cur_val && (!has_hikey || next_val <= hikey_val)) {
                         array->cur_elem++;
@@ -1815,7 +2157,7 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
 
             while (offnum <= maxoff) {
                 ItemId iid = PageGetItemId(page, offnum);
-                if (unlikely(ItemIdIsDead(iid) && scan->ignore_killed_tuples)) {
+                if (unlikely(!page_all_frozen && ItemIdIsDead(iid) && scan->ignore_killed_tuples)) {
                     if (offnum < maxoff) {
                         offnum = OffsetNumberNext(offnum);
                         continue;
@@ -1839,13 +2181,29 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
                         offnum = OffsetNumberNext(offnum);
                         continue;
                     }
+                    if (likely(page_all_frozen)) {
+                        if (UBTreeTupleIsPosting(itup)) {
+                            ubt_save_posting_items(scan->indexRelation, so, &itemIndex, offnum, itup,
+                                heapOid, scan->xs_want_itup, true, &postingLayout, &hasPostingLayout, false);
+                        } else if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
+                            ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                            itemIndex++;
+                        }
+                        offnum = OffsetNumberNext(offnum);
+                        continue;
+                    }
                     if (likely(!ItemIdIsDead(iid))) {
                         UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
                         if (likely(uxid->xmax == InvalidTransactionId &&
                                    (IndexItemIdIsFrozen(iid) ||
                                     (uxid->xmin != InvalidTransactionId && uxid->xmin == cached_vis_xmin)))) {
-                            ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
-                            itemIndex++;
+                            if (UBTreeTupleIsPosting(itup)) {
+                                ubt_save_posting_items(scan->indexRelation, so, &itemIndex, offnum, itup,
+                                    heapOid, scan->xs_want_itup, true, &postingLayout, &hasPostingLayout);
+                            } else if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
+                                ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                                itemIndex++;
+                            }
                             offnum = OffsetNumberNext(offnum);
                             continue;
                         }
@@ -1854,16 +2212,28 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
                 bool needRecheck = false;
                 itup = UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
                 if (itup != NULL) {
-                    if (!needRecheck && !ItemIdIsDead(iid)) {
+                    if (UBTreeTupleIsPosting(itup)) {
+                        if (!needRecheck && !ItemIdIsDead(iid)) {
+                            UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
+                            if (uxid->xmax == InvalidTransactionId && uxid->xmin != InvalidTransactionId) {
+                                cached_vis_xmin = uxid->xmin;
+                            }
+                        }
+                        ubt_save_posting_items(scan->indexRelation, so, &itemIndex, offnum, itup,
+                            heapOid, scan->xs_want_itup, true, &postingLayout, &hasPostingLayout, needRecheck);
+                    } else if (!needRecheck && !ItemIdIsDead(iid)) {
                         UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
                         if (uxid->xmax == InvalidTransactionId && uxid->xmin != InvalidTransactionId) {
                             cached_vis_xmin = uxid->xmin;
                         }
-                        ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
-                    } else {
+                        if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
+                            ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                            itemIndex++;
+                        }
+                    } else if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
                         UBTreeSaveItem(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup, needRecheck);
+                        itemIndex++;
                     }
-                    itemIndex++;
                 }
                 if (!continuescan) {
                     so->currPos.moreRight = false;
@@ -1876,18 +2246,34 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
 
             while (offnum <= maxoff) {
                 ItemId iid = PageGetItemId(page, offnum);
-                if (unlikely(ItemIdIsDead(iid) && scan->ignore_killed_tuples)) {
+                if (unlikely(!page_all_frozen && ItemIdIsDead(iid) && scan->ignore_killed_tuples)) {
                     offnum = OffsetNumberNext(offnum);
                     continue;
                 }
                 itup = (IndexTuple)PageGetItem(page, iid);
+                if (likely(page_all_frozen)) {
+                    if (UBTreeTupleIsPosting(itup)) {
+                        ubt_save_posting_items(scan->indexRelation, so, &itemIndex, offnum, itup,
+                            heapOid, scan->xs_want_itup, true, &postingLayout, &hasPostingLayout, false);
+                    } else if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
+                        ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                        itemIndex++;
+                    }
+                    offnum = OffsetNumberNext(offnum);
+                    continue;
+                }
                 if (likely(!ItemIdIsDead(iid))) {
                     UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
                     if (likely(uxid->xmax == InvalidTransactionId &&
                                (IndexItemIdIsFrozen(iid) ||
                                 (uxid->xmin != InvalidTransactionId && uxid->xmin == cached_vis_xmin)))) {
-                        ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
-                        itemIndex++;
+                        if (UBTreeTupleIsPosting(itup)) {
+                            ubt_save_posting_items(scan->indexRelation, so, &itemIndex, offnum, itup,
+                                heapOid, scan->xs_want_itup, true, &postingLayout, &hasPostingLayout, false);
+                        } else if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
+                            ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                            itemIndex++;
+                        }
                         offnum = OffsetNumberNext(offnum);
                         continue;
                     }
@@ -1895,16 +2281,28 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
                 bool needRecheck = false;
                 itup = UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
                 if (itup != NULL) {
-                    if (!needRecheck && !ItemIdIsDead(iid)) {
+                    if (UBTreeTupleIsPosting(itup)) {
+                        if (!needRecheck && !ItemIdIsDead(iid)) {
+                            UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
+                            if (uxid->xmax == InvalidTransactionId && uxid->xmin != InvalidTransactionId) {
+                                cached_vis_xmin = uxid->xmin;
+                            }
+                        }
+                        ubt_save_posting_items(scan->indexRelation, so, &itemIndex, offnum, itup,
+                            heapOid, scan->xs_want_itup, true, &postingLayout, &hasPostingLayout, needRecheck);
+                    } else if (!needRecheck && !ItemIdIsDead(iid)) {
                         UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
                         if (uxid->xmax == InvalidTransactionId && uxid->xmin != InvalidTransactionId) {
                             cached_vis_xmin = uxid->xmin;
                         }
-                        ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
-                    } else {
+                        if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
+                            ubt_save_item_fast(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup);
+                            itemIndex++;
+                        }
+                    } else if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
                         UBTreeSaveItem(so, itemIndex, offnum, itup, heapOid, scan->xs_want_itup, needRecheck);
+                        itemIndex++;
                     }
-                    itemIndex++;
                 }
                 offnum = OffsetNumberNext(offnum);
             }
@@ -1913,15 +2311,20 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
                 bool needRecheck = false;
                 itup = UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
                 if (itup != NULL) {
-                    /* Get partition oid for global partition index */
-                    isnull = false;
-                    partOid = scan->xs_want_ext_oid
-                              ? DatumGetUInt32(index_getattr(itup, PartitionOidAttr, tupdesc, &isnull))
-                              : heapOid;
-                    Assert(!isnull);
-                    /* tuple passes all scan key conditions, so remember it */
-                    UBTreeSaveItem(so, itemIndex, offnum, itup, partOid, scan->xs_want_itup, needRecheck);
-                    itemIndex++;
+                    if (UBTreeTupleIsPosting(itup)) {
+                        ubt_save_posting_items(scan->indexRelation, so, &itemIndex, offnum, itup,
+                            heapOid, scan->xs_want_itup, true, &postingLayout, &hasPostingLayout, needRecheck);
+                    } else if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
+                        /* Get partition oid for global partition index */
+                        isnull = false;
+                        partOid = scan->xs_want_ext_oid
+                                  ? DatumGetUInt32(index_getattr(itup, PartitionOidAttr, tupdesc, &isnull))
+                                  : heapOid;
+                        Assert(!isnull);
+                        /* tuple passes all scan key conditions, so remember it */
+                        UBTreeSaveItem(so, itemIndex, offnum, itup, partOid, scan->xs_want_itup, needRecheck);
+                        itemIndex++;
+                    }
                 }
                 if (!continuescan) {
                     /* try to log remain tuples */
@@ -1935,13 +2338,13 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
             }
         }
 
-        Assert(itemIndex <= MaxIndexTuplesPerPage);
+        Assert(itemIndex <= MAX_TIDS_PER_BTREE_PAGE);
         so->currPos.firstItem = 0;
         so->currPos.lastItem = itemIndex - 1;
         so->currPos.itemIndex = 0;
     } else {
         /* load items[] in descending order */
-        itemIndex = MaxIndexTuplesPerPage;
+        itemIndex = MAX_TIDS_PER_BTREE_PAGE;
 
         offnum = Min(offnum, maxoff);
 
@@ -1952,14 +2355,19 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
             bool needRecheck = false;
             itup = UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
             if (itup != NULL) {
-                isnull = false;
-                partOid = scan->xs_want_ext_oid
-                          ? DatumGetUInt32(index_getattr(itup, PartitionOidAttr, tupdesc, &isnull))
-                          : heapOid;
-                Assert(!isnull);
-                /* tuple passes all scan key conditions, so remember it */
-                itemIndex--;
-                UBTreeSaveItem(so, itemIndex, offnum, itup, partOid, scan->xs_want_itup, needRecheck);
+                if (UBTreeTupleIsPosting(itup)) {
+                    ubt_save_posting_items(scan->indexRelation, so, &itemIndex, offnum, itup,
+                        heapOid, scan->xs_want_itup, false, &postingLayout, &hasPostingLayout, needRecheck);
+                } else if (ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
+                    isnull = false;
+                    partOid = scan->xs_want_ext_oid
+                              ? DatumGetUInt32(index_getattr(itup, PartitionOidAttr, tupdesc, &isnull))
+                              : heapOid;
+                    Assert(!isnull);
+                    /* tuple passes all scan key conditions, so remember it */
+                    itemIndex--;
+                    UBTreeSaveItem(so, itemIndex, offnum, itup, partOid, scan->xs_want_itup, needRecheck);
+                }
             }
             if (!continuescan) {
                 /* try to log remain tuples */
@@ -1974,8 +2382,8 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
 
         Assert(itemIndex >= 0);
         so->currPos.firstItem = itemIndex;
-        so->currPos.lastItem = MaxIndexTuplesPerPage - 1;
-        so->currPos.itemIndex = MaxIndexTuplesPerPage - 1;
+        so->currPos.lastItem = MAX_TIDS_PER_BTREE_PAGE - 1;
+        so->currPos.itemIndex = MAX_TIDS_PER_BTREE_PAGE - 1;
     }
     return (so->currPos.firstItem <= so->currPos.lastItem);
 }
@@ -1993,10 +2401,8 @@ static void UBTreeSaveItem(BTScanOpaque so, int itemIndex, OffsetNumber offnum, 
     currItem->needRecheck = needRecheck;
 
     if (needRecheck) {
-        if (!so->currTuples) {
-            so->currTuples = (char*)palloc(BLCKSZ);
-        }
         Size itupsz = IndexTupleSize(itup);
+        ubt_ensure_curr_tuples(so, (Size)so->currPos.nextTupleOffset + MAXALIGN(itupsz));
         currItem->tupleOffset = (uint16)so->currPos.nextTupleOffset;
         errno_t rc = memcpy_s(so->currTuples + so->currPos.nextTupleOffset, itupsz, itup, itupsz);
         securec_check(rc, "\0", "\0");
@@ -2057,9 +2463,23 @@ static bool UBTreeStepPage(IndexScanDesc scan, ScanDirection dir)
     /* we must have the buffer pinned and locked */
     Assert(BufferIsValid(so->currPos.buf));
 
-    /* Before leaving current page, deal with any killed items */
-    if (so->numKilled > 0)
-        _bt_killitems(scan, true);
+    /* Before leaving current page, deal with any killed items (skip posting tuples) */
+    if (so->numKilled > 0) {
+        Page kpage = BufferGetPage(so->currPos.buf);
+        int kept = 0;
+        for (int ki = 0; ki < so->numKilled; ki++) {
+            OffsetNumber koff = so->currPos.items[so->killedItems[ki]].indexOffset;
+            if (koff >= FirstOffsetNumber && koff <= PageGetMaxOffsetNumber(kpage)) {
+                IndexTuple kit = (IndexTuple)PageGetItem(kpage, PageGetItemId(kpage, koff));
+                if (!UBTreeTupleIsPosting(kit)) {
+                    so->killedItems[kept++] = so->killedItems[ki];
+                }
+            }
+        }
+        so->numKilled = kept;
+        if (so->numKilled > 0)
+            _bt_killitems(scan, true);
+    }
 
     /*
      * Before we modify currPos, make a copy of the page data if there was a
@@ -2477,4 +2897,1115 @@ int ubtgraphnextblock(IndexScanDesc scan, BlockNumber heapblk, IndexTuple *items
         pgstat_count_index_tuples(scan->indexRelation, count);
     }
     return count;
+}
+
+/* -------------------------------------------------------------------------
+ * General-Purpose Zero-Copy Sorted Multi-Key Covering Batch Probe Engine
+ * for UBTree RCR (supports both posting-compressed & normal leaf pages).
+ *
+ * - Persistent scan-local Level-1 internal route cache (100% concurrency-safe
+ *   via Lehman-Yao right-link & disjoint leaf key-range validation).
+ * - Adaptive Sequential Leaf-Chain Sweep when probe batch is dense relative
+ *   to leaf page count (classic Semi-Join / Index Leaf-Scan switch).
+ * - Zero IndexTuple copy, zero ArrayType allocation, zero currTuples memcpy,
+ *   page-level UBTP_ALL_FROZEN fast path, full MVCC + SSI predicate locking.
+ * -------------------------------------------------------------------------
+ */
+static void ubt_populate_l1_cache(Relation rel, Page page, BlockNumber blkno, BTGraphL1Cache *dir)
+{
+    if (dir == NULL) {
+        return;
+    }
+    UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+    OffsetNumber minoff = P_FIRSTDATAKEY(opaque);
+    OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+    int nentries = (int)(maxoff - minoff + 1);
+
+    if (P_ISLEAF(opaque) || opaque->btpo.level != 1 || nentries < 2 || nentries > BT_GRAPH_L1_MAX_ENTRIES) {
+        return;
+    }
+
+    bool has_hikey = !P_RIGHTMOST(opaque);
+    int64 hikey_val = 0;
+    if (has_hikey) {
+        IndexTuple hikey = (IndexTuple)PageGetItem(page, PageGetItemId(page, P_HIKEY));
+        if (IndexTupleHasNulls(hikey) || UBTreeTupleGetNAtts(hikey, rel) < 1) {
+            return;
+        }
+        memcpy(&hikey_val, (char *)hikey + MAXALIGN(sizeof(IndexTupleData)), sizeof(hikey_val));
+    }
+
+    /* Find existing slot for blkno, or allocate/evict one in dir's memory context. */
+    int existing = -1;
+    for (uint32 i = 0; i < dir->npages; i++) {
+        if (dir->pages[i]->blkno == blkno) {
+            existing = (int)i;
+            break;
+        }
+    }
+
+    BTGraphL1Page *lp = NULL;
+    if (existing >= 0) {
+        lp = dir->pages[existing];
+        /* Remove from sorted array before re-inserting in updated min_key order. */
+        if ((uint32)(existing + 1) < dir->npages) {
+            memmove(&dir->pages[existing], &dir->pages[existing + 1],
+                    sizeof(BTGraphL1Page *) * (dir->npages - 1 - existing));
+        }
+        dir->npages--;
+    } else if (dir->npages < BT_GRAPH_L1_DIR_MAX_PAGES) {
+        MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(dir));
+        lp = (BTGraphL1Page *)palloc(sizeof(BTGraphL1Page));
+        MemoryContextSwitchTo(old);
+    } else {
+        uint32 ev = dir->evict_cursor++ % dir->npages;
+        lp = dir->pages[ev];
+        if (ev + 1 < dir->npages) {
+            memmove(&dir->pages[ev], &dir->pages[ev + 1],
+                    sizeof(BTGraphL1Page *) * (dir->npages - 1 - ev));
+        }
+        dir->npages--;
+    }
+
+    /* Item 0 is minus-infinity downlink; items 1..nentries-1 carry separator keys. */
+    IndexTuple it0 = (IndexTuple)PageGetItem(page, PageGetItemId(page, minoff));
+    lp->keys[0] = PG_INT64_MIN;
+    lp->children[0] = UBTreeTupleGetDownLink(it0);
+
+    for (int i = 1; i < nentries; i++) {
+        IndexTuple it = (IndexTuple)PageGetItem(page, PageGetItemId(page, (OffsetNumber)(minoff + i)));
+        if (IndexTupleHasNulls(it) || UBTreeTupleGetNAtts(it, rel) < 1) {
+            pfree(lp);
+            return;
+        }
+        int64 kval;
+        memcpy(&kval, (char *)it + MAXALIGN(sizeof(IndexTupleData)), sizeof(kval));
+        lp->keys[i] = kval;
+        lp->children[i] = UBTreeTupleGetDownLink(it);
+    }
+
+    lp->blkno = blkno;
+    lp->count = nentries;
+    lp->has_hikey = has_hikey;
+    lp->hikey = hikey_val;
+    lp->min_key = P_LEFTMOST(opaque) ? PG_INT64_MIN : lp->keys[1];
+
+    /* Keep dir->pages sorted by min_key for O(log npages) lookup. */
+    uint32 pos = 0;
+    while (pos < dir->npages && dir->pages[pos]->min_key < lp->min_key) {
+        pos++;
+    }
+    if (pos < dir->npages) {
+        memmove(&dir->pages[pos + 1], &dir->pages[pos], sizeof(BTGraphL1Page *) * (dir->npages - pos));
+    }
+    dir->pages[pos] = lp;
+    dir->npages++;
+    dir->last_hit_idx = pos;
+}
+
+static inline BTGraphL1Page *ubt_l1_dir_find(BTGraphL1Cache *dir, int64 target, uint32 *idx_out)
+{
+    if (dir == NULL || dir->npages == 0) {
+        return NULL;
+    }
+    if (dir->last_hit_idx < dir->npages) {
+        BTGraphL1Page *lp = dir->pages[dir->last_hit_idx];
+        if (target >= lp->min_key && (!lp->has_hikey || target <= lp->hikey)) {
+            *idx_out = dir->last_hit_idx;
+            return lp;
+        }
+    }
+    uint32 lo = 0;
+    uint32 hi = dir->npages;
+    while (lo < hi) {
+        uint32 mid = (lo + hi) >> 1;
+        if (dir->pages[mid]->min_key <= target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) {
+        return NULL;
+    }
+    uint32 cand = lo - 1;
+    BTGraphL1Page *lp = dir->pages[cand];
+    if (target >= lp->min_key && (!lp->has_hikey || target <= lp->hikey)) {
+        dir->last_hit_idx = cand;
+        *idx_out = cand;
+        return lp;
+    }
+    return NULL;
+}
+
+static Buffer ubt_seek_leaf_int8_l1(Relation rel, BTScanInsert key, BTGraphL1Cache *dir,
+    int64 target, BlockNumber nblocks)
+{
+    key->scankeys[0].sk_argument = Int64GetDatum(target);
+
+    uint32 dir_idx = 0;
+    BTGraphL1Page *lp = ubt_l1_dir_find(dir, target, &dir_idx);
+    if (lp != NULL) {
+        /* Binary search cached L1 separators in CPU L1 cache (zero buffer locks!). */
+        int lo = (lp->min_key == PG_INT64_MIN) ? 1 : 2;
+        int hi = lp->count;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (lp->keys[mid] < target) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        int idx = lo - 1;
+        /* Only use direct jump if strictly past separator and block is within relation bounds. */
+        if ((idx == 0 || lp->keys[idx] < target) && lp->children[idx] < nblocks) {
+            BlockNumber child = lp->children[idx];
+            Buffer buf = _bt_getbuf(rel, child, BT_READ);
+            Page page = BufferGetPage(buf);
+            UBTPageOpaqueInternal op = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+            if (likely(P_ISLEAF(op) && !P_IGNORE(op))) {
+                buf = UBTreeMoveRight(rel, key, buf, false, NULL, BT_READ, InvalidBlockNumber);
+                page = BufferGetPage(buf);
+                op = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+                OffsetNumber minoff = P_FIRSTDATAKEY(op);
+                OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+                if (likely(P_ISLEAF(op) && !P_IGNORE(op))) {
+                    if (P_LEFTMOST(op)) {
+                        return buf;
+                    }
+                    if (minoff <= maxoff) {
+                        IndexTuple first = (IndexTuple)PageGetItem(page, PageGetItemId(page, minoff));
+                        if (likely(!IndexTupleHasNulls(first))) {
+                            int64 fval;
+                            memcpy(&fval, (char *)first + MAXALIGN(sizeof(IndexTupleData)), sizeof(fval));
+                            if (fval < target ||
+                                (fval == target && idx > 0 && lp->keys[idx] < target &&
+                                 op->btpo_prev == lp->children[idx - 1])) {
+                                /* Disjoint lower bound proves no matching key can exist left of this leaf. */
+                                return buf;
+                            }
+                        }
+                    } else if (idx > 0 && lp->keys[idx] < target && op->btpo_prev == lp->children[idx - 1]) {
+                        return buf;
+                    }
+                }
+            }
+            /* Stale/split/recycled leaf: evict this L1 page entry & fall back to exact root descent. */
+            _bt_relbuf(rel, buf);
+            pfree(lp);
+            if (dir_idx + 1 < dir->npages) {
+                memmove(&dir->pages[dir_idx], &dir->pages[dir_idx + 1],
+                        sizeof(BTGraphL1Page *) * (dir->npages - 1 - dir_idx));
+            }
+            dir->npages--;
+            dir->last_hit_idx = 0;
+        }
+    }
+
+    /* Full descent from fast root, populating L1 cache when passing through level 1. */
+    Buffer buf = UBTreeGetRoot(rel, BT_READ);
+    if (unlikely(!BufferIsValid(buf))) {
+        return InvalidBuffer;
+    }
+
+    for (;;) {
+        buf = UBTreeMoveRight(rel, key, buf, false, NULL, BT_READ, InvalidBlockNumber);
+        Page page = BufferGetPage(buf);
+        UBTPageOpaqueInternal op = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+        if (P_ISLEAF(op)) {
+            return buf;
+        }
+        OffsetNumber offnum = UBTreeBinarySearch(rel, key, buf, false);
+        IndexTuple itup = (IndexTuple)PageGetItem(page, PageGetItemId(page, offnum));
+        BlockNumber child = UBTreeTupleGetDownLink(itup);
+        BlockNumber par_blkno = BufferGetBlockNumber(buf);
+        if (dir != NULL && op->btpo.level == 1) {
+            ubt_populate_l1_cache(rel, page, par_blkno, dir);
+        }
+        buf = _bt_relandgetbuf(rel, buf, child, BT_READ, par_blkno);
+    }
+}
+
+/*
+ * Validated L1-cached direct leaf seek for BT_WRITE (INSERT & DELETE).
+ * Strictly verifies under leaf BT_WRITE lock:
+ *   1. P_ISLEAF && !P_IGNORE && !P_INCOMPLETE_SPLIT
+ *   2. Lower bound: P_LEFTMOST || first_key < target
+ *   3. Upper bound: P_RIGHTMOST || target < hikey
+ *   4. Free space headroom: guarantees no leaf split (no BTStack needed).
+ * On any miss or boundary condition, cleanly falls back to full UBTreeSearch.
+ */
+bool UBTreeTrySeekLeafWriteInt8L1(Relation rel, BTScanInsert itup_key, Buffer *bufP,
+    bool for_insert, Size itemsz, bool *from_l1)
+{
+    *from_l1 = false;
+    if (rel == NULL || rel->rd_index == NULL || itup_key == NULL ||
+        !RelationIsUBTree(rel) || UBTreeIndexIsPCRType(rel) ||
+        RelationIsGlobalIndex(rel) || !itup_key->heapkeyspace || itup_key->keysz < 1 ||
+        RelationGetNamespace(rel) == PG_CATALOG_NAMESPACE ||
+        RelationGetNamespace(rel) == PG_TOAST_NAMESPACE ||
+        rel->rd_rel->relisshared) {
+        return false;
+    }
+    if ((itup_key->scankeys[0].sk_flags & SK_ISNULL) != 0 ||
+        (rel->rd_indoption[0] & INDOPTION_DESC) != 0 ||
+        TupleDescAttr(RelationGetDescr(rel), 0)->atttypid != INT8OID) {
+        return false;
+    }
+
+    BTGraphL1Cache *dir = (BTGraphL1Cache *)GgcSessionUbtL1CacheGet(&rel->rd_node);
+    if (dir == NULL || dir->npages == 0) {
+        return false;
+    }
+
+    int64 target = DatumGetInt64(itup_key->scankeys[0].sk_argument);
+    uint32 dir_idx = 0;
+    BTGraphL1Page *lp = ubt_l1_dir_find(dir, target, &dir_idx);
+    if (lp == NULL) {
+        return false;
+    }
+
+    int lo = (lp->min_key == PG_INT64_MIN) ? 1 : 2;
+    int hi = lp->count;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (lp->keys[mid] < target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    int idx = lo - 1;
+    if (idx > 0 && lp->keys[idx] >= target) {
+        return false;
+    }
+
+    BlockNumber child = lp->children[idx];
+    BlockNumber nblocks = RelationGetNumberOfBlocksInFork(rel, MAIN_FORKNUM);
+    if (child == InvalidBlockNumber || child >= nblocks) {
+        return false;
+    }
+
+    Buffer buf = _bt_getbuf(rel, child, BT_WRITE);
+    Page page = BufferGetPage(buf);
+    UBTPageOpaqueInternal op = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+    if (unlikely(!P_ISLEAF(op) || P_IGNORE(op) || P_INCOMPLETE_SPLIT(op))) {
+        bool stale = (!P_ISLEAF(op) || P_IGNORE(op));
+        _bt_relbuf(rel, buf);
+        if (stale) {
+            pfree(lp);
+            if (dir_idx + 1 < dir->npages) {
+                memmove(&dir->pages[dir_idx], &dir->pages[dir_idx + 1],
+                        sizeof(BTGraphL1Page *) * (dir->npages - 1 - dir_idx));
+            }
+            dir->npages--;
+            dir->last_hit_idx = 0;
+        }
+        return false;
+    }
+
+    /* Check strict upper bound (target < hikey, or rightmost leaf). */
+    if (!P_RIGHTMOST(op)) {
+        IndexTuple hikey = (IndexTuple)PageGetItem(page, PageGetItemId(page, P_HIKEY));
+        if (IndexTupleHasNulls(hikey) || UBTreeTupleGetNAtts(hikey, rel) < 1) {
+            _bt_relbuf(rel, buf);
+            return false;
+        }
+        int64 hval;
+        memcpy(&hval, (char *)hikey + MAXALIGN(sizeof(IndexTupleData)), sizeof(hval));
+        if (target >= hval) {
+            _bt_relbuf(rel, buf);
+            return false;
+        }
+    }
+
+    /* Check strict lower bound (P_LEFTMOST, or first_key < target). */
+    if (!P_LEFTMOST(op)) {
+        OffsetNumber minoff = P_FIRSTDATAKEY(op);
+        OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+        if (minoff > maxoff) {
+            _bt_relbuf(rel, buf);
+            return false;
+        }
+        IndexTuple first = (IndexTuple)PageGetItem(page, PageGetItemId(page, minoff));
+        if (IndexTupleHasNulls(first)) {
+            _bt_relbuf(rel, buf);
+            return false;
+        }
+        int64 fval;
+        memcpy(&fval, (char *)first + MAXALIGN(sizeof(IndexTupleData)), sizeof(fval));
+        if (fval >= target) {
+            _bt_relbuf(rel, buf);
+            return false;
+        }
+    }
+
+    /* Ensure ample free space so neither insert nor posting split/delete needs a leaf split. */
+    Size need_free = for_insert ? (itemsz + 64) : (Size)128;
+    if (PageGetFreeSpace(page) < need_free) {
+        _bt_relbuf(rel, buf);
+        return false;
+    }
+
+    *bufP = buf;
+    *from_l1 = true;
+    return true;
+}
+
+static inline bool ubt_batch_tuple_visible(IndexScanDesc scan, Page page, UBTPageOpaqueInternal opaque,
+    OffsetNumber offnum, ItemId iid, IndexTuple itup, bool page_all_frozen,
+    ShortTransactionId *cached_vis_xmin)
+{
+    if (likely(page_all_frozen)) {
+        return true;
+    }
+    if (unlikely(ItemIdIsDead(iid))) {
+        return false;
+    }
+    UstoreIndexXid uxid = (UstoreIndexXid)UstoreIndexTupleGetXid(itup);
+    if (likely(uxid->xmax == InvalidTransactionId &&
+               (IndexItemIdIsFrozen(iid) ||
+                (uxid->xmin != InvalidTransactionId && uxid->xmin == *cached_vis_xmin)))) {
+        return true;
+    }
+    TransactionId xmin, xmax;
+    bool xminCommitted = false, xmaxCommitted = false;
+    bool isDead = UBTreeItupGetXminXmax(page, offnum, InvalidTransactionId,
+                                        &xmin, &xmax, &xminCommitted, &xmaxCommitted, false);
+    if (isDead) {
+        return false;
+    }
+    Snapshot snap = scan->xs_snapshot;
+    TransactionIdStatus ignore;
+    if (TransactionIdIsValid(xmax) &&
+        (xmax == FrozenTransactionId || XidVisibleInSnapshot(xmax, snap, &ignore, InvalidBuffer, NULL))) {
+        return false;
+    }
+    if (!TransactionIdIsValid(xmin) ||
+        (xmin != FrozenTransactionId && !XidVisibleInSnapshot(xmin, snap, &ignore, InvalidBuffer, NULL))) {
+        return false;
+    }
+    if (uxid->xmax == InvalidTransactionId && uxid->xmin != InvalidTransactionId) {
+        *cached_vis_xmin = uxid->xmin;
+    }
+    return true;
+}
+
+static inline OffsetNumber ubt_leaf_gallop_int8(Page page, OffsetNumber start, OffsetNumber maxoff, int64 target)
+{
+    OffsetNumber lo = start;
+    OffsetNumber hi = maxoff + 1;
+    uint32 step = 1;
+
+    while (lo < hi) {
+        OffsetNumber probe = (OffsetNumber)Min((uint32)start + step, (uint32)hi - 1);
+        IndexTuple pit = (IndexTuple)PageGetItem(page, PageGetItemId(page, probe));
+        if (unlikely(IndexTupleHasNulls(pit))) {
+            hi = probe;
+            break;
+        }
+        int64 pval;
+        memcpy(&pval, (char *)pit + MAXALIGN(sizeof(IndexTupleData)), sizeof(pval));
+        if (pval >= target) {
+            hi = probe;
+            break;
+        }
+        lo = probe + 1;
+        step <<= 1;
+    }
+    while (lo < hi) {
+        OffsetNumber mid = (OffsetNumber)((lo + hi) >> 1);
+        IndexTuple mit = (IndexTuple)PageGetItem(page, PageGetItemId(page, mid));
+        if (likely(!IndexTupleHasNulls(mit))) {
+            int64 mval;
+            memcpy(&mval, (char *)mit + MAXALIGN(sizeof(IndexTupleData)), sizeof(mval));
+            if (mval < target) {
+                lo = mid + 1;
+                continue;
+            }
+        }
+        hi = mid;
+    }
+    return lo;
+}
+
+bool UBTreeGraphBatchExpand(IndexScanDesc scan, const int64 *keys, uint32 nkeys,
+    int16 val1_off, bool val1_int8, int16 val2_off, bool val2_int8,
+    bool check_id_notnull, int16 id_attno,
+    UBTreeBatchEmitFunc emit, void *ctx,
+    uint64 *index_only_cnt, uint64 *heap_fetch_cnt,
+    UBTreeBatchSliceFunc emit_slice)
+{
+    if (scan == NULL || scan->opaque == NULL || scan->indexRelation == NULL ||
+        keys == NULL || nkeys == 0 || emit == NULL) {
+        return false;
+    }
+    Relation rel = scan->indexRelation;
+    if (!RelationIsUBTree(rel) || UBTreeIndexIsPCRType(rel) ||
+        scan->xs_snapshot == NULL || scan->xs_snapshot->satisfies != SNAPSHOT_MVCC ||
+        scan->xs_want_ext_oid || scan->parallelScan != NULL || scan->dop > 1 ||
+        (u_sess->attr.attr_common.XactReadOnly && u_sess->attr.attr_storage.enable_show_any_tuples) ||
+        u_sess->attr.attr_storage.index_trace_level >= TRACE_NORMAL ||
+        TransactionIdIsValid(GetTopTransactionIdIfAny())) {
+        return false;
+    }
+
+    TupleDesc tupdesc = RelationGetDescr(rel);
+    if (TupleDescAttr(tupdesc, 0)->atttypid != INT8OID ||
+        (rel->rd_indoption[0] & INDOPTION_DESC) != 0 ||
+        val1_off < 0 || !val1_int8) {
+        return false;
+    }
+
+    /* Map fixed tuple offsets back to exact attribute numbers for NULL-bitmap tuples. */
+    AttrNumber val1_attno = InvalidAttrNumber;
+    AttrNumber val2_attno = InvalidAttrNumber;
+    {
+        uint32 aoff = 0;
+        int natts = IndexRelationGetNumberOfAttributes(rel);
+        for (int a = 0; a < natts; a++) {
+            Form_pg_attribute att = TupleDescAttr(tupdesc, a);
+            if (att->attlen <= 0) {
+                break;
+            }
+            aoff = att_align_nominal(aoff, att->attalign);
+            if ((int16)aoff == val1_off && att->atttypid == INT8OID) {
+                val1_attno = (AttrNumber)(a + 1);
+            }
+            if (val2_off >= 0 && val2_int8 && (int16)aoff == val2_off && att->atttypid == INT8OID) {
+                val2_attno = (AttrNumber)(a + 1);
+            }
+            aoff += (uint32)att->attlen;
+        }
+        if (val1_attno == InvalidAttrNumber || (val2_off >= 0 && val2_int8 && val2_attno == InvalidAttrNumber)) {
+            return false;
+        }
+    }
+
+    BTScanOpaque so = (BTScanOpaque)scan->opaque;
+    if (so->graph_l1_cache == NULL) {
+        so->graph_l1_cache = (BTGraphL1Cache *)GgcSessionUbtL1CacheGet(&rel->rd_node);
+    }
+    BTGraphL1Cache *l1 = so->graph_l1_cache;
+
+    UBTreePostingLayout pl;
+    bool has_pl = UBTreeGetPostingLayout(rel, &pl);
+    int16 p_v1_off = -1;
+    int16 p_v2_off = -1;
+    if (has_pl) {
+        if (val1_off >= (int16)pl.include_data_off) {
+            p_v1_off = (int16)(sizeof(ItemPointerData) + (val1_off - (int16)pl.include_data_off));
+        }
+        if (val2_off >= 0 && val2_int8 && val2_off >= (int16)pl.include_data_off) {
+            p_v2_off = (int16)(sizeof(ItemPointerData) + (val2_off - (int16)pl.include_data_off));
+        }
+    }
+
+    BTScanInsertData inskey;
+    inskey.heapkeyspace = true;
+    inskey.anynullkeys = false;
+    inskey.nextkey = false;
+    inskey.pivotsearch = false;
+    inskey.graphint8 = true;
+    inskey.scantid = NULL;
+    inskey.keysz = 1;
+    FmgrInfo *cmpproc = index_getprocinfo(rel, 1, BTORDER_PROC);
+    ScanKeyEntryInitializeWithInfo(&inskey.scankeys[0], 0, 1, InvalidStrategy,
+                                   INT8OID, InvalidOid, cmpproc, Int64GetDatum(keys[0]));
+
+    pgstat_count_index_scan(rel);
+
+    bool is_ssi = IsolationIsSerializable();
+    BlockNumber nblocks = RelationGetNumberOfBlocks(rel);
+    bool dense_sweep = (nkeys >= 256 && nblocks > 4 && (uint64)nkeys * 3 >= (uint64)nblocks * 2);
+    uint64 emitted = 0;
+    uint32 ki = 0;
+    uint32 sibling_streak = 0;
+
+    Buffer buf = ubt_seek_leaf_int8_l1(rel, &inskey, l1, keys[0], nblocks);
+    if (!BufferIsValid(buf)) {
+        if (unlikely(is_ssi)) {
+            PredicateLockRelation(rel, scan->xs_snapshot);
+        }
+        return true;
+    }
+
+    while (ki < nkeys && BufferIsValid(buf)) {
+        CHECK_FOR_INTERRUPTS();
+        Page page = BufferGetPage(buf);
+        UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+        if (unlikely(P_IGNORE(opaque))) {
+            BlockNumber next = opaque->btpo_next;
+            _bt_relbuf(rel, buf);
+            if (next == P_NONE) {
+                break;
+            }
+            buf = dense_sweep ? _bt_getbuf(rel, next, BT_READ)
+                              : ubt_seek_leaf_int8_l1(rel, &inskey, l1, keys[ki], nblocks);
+            continue;
+        }
+
+        if (unlikely(is_ssi)) {
+            PredicateLockPage(rel, BufferGetBlockNumber(buf), scan->xs_snapshot);
+        }
+
+        OffsetNumber minoff = P_FIRSTDATAKEY(opaque);
+        OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+        bool has_hikey = !P_RIGHTMOST(opaque);
+        int64 hikey_val = 0;
+        bool hikey_valid = false;
+        if (has_hikey) {
+            IndexTuple hikey = (IndexTuple)PageGetItem(page, PageGetItemId(page, P_HIKEY));
+            if (likely(!IndexTupleHasNulls(hikey) && UBTreeTupleGetNAtts(hikey, rel) >= 1)) {
+                memcpy(&hikey_val, (char *)hikey + MAXALIGN(sizeof(IndexTupleData)), sizeof(hikey_val));
+                hikey_valid = true;
+            }
+        }
+
+        if (minoff <= maxoff) {
+            /* Fast lower-bound check: advance ki past keys strictly smaller than page's first key. */
+            IndexTuple first_it = (IndexTuple)PageGetItem(page, PageGetItemId(page, minoff));
+            if (likely(!IndexTupleHasNulls(first_it))) {
+                int64 first_k;
+                memcpy(&first_k, (char *)first_it + MAXALIGN(sizeof(IndexTupleData)), sizeof(first_k));
+                if (first_k > keys[nkeys - 1]) {
+                    _bt_relbuf(rel, buf);
+                    buf = InvalidBuffer;
+                    break;
+                }
+                if (keys[ki] < first_k) {
+                    /* Gallop/binary-search forward in keys[] to first key >= first_k. */
+                    uint32 lo = ki + 1, hi = nkeys, step = 1;
+                    while (lo < hi) {
+                        uint32 p = Min(ki + step, hi - 1);
+                        if (keys[p] >= first_k) {
+                            hi = p;
+                            break;
+                        }
+                        lo = p + 1;
+                        step <<= 1;
+                    }
+                    while (lo < hi) {
+                        uint32 m = (lo + hi) >> 1;
+                        if (keys[m] < first_k) {
+                            lo = m + 1;
+                        } else {
+                            hi = m;
+                        }
+                    }
+                    ki = lo;
+                    if (ki >= nkeys) {
+                        _bt_relbuf(rel, buf);
+                        buf = InvalidBuffer;
+                        break;
+                    }
+                }
+            }
+
+            if (!hikey_valid || keys[ki] <= hikey_val) {
+                bool page_all_frozen = P_ALL_FROZEN(opaque);
+                ShortTransactionId cached_vis_xmin = InvalidTransactionId;
+                OffsetNumber off = minoff;
+
+                while (ki < nkeys && off <= maxoff) {
+                    int64 target = keys[ki];
+                    if (hikey_valid && target > hikey_val) {
+                        break;
+                    }
+                    /* Advance off to first tuple >= target. */
+                    IndexTuple cur_it = (IndexTuple)PageGetItem(page, PageGetItemId(page, off));
+                    if (likely(!IndexTupleHasNulls(cur_it))) {
+                        int64 ck;
+                        memcpy(&ck, (char *)cur_it + MAXALIGN(sizeof(IndexTupleData)), sizeof(ck));
+                        if (ck < target) {
+                            off = ubt_leaf_gallop_int8(page, OffsetNumberNext(off), maxoff, target);
+                        }
+                    }
+
+                    /* Drain all tuples on this page matching target. */
+                    while (off <= maxoff) {
+                        ItemId iid = PageGetItemId(page, off);
+                        IndexTuple it = (IndexTuple)PageGetItem(page, iid);
+                        if (unlikely(IndexTupleHasNulls(it))) {
+                            bool isnull = false;
+                            int64 ak = DatumGetInt64(index_getattr(it, 1, tupdesc, &isnull));
+                            if (isnull || ak < target) {
+                                off = OffsetNumberNext(off);
+                                continue;
+                            }
+                            if (ak > target) {
+                                break;
+                            }
+                        } else {
+                            int64 ak;
+                            memcpy(&ak, (char *)it + MAXALIGN(sizeof(IndexTupleData)), sizeof(ak));
+                            if (ak < target) {
+                                off = OffsetNumberNext(off);
+                                continue;
+                            }
+                            if (ak > target) {
+                                break;
+                            }
+                        }
+
+                        if (ubt_batch_tuple_visible(scan, page, opaque, off, iid, it,
+                                                    page_all_frozen, &cached_vis_xmin)) {
+                            if (UBTreeTupleIsPosting(it)) {
+                                uint16 npost = UBTreeTupleGetNPosting(it);
+                                uint16 esz = UBTreeTupleGetPostingEntrySize(it);
+                                char *ep = UBTreeTupleGetPostingBase(it);
+                                if (p_v1_off >= 0 && (val2_off < 0 || p_v2_off >= 0)) {
+                                    if (likely(!is_ssi && emit_slice != NULL)) {
+                                        emit_slice(ki, ep, npost, esz, p_v1_off, p_v2_off, ctx);
+                                    } else {
+                                        for (uint16 j = 0; j < npost; j++, ep += esz) {
+                                            int64 v1 = 0, v2 = 0;
+                                            memcpy(&v1, ep + p_v1_off, sizeof(v1));
+                                            if (p_v2_off >= 0) {
+                                                memcpy(&v2, ep + p_v2_off, sizeof(v2));
+                                            }
+                                            if (unlikely(is_ssi)) {
+                                                PredicateLockPage(scan->heapRelation,
+                                                    ItemPointerGetBlockNumber((ItemPointer)ep),
+                                                    scan->xs_snapshot);
+                                            }
+                                            emit(ki, v1, v2, (ItemPointer)ep, ctx);
+                                        }
+                                    }
+                                    emitted += npost;
+                                } else {
+                                    char tmpbuf[UBTDefaultMaxItemSize];
+                                    for (uint16 j = 0; j < npost; j++) {
+                                        IndexTuple ut = (IndexTuple)tmpbuf;
+                                        UBTreePostingUnpackTuple(&pl, it, j, ut);
+                                        int64 v1 = 0, v2 = 0;
+                                        memcpy(&v1, (char *)ut + MAXALIGN(sizeof(IndexTupleData)) + val1_off, sizeof(v1));
+                                        if (val2_off >= 0 && val2_int8) {
+                                            memcpy(&v2, (char *)ut + MAXALIGN(sizeof(IndexTupleData)) + val2_off, sizeof(v2));
+                                        }
+                                        emit(ki, v1, v2, &ut->t_tid, ctx);
+                                    }
+                                    emitted += npost;
+                                }
+                            } else {
+                                if (unlikely(check_id_notnull && IndexTupleHasNulls(it))) {
+                                    bool idnull = false;
+                                    (void)index_getattr(it, id_attno, tupdesc, &idnull);
+                                    if (idnull) {
+                                        _bt_relbuf(rel, buf);
+                                        ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                                            errmsg("visible graph edge has a null identity")));
+                                    }
+                                }
+                                int64 v1 = 0, v2 = 0;
+                                if (likely(!IndexTupleHasNulls(it))) {
+                                    memcpy(&v1, (char *)it + MAXALIGN(sizeof(IndexTupleData)) + val1_off, sizeof(v1));
+                                    if (val2_off >= 0 && val2_int8) {
+                                        memcpy(&v2, (char *)it + MAXALIGN(sizeof(IndexTupleData)) + val2_off, sizeof(v2));
+                                    }
+                                } else {
+                                    bool isnull1 = false;
+                                    Datum d1 = index_getattr(it, val1_attno, tupdesc, &isnull1);
+                                    if (isnull1) {
+                                        off = OffsetNumberNext(off);
+                                        continue;
+                                    }
+                                    v1 = DatumGetInt64(d1);
+                                    if (val2_attno != InvalidAttrNumber) {
+                                        bool isnull2 = false;
+                                        Datum d2 = index_getattr(it, val2_attno, tupdesc, &isnull2);
+                                        if (isnull2) {
+                                            _bt_relbuf(rel, buf);
+                                            ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                                                errmsg("null graph edge identity")));
+                                        }
+                                        v2 = DatumGetInt64(d2);
+                                    }
+                                }
+                                if (unlikely(is_ssi)) {
+                                    PredicateLockPage(scan->heapRelation,
+                                        ItemPointerGetBlockNumber(&it->t_tid),
+                                        scan->xs_snapshot);
+                                }
+                                emit(ki, v1, v2, &it->t_tid, ctx);
+                                emitted++;
+                            }
+                        }
+                        off = OffsetNumberNext(off);
+                    }
+
+                    /* If target may continue onto btpo_next (off > maxoff && target >= hikey_val), keep ki! */
+                    if (off > maxoff && has_hikey && (!hikey_valid || target >= hikey_val)) {
+                        break;
+                    }
+                    ki++;
+                }
+            }
+        }
+
+        if (ki >= nkeys) {
+            _bt_relbuf(rel, buf);
+            buf = InvalidBuffer;
+            break;
+        }
+
+        BlockNumber next_blk = opaque->btpo_next;
+        _bt_relbuf(rel, buf);
+        buf = InvalidBuffer;
+        if (next_blk == P_NONE) {
+            break;
+        }
+
+        /* Choose next page: sequential right-sibling step (dense sweep or key spans hikey) vs L1 seek. */
+        bool key_spans = has_hikey && (!hikey_valid || keys[ki] <= hikey_val);
+        if (dense_sweep || key_spans) {
+            buf = _bt_getbuf(rel, next_blk, BT_READ);
+        } else {
+            uint32 dummy_idx = 0;
+            if (ubt_l1_dir_find(l1, keys[ki], &dummy_idx) != NULL) {
+                buf = ubt_seek_leaf_int8_l1(rel, &inskey, l1, keys[ki], nblocks);
+            } else if (sibling_streak < 2) {
+                /* Optimistic right-sibling peek for nearby keys when L1 not yet populated. */
+                buf = _bt_getbuf(rel, next_blk, BT_READ);
+                Page np = BufferGetPage(buf);
+                UBTPageOpaqueInternal nop = (UBTPageOpaqueInternal)PageGetSpecialPointer(np);
+                if (!P_RIGHTMOST(nop) && !P_IGNORE(nop)) {
+                    IndexTuple nhk = (IndexTuple)PageGetItem(np, PageGetItemId(np, P_HIKEY));
+                    if (!IndexTupleHasNulls(nhk) && UBTreeTupleGetNAtts(nhk, rel) >= 1) {
+                        int64 nhv;
+                        memcpy(&nhv, (char *)nhk + MAXALIGN(sizeof(IndexTupleData)), sizeof(nhv));
+                        if (keys[ki] > nhv) {
+                            sibling_streak++;
+                            _bt_relbuf(rel, buf);
+                            buf = ubt_seek_leaf_int8_l1(rel, &inskey, l1, keys[ki], nblocks);
+                        } else {
+                            sibling_streak = 0;
+                        }
+                    }
+                }
+            } else {
+                buf = ubt_seek_leaf_int8_l1(rel, &inskey, l1, keys[ki], nblocks);
+            }
+        }
+    }
+
+    if (BufferIsValid(buf)) {
+        _bt_relbuf(rel, buf);
+    }
+    if (emitted > 0) {
+        pgstat_count_index_tuples(rel, emitted);
+    }
+    if (index_only_cnt != NULL) {
+        *index_only_cnt += emitted;
+    }
+    if (heap_fetch_cnt != NULL) {
+        (void)heap_fetch_cnt;
+    }
+    return true;
+}
+
+bool UBTreeGraphBatchExists(IndexScanDesc scan, const int64 *keys, uint32 nkeys,
+    bool *found_out, uint64 *index_only_cnt, uint64 *heap_fetch_cnt)
+{
+    if (scan == NULL || scan->opaque == NULL || scan->indexRelation == NULL ||
+        keys == NULL || nkeys == 0 || found_out == NULL) {
+        return false;
+    }
+    Relation rel = scan->indexRelation;
+    if (!RelationIsUBTree(rel) || UBTreeIndexIsPCRType(rel) ||
+        scan->xs_snapshot == NULL || scan->xs_snapshot->satisfies != SNAPSHOT_MVCC ||
+        scan->xs_want_ext_oid || scan->parallelScan != NULL || scan->dop > 1 ||
+        (u_sess->attr.attr_common.XactReadOnly && u_sess->attr.attr_storage.enable_show_any_tuples) ||
+        u_sess->attr.attr_storage.index_trace_level >= TRACE_NORMAL ||
+        TransactionIdIsValid(GetTopTransactionIdIfAny())) {
+        return false;
+    }
+
+    TupleDesc tupdesc = RelationGetDescr(rel);
+    if (TupleDescAttr(tupdesc, 0)->atttypid != INT8OID ||
+        (rel->rd_indoption[0] & INDOPTION_DESC) != 0) {
+        return false;
+    }
+
+    BTScanOpaque so = (BTScanOpaque)scan->opaque;
+    if (so->graph_l1_cache == NULL) {
+        so->graph_l1_cache = (BTGraphL1Cache *)GgcSessionUbtL1CacheGet(&rel->rd_node);
+    }
+    BTGraphL1Cache *l1 = so->graph_l1_cache;
+
+    BTScanInsertData inskey;
+    inskey.heapkeyspace = true;
+    inskey.anynullkeys = false;
+    inskey.nextkey = false;
+    inskey.pivotsearch = false;
+    inskey.graphint8 = true;
+    inskey.scantid = NULL;
+    inskey.keysz = 1;
+    FmgrInfo *cmpproc = index_getprocinfo(rel, 1, BTORDER_PROC);
+    ScanKeyEntryInitializeWithInfo(&inskey.scankeys[0], 0, 1, InvalidStrategy,
+                                   INT8OID, InvalidOid, cmpproc, Int64GetDatum(keys[0]));
+
+    pgstat_count_index_scan(rel);
+
+    bool is_ssi = IsolationIsSerializable();
+    BlockNumber nblocks = RelationGetNumberOfBlocks(rel);
+    bool dense_sweep = (nkeys >= 128 && nblocks > 4 && (uint64)nkeys * 3 >= (uint64)nblocks * 2);
+    uint64 found_cnt = 0;
+    uint32 ki = 0;
+
+    Buffer buf = ubt_seek_leaf_int8_l1(rel, &inskey, l1, keys[0], nblocks);
+    if (!BufferIsValid(buf)) {
+        if (unlikely(is_ssi)) {
+            PredicateLockRelation(rel, scan->xs_snapshot);
+        }
+        return true;
+    }
+
+    while (ki < nkeys && BufferIsValid(buf)) {
+        CHECK_FOR_INTERRUPTS();
+        Page page = BufferGetPage(buf);
+        UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+        if (unlikely(P_IGNORE(opaque))) {
+            BlockNumber next = opaque->btpo_next;
+            _bt_relbuf(rel, buf);
+            if (next == P_NONE) {
+                break;
+            }
+            buf = dense_sweep ? _bt_getbuf(rel, next, BT_READ)
+                              : ubt_seek_leaf_int8_l1(rel, &inskey, l1, keys[ki], nblocks);
+            continue;
+        }
+        if (unlikely(is_ssi)) {
+            PredicateLockPage(rel, BufferGetBlockNumber(buf), scan->xs_snapshot);
+        }
+
+        OffsetNumber minoff = P_FIRSTDATAKEY(opaque);
+        OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+        bool has_hikey = !P_RIGHTMOST(opaque);
+        int64 hikey_val = 0;
+        bool hikey_valid = false;
+        if (has_hikey) {
+            IndexTuple hikey = (IndexTuple)PageGetItem(page, PageGetItemId(page, P_HIKEY));
+            if (likely(!IndexTupleHasNulls(hikey) && UBTreeTupleGetNAtts(hikey, rel) >= 1)) {
+                memcpy(&hikey_val, (char *)hikey + MAXALIGN(sizeof(IndexTupleData)), sizeof(hikey_val));
+                hikey_valid = true;
+            }
+        }
+
+        if (minoff <= maxoff) {
+            IndexTuple first_it = (IndexTuple)PageGetItem(page, PageGetItemId(page, minoff));
+            if (likely(!IndexTupleHasNulls(first_it))) {
+                int64 first_k;
+                memcpy(&first_k, (char *)first_it + MAXALIGN(sizeof(IndexTupleData)), sizeof(first_k));
+                if (first_k > keys[nkeys - 1]) {
+                    _bt_relbuf(rel, buf);
+                    buf = InvalidBuffer;
+                    break;
+                }
+                while (ki < nkeys && keys[ki] < first_k) {
+                    ki++;
+                }
+                if (ki >= nkeys) {
+                    _bt_relbuf(rel, buf);
+                    buf = InvalidBuffer;
+                    break;
+                }
+            }
+
+            if (!hikey_valid || keys[ki] <= hikey_val) {
+                bool page_all_frozen = P_ALL_FROZEN(opaque);
+                ShortTransactionId cached_vis_xmin = InvalidTransactionId;
+                OffsetNumber off = minoff;
+
+                while (ki < nkeys && off <= maxoff) {
+                    int64 target = keys[ki];
+                    if (hikey_valid && target > hikey_val) {
+                        break;
+                    }
+                    off = ubt_leaf_gallop_int8(page, off, maxoff, target);
+                    while (off <= maxoff) {
+                        ItemId iid = PageGetItemId(page, off);
+                        IndexTuple it = (IndexTuple)PageGetItem(page, iid);
+                        if (unlikely(IndexTupleHasNulls(it))) {
+                            off = OffsetNumberNext(off);
+                            continue;
+                        }
+                        int64 ak;
+                        memcpy(&ak, (char *)it + MAXALIGN(sizeof(IndexTupleData)), sizeof(ak));
+                        if (ak < target) {
+                            off = OffsetNumberNext(off);
+                            continue;
+                        }
+                        if (ak > target) {
+                            break;
+                        }
+                        if (ubt_batch_tuple_visible(scan, page, opaque, off, iid, it,
+                                                    page_all_frozen, &cached_vis_xmin)) {
+                            if (unlikely(is_ssi)) {
+                                PredicateLockPage(scan->heapRelation,
+                                    ItemPointerGetBlockNumber(UBTreeTupleGetHeapTID(it)),
+                                    scan->xs_snapshot);
+                            }
+                            if (!found_out[ki]) {
+                                found_out[ki] = true;
+                                found_cnt++;
+                            }
+                            off = OffsetNumberNext(off);
+                            break;
+                        }
+                        off = OffsetNumberNext(off);
+                    }
+                    if (!found_out[ki] && off > maxoff && has_hikey && (!hikey_valid || target >= hikey_val)) {
+                        break;
+                    }
+                    ki++;
+                }
+            }
+        }
+
+        if (ki >= nkeys) {
+            _bt_relbuf(rel, buf);
+            buf = InvalidBuffer;
+            break;
+        }
+
+        BlockNumber next_blk = opaque->btpo_next;
+        _bt_relbuf(rel, buf);
+        buf = InvalidBuffer;
+        if (next_blk == P_NONE) {
+            break;
+        }
+        bool key_spans = has_hikey && (!hikey_valid || keys[ki] <= hikey_val);
+        buf = (dense_sweep || key_spans) ? _bt_getbuf(rel, next_blk, BT_READ)
+                                         : ubt_seek_leaf_int8_l1(rel, &inskey, l1, keys[ki], nblocks);
+    }
+
+    if (BufferIsValid(buf)) {
+        _bt_relbuf(rel, buf);
+    }
+    if (found_cnt > 0) {
+        pgstat_count_index_tuples(rel, found_cnt);
+    }
+    if (index_only_cnt != NULL) {
+        *index_only_cnt += found_cnt;
+    }
+    (void)heap_fetch_cnt;
+    return true;
+}
+
+/*
+ * General-purpose zero-copy full leaf-chain scan of an ascending int8 UBTree RCR
+ * index under an MVCC snapshot (used e.g. for vertex existence bitmap construction).
+ */
+bool UBTreeGraphScanAllInt8Keys(IndexScanDesc scan, uint32 max_keys,
+    UBTreeScanKeysFunc emit_keys, void *ctx, uint64 *index_only_cnt)
+{
+    if (scan == NULL || scan->indexRelation == NULL || emit_keys == NULL) {
+        return false;
+    }
+    Relation rel = scan->indexRelation;
+    if (!RelationIsUBTree(rel) || UBTreeIndexIsPCRType(rel) ||
+        scan->xs_snapshot == NULL || scan->xs_snapshot->satisfies != SNAPSHOT_MVCC ||
+        scan->xs_want_ext_oid || scan->parallelScan != NULL || scan->dop > 1 ||
+        IsolationIsSerializable() ||
+        (u_sess->attr.attr_common.XactReadOnly && u_sess->attr.attr_storage.enable_show_any_tuples) ||
+        u_sess->attr.attr_storage.index_trace_level >= TRACE_NORMAL ||
+        TransactionIdIsValid(GetTopTransactionIdIfAny())) {
+        return false;
+    }
+    TupleDesc tupdesc = RelationGetDescr(rel);
+    if (TupleDescAttr(tupdesc, 0)->atttypid != INT8OID ||
+        (rel->rd_indoption[0] & INDOPTION_DESC) != 0) {
+        return false;
+    }
+
+    pgstat_count_index_scan(rel);
+
+    Buffer buf = UBTreeGetEndPoint(rel, 0, false);
+    if (!BufferIsValid(buf)) {
+        return true;
+    }
+
+    int64 batch[512];
+    uint32 nbatch = 0;
+    uint64 total = 0;
+    bool ok = true;
+
+    while (BufferIsValid(buf) && ok) {
+        CHECK_FOR_INTERRUPTS();
+        Page page = BufferGetPage(buf);
+        UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+        if (likely(!P_IGNORE(opaque))) {
+            OffsetNumber minoff = P_FIRSTDATAKEY(opaque);
+            OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+            bool page_all_frozen = P_ALL_FROZEN(opaque);
+            ShortTransactionId cached_vis_xmin = InvalidTransactionId;
+
+            for (OffsetNumber off = minoff; off <= maxoff; off = OffsetNumberNext(off)) {
+                ItemId iid = PageGetItemId(page, off);
+                IndexTuple it = (IndexTuple)PageGetItem(page, iid);
+                if (unlikely(IndexTupleHasNulls(it))) {
+                    bool isnull = false;
+                    Datum d = index_getattr(it, 1, tupdesc, &isnull);
+                    if (isnull) {
+                        continue;
+                    }
+                    if (!ubt_batch_tuple_visible(scan, page, opaque, off, iid, it,
+                                                 page_all_frozen, &cached_vis_xmin)) {
+                        continue;
+                    }
+                    batch[nbatch++] = DatumGetInt64(d);
+                    total++;
+                } else {
+                    if (!ubt_batch_tuple_visible(scan, page, opaque, off, iid, it,
+                                                 page_all_frozen, &cached_vis_xmin)) {
+                        continue;
+                    }
+                    int64 k;
+                    memcpy(&k, (char *)it + MAXALIGN(sizeof(IndexTupleData)), sizeof(k));
+                    uint16 mult = UBTreeTupleIsPosting(it) ? UBTreeTupleGetNPosting(it) : 1;
+                    for (uint16 j = 0; j < mult; j++) {
+                        batch[nbatch++] = k;
+                        total++;
+                        if (nbatch == 512) {
+                            if (!emit_keys(batch, nbatch, ctx) || total > max_keys) {
+                                ok = false;
+                                break;
+                            }
+                            nbatch = 0;
+                        }
+                    }
+                    if (!ok) {
+                        break;
+                    }
+                    continue;
+                }
+                if (nbatch == 512 || total > max_keys) {
+                    if (!emit_keys(batch, nbatch, ctx) || total > max_keys) {
+                        ok = false;
+                        break;
+                    }
+                    nbatch = 0;
+                }
+            }
+        }
+        BlockNumber next_blk = opaque->btpo_next;
+        _bt_relbuf(rel, buf);
+        buf = (next_blk != P_NONE && ok) ? _bt_getbuf(rel, next_blk, BT_READ) : InvalidBuffer;
+    }
+
+    if (BufferIsValid(buf)) {
+        _bt_relbuf(rel, buf);
+    }
+    if (ok && nbatch > 0) {
+        (void)emit_keys(batch, nbatch, ctx);
+    }
+    if (total > 0) {
+        pgstat_count_index_tuples(rel, total);
+    }
+    if (index_only_cnt != NULL) {
+        *index_only_cnt += total;
+    }
+    return true;
 }

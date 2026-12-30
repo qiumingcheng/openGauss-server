@@ -303,11 +303,13 @@ void WalWriterMain(void)
                 GET_NEXT_STATUS_ENTRY(lastFlushedEntry);
             volatile WalInsertStatusEntry *pCriticalEntry =
                 &g_instance.wal_cxt.walInsertStatusTable[nextStatusEntry];
-            if (g_instance.wal_cxt.isWalWriterUp && pCriticalEntry->endLSN == 0) {
+            if (g_instance.wal_cxt.isWalWriterUp && pCriticalEntry->endLSN == 0 && !XLogHasPendingFlushRequest()) {
                 sleep_times_counter++;
                 (void)pthread_mutex_lock(&g_instance.wal_cxt.criticalEntryMutex);
                 g_instance.wal_cxt.isWalWriterSleeping = true;
-                while (pCriticalEntry->endLSN == 0 && !t_thrd.worker_sig_flags.shutdown_requested) {
+                pg_memory_barrier();
+                while (pCriticalEntry->endLSN == 0 && !XLogHasPendingFlushRequest() &&
+                       !t_thrd.worker_sig_flags.shutdown_requested) {
                     (void)clock_gettime(CLOCK_MONOTONIC, &time_to_wait);
                     time_to_wait.tv_nsec += g_sleep_timeout_ms * NANOSECONDS_PER_MILLISECOND;
                     if (time_to_wait.tv_nsec >= NANOSECONDS_PER_SECOND) {
@@ -315,6 +317,10 @@ void WalWriterMain(void)
                         time_to_wait.tv_sec += 1;
                     }
                     pg_atomic_write_u32(&wal_thread_wakeup_flag, 0);
+                    pg_memory_barrier();
+                    if (pCriticalEntry->endLSN != 0 || XLogHasPendingFlushRequest()) {
+                        break;
+                    }
                     int res = pthread_cond_timedwait(&g_instance.wal_cxt.criticalEntryCV,
                         &g_instance.wal_cxt.criticalEntryMutex, &time_to_wait);
                     if (res == 0) {

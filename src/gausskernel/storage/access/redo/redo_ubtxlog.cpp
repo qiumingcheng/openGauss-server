@@ -131,6 +131,7 @@ void UBTreeXlogInsertOperatorPage(RedoBufferInfo *buffer, void *recorddata, void
     char *datapos = (char *)data;
     UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal) PageGetSpecialPointer(page);
     opaque->activeTupleCount++;
+    opaque->btpo_flags &= ~UBTP_ALL_FROZEN;
 
     if (PageAddItem(page, (Item)datapos, datalen, xlrec->offnum, false, false) == InvalidOffsetNumber)
         ereport(PANIC, (errmsg("btree_insert_redo: failed to add item")));
@@ -954,6 +955,21 @@ XLogRecParseState *UBTree2XlogFreezeParseBlock(XLogReaderState *record, uint32 *
     return recordstatehead;
 }
 
+static XLogRecParseState *UBTree2XlogPostingReplaceParseBlock(XLogReaderState *record, uint32 *blocknum)
+{
+    XLogRecParseState *recordstatehead = NULL;
+
+    *blocknum = 1;
+    XLogParseBufferAllocListFunc(record, &recordstatehead, NULL);
+    if (recordstatehead == NULL) {
+        return NULL;
+    }
+    XLogRecSetBlockDataState(record, UBTREE2_POSTING_REPLACE_BLOCK_NUM, recordstatehead,
+        BLOCK_DATA_MAIN_DATA_TYPE, true);
+
+    return recordstatehead;
+}
+
 XLogRecParseState *UBTreeRedoParseToBlock(XLogReaderState *record, uint32 *blocknum)
 {
     uint8 info = XLogRecGetInfo(record) & ~XLR_INFO_MASK;
@@ -1025,6 +1041,14 @@ XLogRecParseState* UBTree2RedoParseToBlock(XLogReaderState* record, uint32* bloc
             break;
         case XLOG_UBTREE2_FREEZE:
             recordblockstate = UBTree2XlogFreezeParseBlock(record, blocknum);
+            break;
+        case XLOG_UBTREE2_POSTING_REPLACE:
+            recordblockstate = UBTree2XlogPostingReplaceParseBlock(record, blocknum);
+            break;
+        case XLOG_UBTREE2_POSTING_DELETE:
+        case XLOG_UBTREE2_POSTING_SPLIT:
+        case XLOG_UBTREE2_MULTI_INSERT:
+            recordblockstate = UBTree2XlogPostingReplaceParseBlock(record, blocknum);
             break;
         default:
             ereport(PANIC, (errmsg("UBTree2RedoParseToBlock: unknown op code %u", info)));
@@ -1249,6 +1273,7 @@ void UBTreeXlogMarkDeleteOperatorPage(RedoBufferInfo* buffer, void* recorddata)
 
     /* update active hint */
     opaque->activeTupleCount--;
+    opaque->btpo_flags &= ~UBTP_ALL_FROZEN;
 
     if (TransactionIdPrecedes(opaque->last_delete_xid, xid))
         opaque->last_delete_xid = xid;
@@ -1398,6 +1423,102 @@ void UBTree2XlogFreezeOperatorPage(RedoBufferInfo* buffer, void* recorddata)
     PageSetLSN(page, buffer->lsn);
 }
 
+void UBTree2XlogPostingReplaceOperatorPage(RedoBufferInfo* buffer, void* recorddata, void* blkdata,
+    Size blkdatalen)
+{
+    xl_ubtree2_posting_replace *xlrec = (xl_ubtree2_posting_replace *)recorddata;
+    Page page = buffer->pageinfo.page;
+    UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+
+    if (xlrec->ndel > 0) {
+        OffsetNumber deloffs[MaxIndexTuplesPerPage];
+        Assert(xlrec->ndel <= MaxIndexTuplesPerPage);
+        for (uint16 i = 0; i < xlrec->ndel; i++) {
+            deloffs[i] = (OffsetNumber)(xlrec->start_off + i);
+        }
+        PageIndexMultiDelete(page, deloffs, xlrec->ndel);
+    }
+
+    const char *ptr = (const char *)blkdata;
+    const char *end = ptr + blkdatalen;
+    for (uint16 k = 0; k < xlrec->nnew; k++) {
+        xl_ubtree2_posting_item_hdr hdr;
+        Assert(ptr + sizeof(hdr) <= end);
+        memcpy(&hdr, ptr, sizeof(hdr));
+        ptr += sizeof(hdr);
+        Assert(ptr + hdr.itemlen <= end);
+
+        OffsetNumber off = (OffsetNumber)(xlrec->start_off + k);
+        if (PageAddItem(page, (Item)ptr, hdr.itemlen, off, false, false) == InvalidOffsetNumber) {
+            ereport(PANIC, (errcode(ERRCODE_INDEX_CORRUPTED),
+                errmsg("UBTree2XlogPostingReplaceOperatorPage: failed to add item at off %u (len %u)",
+                       off, hdr.itemlen)));
+        }
+        ItemId iid = PageGetItemId(page, off);
+        if (hdr.itemflags & UBT_POSTING_ITEM_FROZEN) {
+            IndexItemIdSetFrozen(iid);
+        }
+        if (hdr.itemflags & UBT_POSTING_ITEM_DEAD) {
+            ItemIdMarkDead(iid);
+        }
+        ptr += hdr.itemlen;
+    }
+
+    opaque->activeTupleCount += xlrec->active_delta;
+    if (TransactionIdIsValid(xlrec->last_delete_xid) &&
+        TransactionIdPrecedes(opaque->last_delete_xid, xlrec->last_delete_xid)) {
+        opaque->last_delete_xid = xlrec->last_delete_xid;
+    }
+    opaque->btpo_flags &= ~xlrec->clear_flags;
+    PageSetLSN(page, buffer->lsn);
+}
+
+void UBTree2XlogPostingDeleteOperatorPage(RedoBufferInfo* buffer, void* recorddata)
+{
+    xl_ubtree2_posting_delete *xlrec = (xl_ubtree2_posting_delete *)recorddata;
+    Page page = buffer->pageinfo.page;
+    UBTreePostingApplyDeleteOnPage(page, xlrec->offset, xlrec->posting_idx,
+        xlrec->include_data_off, xlrec->normal_itupsz, xlrec->xid, xlrec->last_delete_xid,
+        (xlrec->flags & UBT_POSTING_DEL_ROLLBACK) != 0);
+    PageSetLSN(page, buffer->lsn);
+}
+
+void UBTree2XlogPostingSplitOperatorPage(RedoBufferInfo* buffer, void* recorddata)
+{
+    xl_ubtree2_posting_split *xlrec = (xl_ubtree2_posting_split *)recorddata;
+    Page page = buffer->pageinfo.page;
+    UBTreePostingApplySplitOnPage(page, xlrec->offset, xlrec->split_idx,
+        xlrec->include_data_off, xlrec->normal_itupsz);
+    PageSetLSN(page, buffer->lsn);
+}
+
+void UBTree2XlogMultiInsertOperatorPage(RedoBufferInfo* buffer, void* recorddata, void* blkdata,
+    Size blkdatalen)
+{
+    xl_ubtree2_multi_insert *xlrec = (xl_ubtree2_multi_insert *)recorddata;
+    Page page = buffer->pageinfo.page;
+    UBTPageOpaqueInternal opaque = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+    const char *ptr = (const char *)blkdata;
+    const char *end = ptr + blkdatalen;
+
+    for (uint16 k = 0; k < xlrec->nitems; k++) {
+        xl_ubtree2_multi_insert_item_hdr hdr;
+        Assert(ptr + sizeof(hdr) <= end);
+        memcpy(&hdr, ptr, sizeof(hdr));
+        ptr += sizeof(hdr);
+        Assert(ptr + hdr.itemlen <= end);
+        if (PageAddItem(page, (Item)ptr, hdr.itemlen, hdr.offnum, false, false) == InvalidOffsetNumber) {
+            ereport(PANIC, (errcode(ERRCODE_INDEX_CORRUPTED),
+                errmsg("UBTree2XlogMultiInsertOperatorPage: failed to add item %u/%u at off %u (len %u)",
+                       k, xlrec->nitems, hdr.offnum, hdr.itemlen)));
+        }
+        ptr += hdr.itemlen;
+    }
+    opaque->activeTupleCount += xlrec->nitems;
+    opaque->btpo_flags &= ~UBTP_ALL_FROZEN;
+    PageSetLSN(page, buffer->lsn);
+}
+
 static void UBTreeXlogMarkDeleteBlock(
         XLogBlockHead *blockhead, XLogBlockDataParse *blockdatarec, RedoBufferInfo *bufferinfo)
 {
@@ -1511,6 +1632,68 @@ static void UBTree2XlogFreezeBlock(
         char *maindata = XLogBlockDataGetMainData(datadecode, NULL);
         if (XLogBlockDataGetBlockId(datadecode) == UBTREE2_FREEZE_BLOCK_NUM) {
             UBTree2XlogFreezeOperatorPage(bufferinfo, (void*)maindata);
+        }
+        MakeRedoBufferDirty(bufferinfo);
+    }
+}
+
+static void UBTree2XlogPostingReplaceBlock(
+        XLogBlockHead *blockhead, XLogBlockDataParse *blockdatarec, RedoBufferInfo *bufferinfo)
+{
+    XLogBlockDataParse *datadecode = blockdatarec;
+
+    XLogRedoAction action;
+    action = XLogCheckBlockDataRedoAction(datadecode, bufferinfo);
+    if (action == BLK_NEEDS_REDO) {
+        char *maindata = XLogBlockDataGetMainData(datadecode, NULL);
+        Size blkdatalen = 0;
+        char *blkdata = XLogBlockDataGetBlockData(datadecode, &blkdatalen);
+        if (XLogBlockDataGetBlockId(datadecode) == UBTREE2_POSTING_REPLACE_BLOCK_NUM) {
+            UBTree2XlogPostingReplaceOperatorPage(bufferinfo, (void*)maindata, (void*)blkdata, blkdatalen);
+        }
+        MakeRedoBufferDirty(bufferinfo);
+    }
+}
+
+static void UBTree2XlogPostingDeleteBlock(
+        XLogBlockHead *blockhead, XLogBlockDataParse *blockdatarec, RedoBufferInfo *bufferinfo)
+{
+    XLogBlockDataParse *datadecode = blockdatarec;
+    XLogRedoAction action = XLogCheckBlockDataRedoAction(datadecode, bufferinfo);
+    if (action == BLK_NEEDS_REDO) {
+        char *maindata = XLogBlockDataGetMainData(datadecode, NULL);
+        if (XLogBlockDataGetBlockId(datadecode) == UBTREE2_POSTING_DELETE_BLOCK_NUM) {
+            UBTree2XlogPostingDeleteOperatorPage(bufferinfo, (void*)maindata);
+        }
+        MakeRedoBufferDirty(bufferinfo);
+    }
+}
+
+static void UBTree2XlogPostingSplitBlock(
+        XLogBlockHead *blockhead, XLogBlockDataParse *blockdatarec, RedoBufferInfo *bufferinfo)
+{
+    XLogBlockDataParse *datadecode = blockdatarec;
+    XLogRedoAction action = XLogCheckBlockDataRedoAction(datadecode, bufferinfo);
+    if (action == BLK_NEEDS_REDO) {
+        char *maindata = XLogBlockDataGetMainData(datadecode, NULL);
+        if (XLogBlockDataGetBlockId(datadecode) == UBTREE2_POSTING_SPLIT_BLOCK_NUM) {
+            UBTree2XlogPostingSplitOperatorPage(bufferinfo, (void*)maindata);
+        }
+        MakeRedoBufferDirty(bufferinfo);
+    }
+}
+
+static void UBTree2XlogMultiInsertBlock(
+        XLogBlockHead *blockhead, XLogBlockDataParse *blockdatarec, RedoBufferInfo *bufferinfo)
+{
+    XLogBlockDataParse *datadecode = blockdatarec;
+    XLogRedoAction action = XLogCheckBlockDataRedoAction(datadecode, bufferinfo);
+    if (action == BLK_NEEDS_REDO) {
+        char *maindata = XLogBlockDataGetMainData(datadecode, NULL);
+        Size blkdatalen = 0;
+        char *blkdata = XLogBlockDataGetBlockData(datadecode, &blkdatalen);
+        if (XLogBlockDataGetBlockId(datadecode) == UBTREE2_MULTI_INSERT_BLOCK_NUM) {
+            UBTree2XlogMultiInsertOperatorPage(bufferinfo, (void*)maindata, (void*)blkdata, blkdatalen);
         }
         MakeRedoBufferDirty(bufferinfo);
     }
@@ -1857,6 +2040,18 @@ void UBTree2RedoDataBlock(XLogBlockHead* blockhead, XLogBlockDataParse* blockdat
             break;
         case XLOG_UBTREE2_FREEZE:
             UBTree2XlogFreezeBlock(blockhead, blockdatarec, bufferinfo);
+            break;
+        case XLOG_UBTREE2_POSTING_REPLACE:
+            UBTree2XlogPostingReplaceBlock(blockhead, blockdatarec, bufferinfo);
+            break;
+        case XLOG_UBTREE2_POSTING_DELETE:
+            UBTree2XlogPostingDeleteBlock(blockhead, blockdatarec, bufferinfo);
+            break;
+        case XLOG_UBTREE2_POSTING_SPLIT:
+            UBTree2XlogPostingSplitBlock(blockhead, blockdatarec, bufferinfo);
+            break;
+        case XLOG_UBTREE2_MULTI_INSERT:
+            UBTree2XlogMultiInsertBlock(blockhead, blockdatarec, bufferinfo);
             break;
         default:
             ereport(PANIC, (errmsg("UBTree2RedoDataBlock: unknown op code %u", info)));

@@ -513,6 +513,29 @@ void UBTree2Desc(StringInfo buf, XLogReaderState* record)
             }
             break;
         }
+        case XLOG_UBTREE2_POSTING_REPLACE: {
+            xl_ubtree2_posting_replace *xlrec = (xl_ubtree2_posting_replace *)rec;
+            appendStringInfo(buf, "posting replace: start_off %u, ndel %u, nnew %u, active_delta %d",
+                xlrec->start_off, xlrec->ndel, xlrec->nnew, (int)xlrec->active_delta);
+            break;
+        }
+        case XLOG_UBTREE2_POSTING_DELETE: {
+            xl_ubtree2_posting_delete *xlrec = (xl_ubtree2_posting_delete *)rec;
+            appendStringInfo(buf, "posting delete: off %u, idx %u, xid %lu",
+                xlrec->offset, xlrec->posting_idx, xlrec->xid);
+            break;
+        }
+        case XLOG_UBTREE2_POSTING_SPLIT: {
+            xl_ubtree2_posting_split *xlrec = (xl_ubtree2_posting_split *)rec;
+            appendStringInfo(buf, "posting split: off %u, split_idx %u",
+                xlrec->offset, xlrec->split_idx);
+            break;
+        }
+        case XLOG_UBTREE2_MULTI_INSERT: {
+            xl_ubtree2_multi_insert *xlrec = (xl_ubtree2_multi_insert *)rec;
+            appendStringInfo(buf, "multi insert: nitems %u", xlrec->nitems);
+            break;
+        }
         default:
             appendStringInfo(buf, "UNKNOWN");
             break;
@@ -542,6 +565,22 @@ const char* ubtree2_type_name(uint8 subtype)
         }
         case XLOG_UBTREE2_FREEZE: {
             return "ubt2_freeze";
+            break;
+        }
+        case XLOG_UBTREE2_POSTING_REPLACE: {
+            return "ubt2_posting_replace";
+            break;
+        }
+        case XLOG_UBTREE2_POSTING_DELETE: {
+            return "ubt2_posting_delete";
+            break;
+        }
+        case XLOG_UBTREE2_POSTING_SPLIT: {
+            return "ubt2_posting_split";
+            break;
+        }
+        case XLOG_UBTREE2_MULTI_INSERT: {
+            return "ubt2_multi_insert";
             break;
         }
         default:

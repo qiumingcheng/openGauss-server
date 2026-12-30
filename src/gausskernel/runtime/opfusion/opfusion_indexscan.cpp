@@ -26,6 +26,7 @@
 #include "opfusion/opfusion_indexscan.h"
 
 #include "access/tableam.h"
+#include "access/ubtree.h"
 #include "opfusion/opfusion_util.h"
 #include "utils/knl_partcache.h"
 
@@ -175,6 +176,25 @@ void IndexScanFusion::Init(long max_rows)
     if (m_scandesc) {
         scan_handler_idx_rescan_local(m_scandesc,
             m_keyNum > 0 ? m_scanKeys : NULL, m_keyNum, NULL, 0);
+        if (m_node->scan.plan.qual != NIL) {
+            if (unlikely(!m_filterInit)) {
+                bool all_cov = false;
+                (void)UBTreeExtractIdxFilterKeys(m_index, m_node->scan.plan.qual, m_params,
+                    m_filterKeys, m_filterParamIds, m_filterTableAttnos, &m_filterNum, &all_cov);
+                m_filterInit = true;
+            } else if (m_params != NULL) {
+                for (int k = 0; k < m_filterNum; k++) {
+                    int pid = m_filterParamIds[k];
+                    if (pid > 0 && pid <= m_params->numParams) {
+                        m_filterKeys[k].is_null = m_params->params[pid - 1].isnull;
+                        m_filterKeys[k].value = m_params->params[pid - 1].value;
+                    }
+                }
+            }
+            if (m_filterNum > 0) {
+                UBTreeSetIndexFilterKeys(m_scandesc, m_filterKeys, m_filterNum);
+            }
+        }
     }
 
     m_epq_indexqual = m_node->indexqualorig;
@@ -362,5 +382,7 @@ void IndexScanFusion::ResetIndexScanFusion(IndexScan* node, PlannedStmt* planstm
     m_targetList = m_node->scan.plan.targetlist;
 
     setAttrNo();
+    m_filterInit = false;
+    m_filterNum = 0;
     m_can_reused = true;
 }
