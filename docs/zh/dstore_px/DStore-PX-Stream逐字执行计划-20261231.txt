@@ -1,0 +1,268 @@
+===== VERBATIM EXPLAIN ANALYZE [T1_2tbl_join_agg_avg_having_limit] =====
+Limit  (cost=76.44..76.45 rows=5 width=214) (actual time=[16.876,16.876]..[16.876,16.876], rows=5)
+  ->  Sort  (cost=76.44..76.45 rows=5 width=214) (actual time=[16.873,16.873]..[16.873,16.873], rows=5)
+        Sort Key: (pg_catalog.sum((sum(o.amount_cents)))) DESC, t1.tag
+        Sort Method: quicksort  Memory: 25kB ~ 25kB
+        ->  Streaming(type: PX GATHER dop: 1/4 nodes: 2)  (cost=76.16..76.38 rows=5 width=214) (actual time=[16.765,16.845]..[16.765,16.845], rows=10)
+              ->  Limit  (cost=76.16..76.17 rows=5 width=214) (actual time=[4.477,4.477]..[6.384,6.384], rows=5)
+                    ->  Sort  (cost=76.16..76.66 rows=200 width=214) (actual time=[4.476,4.476]..[6.382,6.382], rows=5)
+                          Sort Key: (pg_catalog.sum((sum(o.amount_cents)))) DESC, t1.tag
+                          Sort Method: quicksort  Memory: 25kB ~ 25kB
+                          ->  HashAggregate  (cost=72.21..72.84 rows=200 width=214) (actual time=[4.459,4.459]..[6.357,6.358], rows=5)
+                                Group By Key: t1.tag
+                                Filter: (pg_catalog.count(*) > 5)
+                                ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=45.31..71.34 rows=200 width=214) (actual time=[3.120,4.449]..[4.449,6.291], rows=39)
+                                      ->  HashAggregate  (cost=45.31..46.44 rows=200 width=214) (actual time=[8.463,8.467]..[10.605,10.608], rows=37)
+                                            Group By Key: t1.tag
+                                            ->  Hash Join  (cost=16.24..41.16 rows=950 width=150) (actual time=[5.489,7.644]..[7.304,9.587], rows=13471)
+                                                  Hash Cond: (o.region_id = t1.id)
+                                                  ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..21.65 rows=950 width=8) (actual time=[0.021,1.499]..[0.032,1.584], rows=13738)
+                                                        ->  Seq Scan on px_orders o  (cost=0.00..7.25 rows=950 width=8) (actual time=[0.041,1.069]..[2.177,3.051], rows=13334)
+                                                              Filter: paid
+                                                              Rows Removed by Filter: 6666
+                                                  ->  Hash  (cost=14.85..14.85 rows=444 width=150) (actual time=[5.294,5.294]..[5.512,5.512], rows=103)
+                                                        Max Buckets: 32768  Max Batches: 1  Max Memory Usage: 257kB
+                                                        Min Buckets: 32768  Min Batches: 1  Min Memory Usage: 257kB
+                                                        ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..14.85 rows=444 width=150) (actual time=[1.497,5.276]..[2.341,5.496], rows=103)
+                                                              ->  Seq Scan on rac_t1 t1  (cost=0.00..3.61 rows=444 width=150) (actual time=[0.017,0.041]..[5.224,5.247], rows=100)
+DStore PX Stream Execution: Cross-instance (2x4, scans: 2, streams: 4)
+DStore PX Read Generation: 28
+DStore PX Local Scan Rows: 20100
+DStore PX Stream Exchange: sent=38 batches (6538 tuples, 184828 bytes), recv=40 batches (6952 tuples, 196212 bytes)
+Total runtime: 34.874 ms
+
+===== VERBATIM EXPLAIN ANALYZE [T2_3tbl_join_agg] =====
+Sort  (cost=196.50..197.50 rows=400 width=167) (actual time=[36.034,36.035]..[36.034,36.035], rows=20)
+  Sort Key: t1.tag, t2.flag
+  Sort Method: quicksort  Memory: 26kB ~ 26kB
+  ->  Streaming(type: PX GATHER dop: 1/4 nodes: 2)  (cost=164.96..179.21 rows=400 width=167) (actual time=[35.759,35.987]..[35.759,35.987], rows=20)
+        ->  HashAggregate  (cost=164.96..165.96 rows=400 width=167) (actual time=[20.022,20.024]..[25.493,25.493], rows=10)
+              Group By Key: t1.tag, t2.flag
+              ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=122.34..163.96 rows=400 width=167) (actual time=[12.279,19.976]..[25.334,25.438], rows=24)
+                    ->  HashAggregate  (cost=122.34..123.34 rows=400 width=167) (actual time=[10.019,10.019]..[22.562,22.562], rows=22)
+                          Group By Key: t1.tag, t2.flag
+                          ->  Hash Join  (cost=54.44..107.31 rows=6014 width=151) (actual time=[9.313,9.981]..[11.848,15.755], rows=69360)
+                                Hash Cond: (t2.grp = t1.v)
+                                ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..36.05 rows=1900 width=5) (actual time=[0.016,0.028]..[0.025,0.041], rows=187)
+                                      ->  Seq Scan on rac_t2 t2  (cost=0.00..7.25 rows=1900 width=5) (actual time=[0.009,0.009]..[0.022,0.041], rows=200)
+                                ->  Hash  (cost=52.46..52.46 rows=633 width=154) (actual time=[9.178,9.178]..[11.726,11.726], rows=5160)
+                                      Max Buckets: 32768  Max Batches: 1  Max Memory Usage: 301kB
+                                      Min Buckets: 32768  Min Batches: 1  Min Memory Usage: 301kB
+                                      ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=16.24..52.46 rows=633 width=154) (actual time=[0.092,8.959]..[9.856,11.398], rows=5160)
+                                            ->  Hash Join  (cost=16.24..36.44 rows=633 width=154) (actual time=[0.185,3.811]..[11.512,15.088], rows=6060)
+                                                  Hash Cond: (o.region_id = t1.id)
+                                                  ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..18.03 rows=633 width=8) (actual time=[0.021,2.995]..[0.030,3.616], rows=6180)
+                                                        ->  Seq Scan on px_orders o  (cost=0.00..8.44 rows=633 width=8) (actual time=[0.058,1.158]..[2.529,3.547], rows=12000)
+                                                              Filter: (id <= 12000)
+                                                              Rows Removed by Filter: 8000
+                                                  ->  Hash  (cost=14.85..14.85 rows=444 width=154) (actual time=[0.047,0.047]..[11.364,11.364], rows=103)
+                                                        Max Buckets: 32768  Max Batches: 1  Max Memory Usage: 258kB
+                                                        Min Buckets: 32768  Min Batches: 1  Min Memory Usage: 258kB
+                                                        ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..14.85 rows=444 width=154) (actual time=[0.015,0.043]..[9.893,11.348], rows=103)
+                                                              ->  Seq Scan on rac_t1 t1  (cost=0.00..3.61 rows=444 width=154) (actual time=[0.256,0.267]..[11.146,11.186], rows=100)
+DStore PX Stream Execution: Cross-instance (2x4, scans: 3, streams: 6)
+DStore PX Read Generation: 28
+DStore PX Local Scan Rows: 20300
+DStore PX Stream Exchange: sent=53 batches (9294 tuples, 287884 bytes), recv=39 batches (2576 tuples, 92628 bytes)
+Total runtime: 60.549 ms
+
+===== VERBATIM EXPLAIN ANALYZE [T3_4tbl_join_agg] =====
+Sort  (cost=236.67..237.17 rows=200 width=166) (actual time=[76.689,76.689]..[76.689,76.689], rows=5)
+  Sort Key: t3.note
+  Sort Method: quicksort  Memory: 25kB ~ 25kB
+  ->  Streaming(type: PX GATHER dop: 1/4 nodes: 2)  (cost=221.94..229.02 rows=200 width=166) (actual time=[76.370,76.665]..[76.370,76.665], rows=5)
+        ->  HashAggregate  (cost=221.94..222.44 rows=200 width=166) (actual time=[60.735,60.735]..[70.237,70.237], rows=3)
+              Group By Key: t3.note
+              ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=200.85..221.56 rows=200 width=166) (actual time=[53.251,60.722]..[70.223,70.223], rows=10)
+                    ->  HashAggregate  (cost=200.85..201.35 rows=200 width=166) (actual time=[47.741,47.741]..[65.899,65.900], rows=7)
+                          Group By Key: t3.note
+                          ->  Hash Join  (cost=70.10..175.54 rows=13501 width=150) (actual time=[47.709,47.709]..[53.301,58.737], rows=85320)
+                                Hash Cond: (t1.v = t2.grp)
+                                ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=28.12..98.03 rows=1421 width=158) (actual time=[0.018,0.244]..[0.020,0.527], rows=6300)
+                                      ->  Hash Join  (cost=28.12..62.06 rows=1421 width=158) (actual time=[43.263,43.718]..[50.763,50.763], rows=6300)
+                                            Hash Cond: (t1.v = t3.score)
+                                            ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=11.73..41.53 rows=633 width=8) (actual time=[0.017,0.228]..[0.019,0.369], rows=2580)
+                                                  ->  Hash Join  (cost=11.73..31.93 rows=633 width=8) (actual time=[43.412,44.007]..[53.365,53.926], rows=3030)
+                                                        Hash Cond: (o.region_id = t1.id)
+                                                        ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..18.03 rows=633 width=8) (actual time=[0.019,0.383]..[0.024,0.461], rows=3090)
+                                                              ->  Seq Scan on px_orders o  (cost=0.00..8.44 rows=633 width=8) (actual time=[29.942,31.306]..[41.231,41.231], rows=6000)
+                                                                    Filter: (id <= 6000)
+                                                                    Rows Removed by Filter: 14000
+                                                        ->  Hash  (cost=10.34..10.34 rows=444 width=8) (actual time=[43.293,43.293]..[53.219,53.219], rows=103)
+                                                              Max Buckets: 32768  Max Batches: 1  Max Memory Usage: 257kB
+                                                              Min Buckets: 32768  Min Batches: 1  Min Memory Usage: 257kB
+                                                              ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..10.34 rows=444 width=8) (actual time=[41.900,43.280]..[51.823,53.207], rows=103)
+                                                                    ->  Seq Scan on rac_t1 t1  (cost=0.00..3.61 rows=444 width=8) (actual time=[47.691,47.691]..[50.451,50.463], rows=100)
+                                            ->  Hash  (cost=14.99..14.99 rows=449 width=150) (actual time=[43.150,43.150]..[50.634,50.634], rows=27)
+                                                  Max Buckets: 32768  Max Batches: 1  Max Memory Usage: 257kB
+                                                  Min Buckets: 32768  Min Batches: 1  Min Memory Usage: 257kB
+                                                  ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..14.99 rows=449 width=150) (actual time=[38.193,43.143]..[50.632,50.632], rows=27)
+                                                        ->  Seq Scan on rac_t3 t3  (cost=0.00..3.62 rows=449 width=150) (actual time=[42.072,42.072]..[48.461,48.461], rows=30)
+                                ->  Hash  (cost=36.05..36.05 rows=1900 width=4) (actual time=[47.595,47.595]..[53.168,53.168], rows=187)
+                                      Max Buckets: 32768  Max Batches: 1  Max Memory Usage: 258kB
+                                      Min Buckets: 32768  Min Batches: 1  Min Memory Usage: 258kB
+                                      ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..36.05 rows=1900 width=4) (actual time=[46.053,47.594]..[50.780,53.147], rows=187)
+                                            ->  Seq Scan on rac_t2 t2  (cost=0.00..7.25 rows=1900 width=4) (actual time=[49.126,49.194]..[58.555,58.555], rows=200)
+DStore PX Stream Execution: Cross-instance (2x4, scans: 4, streams: 8)
+DStore PX Read Generation: 28
+DStore PX Local Scan Rows: 20330
+DStore PX Stream Exchange: sent=49 batches (4741 tuples, 133000 bytes), recv=36 batches (1373 tuples, 38660 bytes)
+Total runtime: 109.877 ms
+
+===== VERBATIM EXPLAIN ANALYZE [T4_self_join] =====
+Sort  (cost=67.38..67.88 rows=200 width=170) (actual time=[14.749,14.750]..[14.749,14.750], rows=10)
+  Sort Key: a.tag
+  Sort Method: quicksort  Memory: 25kB ~ 25kB
+  ->  Streaming(type: PX GATHER dop: 1/4 nodes: 2)  (cost=52.49..59.74 rows=200 width=170) (actual time=[14.449,14.724]..[14.449,14.724], rows=10)
+        ->  HashAggregate  (cost=52.49..52.99 rows=200 width=170) (actual time=[6.467,6.467]..[10.283,10.283], rows=5)
+              Group By Key: a.tag
+              ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=30.89..51.99 rows=200 width=170) (actual time=[6.249,6.425]..[10.073,10.235], rows=21)
+                    ->  HashAggregate  (cost=30.89..31.39 rows=200 width=170) (actual time=[6.302,6.302]..[10.198,10.198], rows=16)
+                          Group By Key: a.tag
+                          ->  Hash Join  (cost=11.73..30.07 rows=329 width=154) (actual time=[6.144,6.226]..[10.131,10.153], rows=308)
+                                Hash Cond: (a.v = b.v)
+                                Join Filter: (a.id < b.id)
+                                Rows Removed by Join Filter: 396
+                                ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..14.85 rows=444 width=154) (actual time=[0.025,0.029]..[0.031,0.038], rows=88)
+                                      ->  Seq Scan on rac_t1 a  (cost=0.00..3.61 rows=444 width=154) (actual time=[0.008,0.008]..[0.021,0.032], rows=100)
+                                ->  Hash  (cost=10.34..10.34 rows=444 width=8) (actual time=[6.001,6.001]..[9.985,9.985], rows=88)
+                                      Max Buckets: 32768  Max Batches: 1  Max Memory Usage: 257kB
+                                      Min Buckets: 32768  Min Batches: 1  Min Memory Usage: 257kB
+                                      ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..10.34 rows=444 width=8) (actual time=[2.908,5.986]..[6.912,9.977], rows=88)
+                                            ->  Seq Scan on rac_t1 b  (cost=0.00..3.61 rows=444 width=8) (actual time=[2.043,2.058]..[6.626,6.685], rows=100)
+DStore PX Stream Execution: Cross-instance (2x4, scans: 2, streams: 4)
+DStore PX Read Generation: 28
+DStore PX Local Scan Rows: 200
+DStore PX Stream Exchange: sent=22 batches (119 tuples, 4156 bytes), recv=22 batches (105 tuples, 3828 bytes)
+Total runtime: 32.182 ms
+
+===== VERBATIM EXPLAIN ANALYZE [T8_window_agg] =====
+Sort  (cost=163.23..163.76 rows=211 width=162) (actual time=[17.496,17.497]..[17.496,17.497], rows=20)
+  Sort Key: sub.tag, sub.rn, sub.id
+  Sort Method: quicksort  Memory: 26kB ~ 26kB
+  ->  Streaming(type: PX GATHER dop: 1/4 nodes: 2)  (cost=126.15..155.09 rows=211 width=162) (actual time=[16.655,17.465]..[16.655,17.465], rows=20)
+        ->  Subquery Scan on sub  (cost=126.15..148.31 rows=211 width=162) (actual time=[8.958,9.388]..[11.784,11.784], rows=10)
+              Filter: (sub.rn <= 2)
+              Rows Removed by Filter: 2490
+              ->  WindowAgg  (cost=126.15..140.40 rows=633 width=154) (actual time=[8.950,9.265]..[11.783,11.783], rows=2500)
+                    ->  Sort  (cost=126.15..127.74 rows=633 width=154) (actual time=[8.944,8.986]..[11.781,11.781], rows=2500)
+                          Sort Key: t1.tag, o.amount_cents DESC, o.id
+                          Sort Method: quicksort  Memory: 87kB ~ 87kB
+                          ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=16.24..96.70 rows=633 width=154) (actual time=[6.117,8.163]..[11.761,11.761], rows=2500)
+                                ->  Hash Join  (cost=16.24..36.44 rows=633 width=154) (actual time=[5.568,6.308]..[8.508,9.218], rows=2525)
+                                      Hash Cond: (o.region_id = t1.id)
+                                      ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..18.03 rows=633 width=12) (actual time=[0.019,0.459]..[0.049,0.543], rows=2575)
+                                            ->  Seq Scan on px_orders o  (cost=0.00..8.44 rows=633 width=12) (actual time=[2.007,2.007]..[7.854,7.854], rows=5000)
+                                                  Filter: (id <= 5000)
+                                                  Rows Removed by Filter: 15000
+                                      ->  Hash  (cost=14.85..14.85 rows=444 width=150) (actual time=[5.425,5.425]..[8.374,8.374], rows=103)
+                                            Max Buckets: 32768  Max Batches: 1  Max Memory Usage: 257kB
+                                            Min Buckets: 32768  Min Batches: 1  Min Memory Usage: 257kB
+                                            ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..14.85 rows=444 width=150) (actual time=[3.705,5.414]..[6.545,8.360], rows=103)
+                                                  ->  Seq Scan on rac_t1 t1  (cost=0.00..3.61 rows=444 width=150) (actual time=[5.122,5.144]..[8.150,8.150], rows=100)
+DStore PX Stream Execution: Cross-instance (2x4, scans: 2, streams: 4)
+DStore PX Read Generation: 28
+DStore PX Local Scan Rows: 20100
+DStore PX Stream Exchange: sent=30 batches (3780 tuples, 126520 bytes), recv=24 batches (1343 tuples, 48484 bytes)
+Total runtime: 40.306 ms
+
+===== VERBATIM EXPLAIN ANALYZE [T12_nestloop_rescan] =====
+Sort  (cost=250.14..250.64 rows=200 width=166) (actual time=[16.158,16.158]..[16.158,16.158], rows=10)
+  Sort Key: t1.tag
+  Sort Method: quicksort  Memory: 25kB ~ 25kB
+  ->  Streaming(type: PX GATHER dop: 1/4 nodes: 2)  (cost=235.41..242.49 rows=200 width=166) (actual time=[15.931,16.134]..[15.931,16.134], rows=10)
+        ->  HashAggregate  (cost=235.41..235.91 rows=200 width=166) (actual time=[6.118,6.119]..[11.719,11.719], rows=5)
+              Group By Key: t1.tag
+              ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=214.32..235.03 rows=200 width=166) (actual time=[5.998,6.080]..[11.706,11.706], rows=17)
+                    ->  HashAggregate  (cost=214.32..214.82 rows=200 width=166) (actual time=[4.431,4.431]..[11.404,11.404], rows=14)
+                          Group By Key: t1.tag
+                          ->  Nested Loop  (cost=0.00..212.45 rows=997 width=150) (actual time=[2.425,4.424]..[8.630,11.370], rows=216)
+                                Join Filter: (t1.v = t3.score)
+                                Rows Removed by Join Filter: 816
+                                ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..10.43 rows=449 width=4) (actual time=[2.378,4.404]..[4.404,5.655], rows=27)
+                                      ->  Seq Scan on rac_t3 t3  (cost=0.00..3.62 rows=449 width=4) (actual time=[0.882,1.254]..[3.504,3.504], rows=30)
+                                ->  Materialize  (cost=0.00..15.40 rows=444 width=150) (actual time=[0.015,0.015]..[5.679,5.687], rows=1035)
+                                      ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..14.85 rows=444 width=150) (actual time=[0.012,0.012]..[3.705,5.661], rows=88)
+                                            ->  Seq Scan on rac_t1 t1  (cost=0.00..3.61 rows=444 width=150) (actual time=[0.016,0.016]..[0.017,0.025], rows=100)
+DStore PX Stream Execution: Cross-instance (2x4, scans: 2, streams: 4)
+DStore PX Read Generation: 28
+DStore PX Local Scan Rows: 130
+DStore PX Stream Exchange: sent=18 batches (79 tuples, 2700 bytes), recv=19 batches (72 tuples, 2608 bytes)
+Total runtime: 41.305 ms
+
+===== VERBATIM EXPLAIN ANALYZE [T17_perf_40k_3tbl_join_agg] =====
+Sort  (cost=240.46..241.46 rows=400 width=199) (actual time=[49.170,49.172]..[49.170,49.172], rows=20)
+  Sort Key: t1.tag, t2.flag
+  Sort Method: quicksort  Memory: 26kB ~ 26kB
+  ->  Streaming(type: PX GATHER dop: 1/4 nodes: 2)  (cost=206.13..223.17 rows=400 width=199) (actual time=[48.777,49.139]..[48.777,49.139], rows=20)
+        ->  HashAggregate  (cost=206.13..207.38 rows=400 width=199) (actual time=[42.861,42.863]..[45.707,45.710], rows=10)
+              Group By Key: t1.tag, t2.flag
+              ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=156.76..204.88 rows=400 width=199) (actual time=[22.711,42.793]..[43.705,45.623], rows=24)
+                    ->  HashAggregate  (cost=156.76..158.01 rows=400 width=199) (actual time=[14.779,14.779]..[43.371,43.375], rows=22)
+                          Group By Key: t1.tag, t2.flag
+                          ->  Hash Join  (cost=68.17..128.56 rows=9025 width=151) (actual time=[14.378,14.745]..[19.479,24.393], rows=152276)
+                                Hash Cond: (t2.grp = t1.v)
+                                ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..36.05 rows=1900 width=5) (actual time=[0.018,0.033]..[0.024,0.062], rows=187)
+                                      ->  Seq Scan on rac_t2 t2  (cost=0.00..7.25 rows=1900 width=5) (actual time=[0.014,0.014]..[3.025,3.046], rows=200)
+                                ->  Hash  (cost=65.20..65.20 rows=950 width=154) (actual time=[14.264,14.264]..[19.353,19.353], rows=11467)
+                                      Max Buckets: 32768  Max Batches: 1  Max Memory Usage: 357kB
+                                      Min Buckets: 32768  Min Batches: 1  Min Memory Usage: 357kB
+                                      ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=16.24..65.20 rows=950 width=154) (actual time=[3.122,13.252]..[14.482,18.950], rows=11467)
+                                            ->  Hash Join  (cost=16.24..41.16 rows=950 width=154) (actual time=[2.728,6.481]..[11.475,15.380], rows=13471)
+                                                  Hash Cond: (o.region_id = t1.id)
+                                                  ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..21.65 rows=950 width=8) (actual time=[0.019,2.709]..[0.022,2.849], rows=13738)
+                                                        ->  Seq Scan on px_orders o  (cost=0.00..7.25 rows=950 width=8) (actual time=[0.033,1.514]..[11.394,13.787], rows=13337)
+                                                              Filter: paid
+                                                              Rows Removed by Filter: 6667
+                                                  ->  Hash  (cost=14.85..14.85 rows=444 width=154) (actual time=[2.607,2.607]..[11.359,11.359], rows=103)
+                                                        Max Buckets: 32768  Max Batches: 1  Max Memory Usage: 258kB
+                                                        Min Buckets: 32768  Min Batches: 1  Min Memory Usage: 258kB
+                                                        ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..14.85 rows=444 width=154) (actual time=[0.935,2.592]..[9.682,11.341], rows=103)
+                                                              ->  Seq Scan on rac_t1 t1  (cost=0.00..3.61 rows=444 width=154) (actual time=[10.460,10.460]..[15.887,15.908], rows=99)
+DStore PX Stream Execution: Cross-instance (2x4, scans: 3, streams: 6)
+DStore PX Read Generation: 29
+DStore PX Local Scan Rows: 20303
+DStore PX Stream Exchange: sent=59 batches (14010 tuples, 452691 bytes), recv=58 batches (12410 tuples, 391683 bytes)
+Total runtime: 88.515 ms
+
+===== VERBATIM EXPLAIN ANALYZE [T17_perf_40k_4tbl_heavy_join_agg] =====
+Sort  (cost=370.35..370.85 rows=200 width=242) (actual time=[198.957,198.958]..[198.957,198.958], rows=5)
+  Sort Key: t3.note
+  Sort Method: quicksort  Memory: 25kB ~ 25kB
+  ->  Streaming(type: PX GATHER dop: 1/4 nodes: 2)  (cost=352.48..362.71 rows=200 width=242) (actual time=[198.714,198.929]..[198.714,198.929], rows=5)
+        ->  HashAggregate  (cost=352.48..353.11 rows=200 width=242) (actual time=[189.023,189.038]..[192.720,192.720], rows=3)
+              Group By Key: t3.note
+              ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=323.22..351.48 rows=200 width=242) (actual time=[114.851,188.926]..[192.706,192.706], rows=10)
+                    ->  HashAggregate  (cost=323.22..323.85 rows=200 width=242) (actual time=[69.767,69.767]..[189.655,189.657], rows=7)
+                          Group By Key: t3.note
+                          ->  Hash Join  (cost=68.59..221.92 rows=20261 width=162) (actual time=[59.313,69.724]..[69.724,89.186], rows=373602)
+                                Hash Cond: (t1.v = t2.grp)
+                                ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=26.61..126.61 rows=2133 width=158) (actual time=[0.018,1.718]..[0.026,3.004], rows=27600)
+                                      ->  Hash Join  (cost=26.61..72.62 rows=2133 width=158) (actual time=[56.554,56.554]..[59.660,62.287], rows=27600)
+                                            Hash Cond: (t1.v = t3.score)
+                                            ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=10.22..50.00 rows=950 width=8) (actual time=[0.017,0.589]..[0.018,1.334], rows=11467)
+                                                  ->  Hash Join  (cost=10.22..35.61 rows=950 width=8) (actual time=[1.605,5.219]..[8.472,15.231], rows=13203)
+                                                        Hash Cond: (t1.id = o.region_id)
+                                                        ->  Streaming(type: PX BROADCAST dop: 4/4 nodes: 2)  (cost=0.00..21.65 rows=1776 width=8) (actual time=[0.023,3.072]..[0.037,6.158], rows=800)
+                                                              ->  Seq Scan on rac_t1 t1  (cost=0.00..3.61 rows=444 width=8) (actual time=[0.011,0.011]..[0.019,0.231], rows=99)
+                                                        ->  Hash  (cost=7.25..7.25 rows=950 width=8) (actual time=[1.453,1.453]..[8.309,8.309], rows=13203)
+                                                              Max Buckets: 32768  Max Batches: 1  Max Memory Usage: 386kB
+                                                              Min Buckets: 32768  Min Batches: 1  Min Memory Usage: 386kB
+                                                              ->  Seq Scan on px_orders o  (cost=0.00..7.25 rows=950 width=8) (actual time=[0.040,0.997]..[6.697,7.740], rows=13337)
+                                                                    Filter: paid
+                                                                    Rows Removed by Filter: 6667
+                                            ->  Hash  (cost=14.99..14.99 rows=449 width=150) (actual time=[56.425,56.425]..[59.519,59.519], rows=27)
+                                                  Max Buckets: 32768  Max Batches: 1  Max Memory Usage: 257kB
+                                                  Min Buckets: 32768  Min Batches: 1  Min Memory Usage: 257kB
+                                                  ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..14.99 rows=449 width=150) (actual time=[9.820,56.423]..[56.423,59.504], rows=27)
+                                                        ->  Seq Scan on rac_t3 t3  (cost=0.00..3.62 rows=449 width=150) (actual time=[55.323,55.323]..[68.308,68.308], rows=30)
+                                ->  Hash  (cost=36.05..36.05 rows=1900 width=12) (actual time=[59.181,59.181]..[69.624,69.624], rows=187)
+                                      Max Buckets: 32768  Max Batches: 1  Max Memory Usage: 258kB
+                                      Min Buckets: 32768  Min Batches: 1  Min Memory Usage: 258kB
+                                      ->  Streaming(type: PX REDISTRIBUTE dop: 4/4 nodes: 2)  (cost=0.00..36.05 rows=1900 width=12) (actual time=[3.436,59.150]..[69.622,69.622], rows=187)
+                                            ->  Seq Scan on rac_t2 t2  (cost=0.00..7.25 rows=1900 width=12) (actual time=[1.178,1.178]..[12.377,12.861], rows=200)
+DStore PX Stream Execution: Cross-instance (2x4, scans: 4, streams: 7)
+DStore PX Read Generation: 29
+DStore PX Local Scan Rows: 20333
+DStore PX Stream Exchange: sent=36 batches (7730 tuples, 217496 bytes), recv=32 batches (5985 tuples, 168780 bytes)
+Total runtime: 248.105 ms
