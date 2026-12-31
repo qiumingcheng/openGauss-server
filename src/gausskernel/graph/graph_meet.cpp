@@ -47,6 +47,9 @@ struct GgcMeetState
     GgcFixedResult output;
 
     bool        key_only;
+    MeetKey   **left_hits;      /* points into the current right hash batch */
+    uint32      hit_count;
+    uint32      hit_pos;
     uint32      pending;
     int64       current_key;
     uint64      vertex_checks;
@@ -205,6 +208,11 @@ meet_build(GgcMeetState *state)
     if (!n)
         return false;
 
+    /* Fast-arm eligibility is established by the executor after Begin. */
+    if (state->key_only && !state->left_hits && n >= 64 &&
+        GgcFixedCanBatchMeetChecks(state->left))
+        state->left_hits = (MeetKey **) MemoryContextAlloc(state->context,
+            GGC_MEET_MATCH_BATCH * sizeof(MeetKey *));
     state->count = n;
     state->links = (uint32 *) (state->records + n * state->stride);
     state->buckets = state->links + n;
@@ -237,6 +245,55 @@ meet_build(GgcMeetState *state)
     return true;
 }
 
+/* Consume only already covered keys, keeping the full left bag and its
+ * order. Each distinct matched midpoint needs a single visibility probe
+ * per hash batch. Never rebuild the hash until these pointers are drained. */
+static MeetKey *
+meet_next_hit(GgcMeetState *state)
+{
+    int64       batch[GGC_MEET_MATCH_BATCH];
+    MeetKey    *unchecked[GGC_MEET_MATCH_BATCH];
+    bool        visible[GGC_MEET_MATCH_BATCH];
+
+    while (state->hit_pos == state->hit_count)
+    {
+        CHECK_FOR_INTERRUPTS();
+        uint32 got = GgcFixedNextMeetCandidates(state->left, batch, lengthof(batch));
+        if (!got)
+            return NULL;
+        state->left_seen = true;
+        state->hit_pos = state->hit_count = 0;
+        uint32 probes = 0;
+        for (uint32 i = 0; i < got; ++i)
+        {
+            int64 id = batch[i];
+            MeetKey *entry = meet_find_key(state, id,
+                (uint32) (murmurhash64((uint64) id) % state->count));
+            if (!entry)
+                continue;
+            if (!entry->checked)
+            {
+                /* Compact into the consumed prefix of the input buffer. */
+                batch[probes] = id;
+                unchecked[probes++] = entry;
+                entry->checked = true;
+            }
+            state->left_hits[state->hit_count++] = entry;
+        }
+        if (probes)
+        {
+            if (probes == 1)
+                visible[0] = GgcFixedMeetVisible(state->left, batch[0]);
+            else
+                GgcFixedMeetVisibleBatch(state->left, batch, probes, visible);
+            for (uint32 i = 0; i < probes; ++i)
+                unchecked[i]->visible = visible[i];
+            state->vertex_checks += probes;
+        }
+    }
+    return state->left_hits[state->hit_pos++];
+}
+
 bool
 GgcMeetNextKey(GgcMeetState *state, int64 *key)
 {
@@ -250,6 +307,23 @@ GgcMeetNextKey(GgcMeetState *state, int64 *key)
         CHECK_FOR_INTERRUPTS();
         if (!state->count && !meet_build(state))
             break;
+        if (state->left_hits)
+        {
+            entry = meet_next_hit(state);
+            if (!entry)
+            {
+                if (!state->left_seen || state->right_done)
+                    break;
+                state->count = 0;
+                continue;
+            }
+            if (entry->visible)
+            {
+                state->current_key = entry->id;
+                state->pending = entry->copies;
+            }
+            continue;
+        }
         if (!GgcFixedNextMeetCandidate(state->left, &id))
         {
             if (!state->left_seen || state->right_done)
@@ -353,6 +427,7 @@ void
 GgcMeetRescan(GgcMeetState *state)
 {
     state->count = state->match = state->pending = 0;
+    state->hit_pos = state->hit_count = 0;
     state->left_seen = state->right_done = state->finished = false;
     GgcFixedRescan(state->left);
     GgcFixedRescan(state->right);

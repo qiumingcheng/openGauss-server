@@ -33,6 +33,10 @@ extern bool GgcFixedNextMeetCandidate(GgcFixedState *state, int64 *key);
 extern uint32 GgcFixedNextMeetCandidates(GgcFixedState *state, int64 *keys,
                                          uint32 max_keys);
 extern bool GgcFixedMeetVisible(GgcFixedState *state, int64 key);
+#define GGC_MEET_MATCH_BATCH 512U
+extern bool GgcFixedCanBatchMeetChecks(const GgcFixedState *state);
+extern void GgcFixedMeetVisibleBatch(GgcFixedState *state, const int64 *keys,
+                                    uint32 count, bool *visible);
 
 extern void GgcMeetRescan(GgcMeetState *state);
 extern void GgcMeetEnd(GgcMeetState *state);

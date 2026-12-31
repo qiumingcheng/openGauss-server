@@ -3,8 +3,7 @@ CREATE DATABASE graph_route_db DBCOMPATIBILITY 'PG';
 SET enable_default_ustore_table = on;
 \set ECHO none
 SET client_min_messages=warning;
--- openGauss Ustore/UBTree build does not include AGE / graph_adj capability.
--- Verify clean rejection of enable_graph_age_adjacency, USING graph_adj, and GraphRoute(adj).
+-- Native graph_adj does not depend on AGE. The AGE setting remains unavailable.
 DO $$
 DECLARE st text;
 BEGIN
@@ -37,19 +36,7 @@ INSERT INTO e VALUES
  (11,1,2,'keep'),(12,1,2,'drop'),(13,2,3,'keep'),(14,3,1,'cycle'),
  (15,1,99,'missing destination'),(16,99,2,'missing source'),(17,2,2,'loop');
 CREATE INDEX e_btree ON e(src);
-DO $$
-DECLARE st text;
-BEGIN
- BEGIN
-   EXECUTE 'CREATE INDEX e_adj ON e USING graph_adj(src,dst)';
-   RAISE EXCEPTION 'USING graph_adj should be rejected';
- EXCEPTION WHEN OTHERS THEN
-   GET STACKED DIAGNOSTICS st=RETURNED_SQLSTATE;
-   IF st<>'0A000' THEN
-     RAISE EXCEPTION 'expected SQLSTATE 0A000 for USING graph_adj, got %',st;
-   END IF;
- END;
-END $$;
+CREATE INDEX e_adj ON e USING graph_adj(src,dst) INCLUDE(id,payload);
 CREATE PROPERTY GRAPH g VERTEX TABLES(v KEY(id)) EDGE TABLES(e KEY(id)
  SOURCE KEY(src) REFERENCES v(id) DESTINATION KEY(dst) REFERENCES v(id));
 
@@ -81,8 +68,8 @@ BEGIN
      RAISE EXCEPTION 'wrong relational route: %',p;
    END IF;
  ELSE
-   IF graph_count<>1 OR p->0->>'Graph Index'<>'e_btree' OR
-      (fixed_count=1 AND ((p->0->>'Graph Index') IS DISTINCT FROM 'e_btree')) THEN
+   IF graph_count<>1 OR p->0->>'Graph Index'<>('e_'||mode) OR
+      ((fixed_count=1 OR mode='adj') AND (p->0->>'Graph Index') IS DISTINCT FROM ('e_'||mode)) THEN
      RAISE EXCEPTION 'wrong graph route: %',p;
    END IF;
  END IF;
@@ -170,7 +157,7 @@ END $$;
 DO $$
 DECLARE q text; mode text; predicate text; correct jsonb; got jsonb; r record;
 BEGIN
- -- Keep the SQL body identical across relational and btree routes; adj cleanly rejects.
+ -- Compare the same bag of paths on all three routes, including parallel edges and dangling IDs.
  q:=$q$SELECT * FROM GRAPH_TABLE(g
  MATCH (a IS v WHERE a.id=1)-[x IS e]->(b IS v)-[y IS e]->(c IS v)
  COLUMNS(x.id AS e1,b.id AS middle,y.id AS e2,c.id AS endpoint)) ORDER BY e1,e2$q$;
@@ -178,12 +165,17 @@ BEGIN
             {"e1":11,"middle":2,"e2":17,"endpoint":2},
             {"e1":12,"middle":2,"e2":13,"endpoint":3},
             {"e1":12,"middle":2,"e2":17,"endpoint":2}]';
- FOREACH mode IN ARRAY ARRAY['relational','btree'] LOOP
+ FOREACH mode IN ARRAY ARRAY['relational','btree','adj'] LOOP
    FOREACH predicate IN ARRAY ARRAY['a.id=1','a.id=1::bigint','1::smallint=a.id'] LOOP
      PERFORM ggc_route.route_check(replace(q,'a.id=1',predicate),mode,correct);
    END LOOP;
    PERFORM ggc_route.route_check(replace(q,'a.id=1','a.id=99'),mode,'[]');
  END LOOP;
+ PERFORM ggc_route.route_check(replace(q,'[x IS e]','[x IS e WHERE x.payload=''keep'']'),
+    'adj','[{"e1":11,"middle":2,"e2":13,"endpoint":3},{"e1":11,"middle":2,"e2":17,"endpoint":2}]');
+ REINDEX INDEX e_adj;
+ PERFORM ggc_route.route_check(q,'adj',correct);
+ DROP INDEX e_adj;
  PERFORM ggc_route.route_reject('/*+ GraphRoute(adj) */ '||q,'0A000');
  -- Relational chooses the execution family, not a particular join algorithm.
  -- Observe real join nodes, not merely GUCs restored after planning.
@@ -203,7 +195,7 @@ BEGIN
  SET LOCAL enable_hashjoin=off; SET LOCAL enable_mergejoin=off; SET LOCAL enable_nestloop=off; SET LOCAL enable_index_nestloop=off;
  PERFORM ggc_route.route_check(q,'relational',correct);
  RESET enable_hashjoin; RESET enable_mergejoin; RESET enable_nestloop; RESET enable_index_nestloop;
- -- The B-tree route owns local filters; adj cleanly rejects.
+ -- Without an adjacency index the forced ADJ route must reject these queries.
  FOREACH mode IN ARRAY ARRAY['relational','btree'] LOOP
    PERFORM ggc_route.route_check(replace(q,'[x IS e]',
        '[x IS e WHERE x.payload=''keep'']'),mode,

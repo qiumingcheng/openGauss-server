@@ -7,10 +7,11 @@ static bool
 pgq_idp_has_index(RelOptInfo *rel, AttrNumber key)
 {
 	foreach_node(IndexOptInfo, index, rel->indexlist)
-		if (!index->hypothetical && OID_IS_BTREE(index->relam) &&
-			index->nkeycolumns > 0 && index->indexkeys[0] == key &&
-			graph_opfamily_is_integer_btree(index->opfamily[0]) &&
-			index->indpred == NIL && index->indexprs == NIL)
+		if (!index->hypothetical && index->indpred == NIL && index->indexprs == NIL &&
+			((route_active != ROUTE_ADJ && OID_IS_BTREE(index->relam) && index->nkeycolumns > 0 &&
+			  index->indexkeys[0] == key && graph_opfamily_is_integer_btree(index->opfamily[0])) ||
+			 (route_active != ROUTE_BTREE && index->relam == GRAPHADJ_AM_OID && index->nkeycolumns == 2 &&
+			  (index->indexkeys[0] == key || index->indexkeys[1] == key))))
 			return true;
 	return false;
 }

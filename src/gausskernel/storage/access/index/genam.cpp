@@ -85,6 +85,14 @@ IndexScanDesc RelationGetIndexScan(Relation index_relation, int nkeys, int norde
     scan->numberOfKeys = nkeys;
     scan->numberOfOrderBys = norderbys;
 
+    /* Serial scans can use UBTree's covering batch API before the first
+     * index_rescan. The allocator does not zero this descriptor, and
+     * index_beginscan overrides dop only for actual parallel scans. */
+    scan->dop = 1;
+    scan->parallelScan = NULL;
+    scan->btps_end_block = InvalidBlockNumber;
+    scan->plan_nodeid = 0;
+
     /* Initializes global partition index scan's information */
     scan->xs_want_ext_oid = RelationIsGlobalIndex(index_relation);
     if (scan->xs_want_ext_oid) {

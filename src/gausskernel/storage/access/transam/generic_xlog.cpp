@@ -449,13 +449,19 @@ GenericRedoParseToBlock(XLogReaderState *record, uint32 *blocknum)
 {
     XLogRecParseState *recordstatehead = NULL;
 
-    (*blocknum)++;
-    XLogParseBufferAllocListFunc(record, &recordstatehead, NULL);
-
-    if (recordstatehead == NULL) {
-        return NULL;
+    /* Generic records may carry independent deltas for multiple pages.
+     * Mirror generic_redo(), including full images and sparse block IDs. */
+    for (int blockid = 0; blockid <= record->max_block_id; ++blockid) {
+        if (!XLogRecHasBlockRef(record, blockid))
+            continue;
+        XLogRecParseState *item = NULL;
+        (*blocknum)++;
+        XLogParseBufferAllocListFunc(record, &item, recordstatehead);
+        if (item == NULL)
+            return NULL;
+        if (recordstatehead == NULL)
+            recordstatehead = item;
+        XLogRecSetBlockDataState(record, blockid, item);
     }
-
-    XLogRecSetBlockDataState(record, 0, recordstatehead);
     return recordstatehead;
 }

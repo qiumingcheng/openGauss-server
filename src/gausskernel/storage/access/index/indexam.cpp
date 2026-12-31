@@ -84,6 +84,7 @@
 #include "storage/predicate.h"
 #include "storage/procarray.h"
 #include "storage/smgr/smgr.h"
+#include "access/graphadj.h"
 #include "access/nbtree.h"
 #include "access/ustore/knl_uvisibility.h"
 #include "access/ustore/knl_uscan.h"
@@ -153,7 +154,8 @@ bool use_index_am_routine(Relation index_relation)
     }
     static const Oid builtin_indexes_without_amhandler[] = {
         HASH_AM_OID, GIST_AM_OID, GIN_AM_OID, SPGIST_AM_OID, PSORT_AM_OID, CBTREE_AM_OID,
-        CGIN_AM_OID, UBTREE_AM_OID, HNSW_AM_OID, IVFFLAT_AM_OID, BM25_AM_OID, DISKANN_AM_OID, BLOOM_AM_OID};
+        CGIN_AM_OID, UBTREE_AM_OID, HNSW_AM_OID, IVFFLAT_AM_OID, BM25_AM_OID, DISKANN_AM_OID, BLOOM_AM_OID,
+        GRAPHADJ_AM_OID};
     if (!u_sess->attr.attr_common.enable_indexscan_optimization) {
         return false;
     }
@@ -243,6 +245,8 @@ void index_delete(Relation index_relation, Datum* values, const bool* isnull, It
          * In such case, return immediately.
          */
         return;
+    } else if (index_relation->rd_rel->relam == GRAPHADJ_AM_OID) {
+        (void)GraphAdjDelete(index_relation, values, heap_t_ctid, isRollbackIndex);
     } else if (use_index_am_routine(index_relation)) {
         index_relation->rd_amroutine->amdelete(index_relation, values, isnull, heap_t_ctid, isRollbackIndex);
     } else {
@@ -305,6 +309,8 @@ bool index_insert(Relation index_relation, Datum *values, const bool *isnull, It
      */
     if (index_relation->rd_rel->relam == BTREE_AM_OID) {
         return btinsert_internal(index_relation, values, isnull, heap_t_ctid, heap_relation, check_unique);
+    } else if (index_relation->rd_rel->relam == GRAPHADJ_AM_OID) {
+        return GraphAdjInsert(index_relation, values, isnull, heap_t_ctid);
     } else if (use_index_am_routine(index_relation)) {
         return index_relation->rd_amroutine->
                     aminsert(index_relation, values, isnull, heap_t_ctid, heap_relation, check_unique);

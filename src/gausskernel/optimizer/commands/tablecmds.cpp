@@ -14277,6 +14277,18 @@ static ObjectAddress ATExecDropNotNull(Relation rel, const char* colName, LOCKMO
         indexStruct = (Form_pg_index)GETSTRUCT(indexTuple);
         indnkeyatts = GetIndexKeyAttsByTuple(NULL, indexTuple);
 
+        /* A NULL endpoint would make an edge unreachable from the other
+         * endpoint. DROP NOT NULL leaves existing indexes in place. */
+        if (RelationIsUstoreFormat(rel) && indnkeyatts == 2 &&
+            (indexStruct->indkey.values[0] == attnum || indexStruct->indkey.values[1] == attnum)) {
+            bool isnull = false;
+            Datum classes = SysCacheGetAttr(INDEXRELID, indexTuple, Anum_pg_index_indclass, &isnull);
+            if (!isnull && ((oidvector*)DatumGetPointer(classes))->values[0] == GRAPHADJ_INT8_OPS_OID) {
+                ereport(ERROR, (errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+                    errmsg("column \"%s\" used as a graph_adj endpoint cannot drop NOT NULL", colName)));
+            }
+        }
+
         /* If the index is not a primary key, skip the check */
         if (indexStruct->indisprimary) {
             /*

@@ -19,6 +19,8 @@
 #include "graph/graph_compat.h"
 #include "graph/graph_batch.h"
 #include "graph/graph_access.h"
+#include "graph/graph_adj_provider.h"
+#include "access/xact.h"
 #include "executor/instrument.h"
 #include "miscadmin.h"
 #include "storage/buf/bufmgr.h"
@@ -77,6 +79,10 @@ struct GgcBatchState
 	MemoryContext provider_context;
 	const GgcAdjProviderV2 *provider;
 	GgcAdjScanV2 *provider_scan;
+	Relation adj_cover;
+	IndexTuple *adj_tuples;
+	Size adj_bytes;
+	uint64 *adj_covered;
 	GgcOpenRequestV2 request_template;
 	GgcOpenRequestV2 provider_request;
 	GgcBatchOptions options;
@@ -483,7 +489,10 @@ start_provider(GgcBatchState *state)
 	if (state->timing)
 		INSTR_TIME_SET_CURRENT_FAST(started);
 	set_provider_request(state, 0);
-	if (!state->provider->validate(&state->provider_request, &reason))
+	/* graph_adj begin validates under retained locks. Avoid acquiring
+	 * the same relations twice on the first request. */
+	if (state->provider != GetGgcGraphAdjProvider() &&
+		!state->provider->validate(&state->provider_request, &reason))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("graph provider rejected endpoint batch (%d)", reason)));
@@ -648,6 +657,84 @@ relation_seen(GgcBatchState *state, uint32 begin, uint32 end, Oid relation_oid)
 	return false;
 }
 
+/* The provider returns an MVCC-visible index tuple and its heap TID.
+ * Use the same parent restoration and order logic as the heap reader.
+ * A missing column or insufficient scratch space keeps the normal TID path. */
+bool
+GgcBatchEnableAdjCover(GgcBatchState *state, AttrNumber identity, AttrNumber payload,
+					   const Bitmapset *filters, uint64 *covered)
+{
+	if (state->provider != GetGgcGraphAdjProvider() || IsolationIsSerializable() ||
+		state->first_row_returned || state->candidate_count || state->provider_eof)
+		return false;
+	Relation index = GgcGraphAdjIndex(state->provider_scan);
+	TupleDesc idesc = RelationGetDescr(index);
+	TupleDesc edge = RelationGetDescr(get_relation_state(state, state->request_template.edge_relid)->relation);
+	bool identity_present = false;
+	bool payload_present = payload == InvalidAttrNumber;
+	int remaining = bms_num_members(filters);
+	for (int i = 0; i < idesc->natts; i++)
+	{
+		AttrNumber att = index->rd_index->indkey.values[i];
+		if (att <= 0 || att > edge->natts || TupleDescAttr(edge, att - 1)->attisdropped ||
+			TupleDescAttr(edge, att - 1)->atttypid != TupleDescAttr(idesc, i)->atttypid)
+			return false;
+		identity_present |= att == identity;
+		payload_present |= att == payload;
+		if (filters && bms_is_member(att, filters))
+		{
+			/* A duplicated INCLUDE column cannot stand in for a missing one. */
+			for (int j = 0; j < i; j++)
+				if (index->rd_index->indkey.values[j] == att)
+					return false;
+			remaining--;
+		}
+	}
+	if (!identity_present || !payload_present || remaining != 0)
+		return false;
+
+	/* One worst-case candidate and its entire fan-out must always fit.
+	 * The copied index tuples share the restore budget but survive a
+	 * restore-group split, so reserve their space separately. */
+	Size minimum = sizeof(GgcCandidateOrder) + sizeof(GgcFetchedCandidate) +
+		sizeof(GgcRelationState) + edge->natts * (sizeof(Datum) + sizeof(bool)) +
+		(Size) state->parent_count * (sizeof(GgcRestoreRow) + sizeof(uint32));
+	Size available = state->request_template.budget.max_restore_bytes - state->persistent_restore_bytes;
+	if (available < 2 * Max(minimum, (Size) (BLCKSZ + sizeof(IndexTuple))))
+		return false;
+	state->candidate_capacity = Min(state->candidate_capacity,
+		available / 2 / (BLCKSZ + sizeof(IndexTuple)));
+	state->adj_cover = index;
+	state->adj_covered = covered;
+	return true;
+}
+
+static int
+load_adj_candidates(GgcBatchState *state, uint32 capacity)
+{
+	MemoryContext old = MemoryContextSwitchTo(state->candidate_context);
+	uint32 count = 0;
+
+	state->adj_bytes = capacity * sizeof(IndexTuple);
+	state->adj_tuples = (IndexTuple *) palloc(state->adj_bytes);
+	for (; count < capacity; count++)
+	{
+		IndexTuple tuple = GgcGraphAdjRead(state->provider_scan, &state->candidates[count]);
+		if (!tuple)
+			break;
+		Size bytes = IndexTupleSize(tuple);
+		if (bytes < sizeof(IndexTupleData) || bytes > BLCKSZ)
+			elog(ERROR, "invalid graph adjacency index tuple size");
+		/* Preserve by-reference values until every parent is restored. */
+		state->adj_tuples[count] = (IndexTuple) palloc(bytes);
+		memcpy(state->adj_tuples[count], tuple, bytes);
+		state->adj_bytes += MAXALIGN(bytes);
+	}
+	MemoryContextSwitchTo(old);
+	*state->adj_covered += count;
+	return (int) count;
+}
+
 static bool
 load_candidate_batch(GgcBatchState *state)
 {
@@ -678,8 +765,8 @@ load_candidate_batch(GgcBatchState *state)
 		}
 		if (state->timing)
 			INSTR_TIME_SET_CURRENT_FAST(started);
-		count = state->provider->getnext_batch(state->provider_scan,
-			state->candidates, capacity);
+		count = state->adj_cover ? load_adj_candidates(state, capacity) :
+			state->provider->getnext_batch(state->provider_scan, state->candidates, capacity);
 		if (state->timing)
 			state->instrumentation.provider_getnext_us +=
 				elapsed_microseconds(started);
@@ -957,6 +1044,8 @@ fill_restore_batch(GgcBatchState *state)
 	end = begin;
 	if (linear_restore)
 		fixed_bytes = (Size) state->request_count * sizeof(uint32);
+	fixed_bytes += state->adj_bytes;
+	const Size tuple_reserve = state->adj_cover ? 0 : MAXALIGN(HEAPTUPLESIZE) + MaxHeapTupleSize;
 	while (end < state->candidate_count)
 	{
 		GgcAdjItemV2 *item = &state->candidates[end];
@@ -977,7 +1066,7 @@ fill_restore_batch(GgcBatchState *state)
 					(errcode(ERRCODE_DATA_CORRUPTED),
 					 errmsg("graph provider returned a candidate for another edge relation")));
 		request_index = request_index_for_item(state, item);
-		if (state->request_parent_counts[request_index] > 1)
+		if (state->adj_cover || state->request_parent_counts[request_index] > 1)
 		{
 			GgcRelationState *relation = get_relation_state(state, item->edge_relid);
 
@@ -985,7 +1074,7 @@ fill_restore_batch(GgcBatchState *state)
 				(sizeof(Datum) + sizeof(bool));
 		}
 		block = ItemPointerGetBlockNumber(&item->root_tid);
-		new_page = !page_seen(state, begin, end, item->edge_relid, block);
+		new_page = !state->adj_cover && !page_seen(state, begin, end, item->edge_relid, block);
 		new_relation = !relation_seen(state, begin, end, item->edge_relid);
 		if (new_page && page_count >=
 			state->request_template.budget.max_inflight_pages)
@@ -1006,7 +1095,7 @@ fill_restore_batch(GgcBatchState *state)
 		 * in the adaptive policy, not in this correctness boundary.
 		 */
 		if (state->persistent_restore_bytes + fixed_bytes + added +
-			reserved_tuple_bytes + MAXALIGN(HEAPTUPLESIZE) + MaxHeapTupleSize >
+			reserved_tuple_bytes + tuple_reserve >
 			state->request_template.budget.max_restore_bytes)
 		{
 			if (end == begin)
@@ -1017,7 +1106,7 @@ fill_restore_batch(GgcBatchState *state)
 			break;
 		}
 		fixed_bytes += added;
-		reserved_tuple_bytes += MAXALIGN(HEAPTUPLESIZE) + MaxHeapTupleSize;
+		reserved_tuple_bytes += tuple_reserve;
 		max_rows += state->request_parent_counts[request_index];
 		if (max_rows > PG_UINT32_MAX)
 			ereport(ERROR,
@@ -1054,10 +1143,11 @@ fill_restore_batch(GgcBatchState *state)
 		order[position].offset = ItemPointerGetOffsetNumber(
 			&state->candidates[i].root_tid);
 	}
-	qsort(order, end - begin, sizeof(*order), candidate_order_compare);
+	if (!state->adj_cover)
+		qsort(order, end - begin, sizeof(*order), candidate_order_compare);
 
 	start_usage = GRAPH_PG_BUFFER_USAGE;
-	for (uint32 i = 0; i < end - begin; i++)
+	for (uint32 i = 0; !state->adj_cover && i < end - begin; i++)
 	{
 		GgcRelationState *relation;
 		relation = get_relation_state(state, order[i].relation_oid);
@@ -1085,7 +1175,9 @@ fill_restore_batch(GgcBatchState *state)
 		bool		should_free = false;
 		Size		tuple_bytes = 0;
 
-		do
+		if (state->adj_cover)
+			found_visible = true;
+		else do
 		{
 			ExecClearTuple(relation->fetch_slot);
 			call_again = false;
@@ -1126,10 +1218,10 @@ fill_restore_batch(GgcBatchState *state)
 
 		state->fetched[state->fetched_count].view.candidate = *item;
 		state->fetched[state->fetched_count].view.visible_tid =
-			tuple->t_self;
+			state->adj_cover ? item->root_tid : tuple->t_self;
 		state->fetched[state->fetched_count].view.tuple = tuple;
 		state->fetched[state->fetched_count].view.tuple_desc = RelationGetDescr(relation->relation);
-		if (state->request_parent_counts[item->request_id - 1] > 1)
+		if (state->adj_cover || state->request_parent_counts[item->request_id - 1] > 1)
 		{
 			GgcFetchedCandidate *fetched = &state->fetched[state->fetched_count];
 			TupleDesc descriptor = RelationGetDescr(relation->relation);
@@ -1142,11 +1234,26 @@ fill_restore_batch(GgcBatchState *state)
 			values = (Datum *) MemoryContextAlloc(state->restore_context,
 				(Size) descriptor->natts * (sizeof(Datum) + sizeof(bool)));
 			nulls = (bool *) (values + descriptor->natts);
-			heap_deform_tuple(tuple, descriptor, values, nulls);
+			if (state->adj_cover)
+			{
+				Relation index = state->adj_cover;
+				TupleDesc idesc = RelationGetDescr(index);
+				IndexTuple it = state->adj_tuples[order[i].candidate_index];
+
+				memset(values, 0, descriptor->natts * sizeof(Datum));
+				memset(nulls, true, descriptor->natts * sizeof(bool));
+				for (int j = 0; j < idesc->natts; j++)
+				{
+					AttrNumber base = index->rd_index->indkey.values[j] - 1;
+					values[base] = index_getattr(it, j + 1, idesc, &nulls[base]);
+				}
+			}
+			else
+				heap_deform_tuple(tuple, descriptor, values, nulls);
 			fetched->view.values = values;
 			fetched->view.nulls = nulls;
 		}
-		if (!ItemPointerEquals(&item->root_tid,
+		if (!state->adj_cover && !ItemPointerEquals(&item->root_tid,
 						   &tuple->t_self))
 			state->instrumentation.hot_redirects++;
 		{
@@ -1599,6 +1706,10 @@ GgcBatchRescan(GgcBatchState *state,
 	{
 		reset_restore_batch(state);
 		state->lease_ops = NULL;
+		state->adj_cover = NULL;
+		state->adj_bytes = 0;
+		state->adj_tuples = NULL;
+		state->adj_covered = NULL;
 		if (state->lease_slot && state->lease_relation != request_template->edge_relid)
 		{
 			ExecDropSingleTupleTableSlot(state->lease_slot);

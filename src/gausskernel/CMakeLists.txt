@@ -7,6 +7,7 @@ set(CMAKE_SKIP_RPATH TRUE)
 set(CMAKE_MODULE_PATH 
     ${CMAKE_CURRENT_SOURCE_DIR}/bootstrap
     ${CMAKE_CURRENT_SOURCE_DIR}/storage
+    ${CMAKE_CURRENT_SOURCE_DIR}/graph
     ${CMAKE_CURRENT_SOURCE_DIR}/ddes
     ${CMAKE_CURRENT_SOURCE_DIR}/cbb
     ${CMAKE_CURRENT_SOURCE_DIR}/dbmind
@@ -18,6 +19,7 @@ set(CMAKE_MODULE_PATH
 
 add_subdirectory(optimizer)
 add_subdirectory(storage)
+add_subdirectory(graph)
 add_subdirectory(cbb)
 add_subdirectory(dbmind)
 add_subdirectory(bootstrap)
@@ -186,6 +188,8 @@ list(APPEND gaussdb_objects
     $<TARGET_OBJECTS:gausskernel_storage_access_transam_ondemand_extreme_rto>
     $<TARGET_OBJECTS:gausskernel_storage_access_transam>
     $<TARGET_OBJECTS:gausskernel_storage_access_obs>
+    $<TARGET_OBJECTS:gausskernel_graph>
+    $<TARGET_OBJECTS:gausskernel_storage_access_graphadj>
     $<TARGET_OBJECTS:gausskernel_storage_access_hash>
     $<TARGET_OBJECTS:gausskernel_storage_access_spgist>
     $<TARGET_OBJECTS:gausskernel_storage_access_gist>

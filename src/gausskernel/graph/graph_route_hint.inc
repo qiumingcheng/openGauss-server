@@ -33,9 +33,15 @@ route_name(int mode)
 }
 
 static bool
-route_uses_btree(void)
+route_forced_index(void)
 {
-	return route_active == ROUTE_BTREE || route_auto_active;
+	return route_active == ROUTE_BTREE || route_active == ROUTE_ADJ;
+}
+
+static bool
+route_uses_index(void)
+{
+	return route_forced_index() || route_auto_active;
 }
 
 /*
@@ -263,7 +269,7 @@ route_find_program(Node *node, RouteProgramSearch *search)
 static bool
 route_keep_subquery_boundary(PlannerInfo *root, Query *subquery)
 {
-	return route_uses_btree() &&
+	return route_uses_index() &&
 		(route_preserve_regions || root->parse->graph_program != NULL ||
 		 (subquery->graph_program && subquery->graph_program->native_access));
 }
@@ -271,19 +277,29 @@ route_keep_subquery_boundary(PlannerInfo *root, Query *subquery)
 static bool
 route_keep_variable_bindings(PlannerInfo *root)
 {
-	return route_active == ROUTE_BTREE;
+	return route_forced_index();
 }
 
 static bool
 route_edge_index_eligible(Relation index, AttrNumber src, AttrNumber dst)
 {
 	Form_pg_index form = index->rd_index;
+	bool is_ga = (index->rd_rel->relam == GRAPHADJ_AM_OID);
+	bool keys_ok = is_ga
+		? (graph_index_nkeyatts(index) == 2 &&
+		   ((form->indkey.values[0] == src && form->indkey.values[1] == dst) ||
+		    (form->indkey.values[0] == dst && form->indkey.values[1] == src)))
+		: (graph_index_nkeyatts(index) >= 1 && form->indkey.values[0] == src);
 	bool eligible = form->indisvalid && form->indisready &&
 		graph_index_xmin_valid(index) && RelationGetIndexPredicate(index) == NIL &&
-		RelationGetIndexExpressions(index) == NIL && graph_index_nkeyatts(index) >= 1 &&
-		form->indkey.values[0] == src;
+		RelationGetIndexExpressions(index) == NIL && keys_ok;
 
-	if (route_uses_btree())
+	if (!route_uses_index() || (route_forced_index() && is_ga != (route_active == ROUTE_ADJ)))
+		return false;
+	if (is_ga)
+		eligible = eligible && graph_rel_is_row_table_oid(form->indrelid) &&
+			index->rd_opcintype[0] == INT8OID && index->rd_opcintype[1] == INT8OID;
+	else if (route_uses_index())
 		eligible = eligible && graph_index_is_btree_family(index) &&
 			graph_rel_is_row_table_oid(form->indrelid) &&
 			graph_opfamily_is_integer_btree(index->rd_opfamily[0]) &&
@@ -337,7 +353,7 @@ route_configure(GgcFixedProgram *program, TestCboConfig *config)
 	HeapTuple tuple;
 	Oid indexoid;
 	bool multiple_elements = false;
-	bool per_stage = route_uses_btree();
+	bool per_stage = route_uses_index();
 	GgcFixedHop *first;
 	GgcVariable *first_edge, *first_vertex;
 
@@ -370,7 +386,7 @@ route_configure(GgcFixedProgram *program, TestCboConfig *config)
 	vertex = first_vertex->relation_oid;
 	src = first_edge->source_attnum;
 	dst = first_edge->destination_attnum;
-	if (route_uses_btree() &&
+	if (route_uses_index() &&
 		linitial_node(GgcFixedHop, program->hops)->direction == GGC_IN)
 		indexoid = route_choose_index(edge, dst, src);
 	else
@@ -379,7 +395,7 @@ route_configure(GgcFixedProgram *program, TestCboConfig *config)
 		return false;
 	/* Natural planning must reject absent later/reverse indexes before Plan
 	 * serialization.  It must not ERROR after retaining a candidate. */
-	if (route_uses_btree())
+	if (route_uses_index())
 	{
 		Oid checked_edge = edge;
 		AttrNumber checked_src = src, checked_dst = dst;
@@ -418,10 +434,11 @@ route_configure(GgcFixedProgram *program, TestCboConfig *config)
 			}
 		}
 	}
-	if (route_active == ROUTE_ADJ)
+	if (route_active == ROUTE_ADJ || route_auto_active)
 	{
 		Relation index = index_open(indexoid, AccessShareLock);
-		bool available = GgcGetIndexBuildGeneration(index, &generation);
+		bool available = index->rd_rel->relam != GRAPHADJ_AM_OID ||
+			(GgcGetIndexBuildGeneration(index, &generation) && generation != 0);
 
 		index_close(index, AccessShareLock);
 		if (!available)
@@ -510,7 +527,7 @@ route_region(PlannerInfo *root)
 	region->root = root;
 	route_regions = lappend(route_regions, region);
 	if (root->parse->graph_program && !root->parse->graph_program_disabled)
-		region->eligible = route_uses_btree() ||
+		region->eligible = route_uses_index() ||
 			route_configure(root->parse->graph_program, &region->config);
 	return region;
 }
@@ -568,7 +585,8 @@ route_check_plan(Plan *plan)
 					Relation index;
 					if (!OidIsValid(indexes[i])) continue;
 					index = index_open(indexes[i], AccessShareLock);
-					if (!graph_index_is_btree_family(index))
+					if (route_active == ROUTE_ADJ ? index->rd_rel->relam != GRAPHADJ_AM_OID :
+						!graph_index_is_btree_family(index))
 						route_error("A graph stage selected a different access family.");
 					index_close(index, NoLock);
 				}
@@ -630,10 +648,6 @@ GgcRoutePlanner(Query *parse, int cursorOptions, ParamListInfo boundParams)
     RouteProgramSearch search;
 
     MemSet(&search, 0, sizeof(search));
-    if (mode == ROUTE_ADJ)
-        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                        errmsg("GraphRoute(adj) is not supported in openGauss Ustore/UBTree build")));
-
     PG_TRY();
     {
         route_active = mode;
@@ -672,14 +686,14 @@ GgcRoutePlanner(Query *parse, int cursorOptions, ParamListInfo boundParams)
                   list_length(search.program->hops) <= GGC_IDP_MAX_EDGES)))
                 G_OPT->use_graph_join_search = true;
 
-            if (mode == ROUTE_BTREE)
+            if (route_forced_index())
             {
                 if (search.count == 0 || search.unsupported)
                     route_error("Every forced graph region must be supported.");
                 G_OPT->use_graph_join_search = true;
                 G_OPT->keep_bindings_active = true;
             }
-            if (route_uses_btree() && (mode == ROUTE_BTREE || search.count > 1 || search.has_outer_join_region))
+            if (route_uses_index() && (route_forced_index() || search.count > 1 || search.has_outer_join_region))
             {
                 route_preserve_regions = search.count > 1 || search.has_outer_join_region;
                 G_OPT->subquery_boundary_active = true;
@@ -741,8 +755,7 @@ GgcRouteExplain(PlannedStmt *stmt, ExplainState *es)
         return;
     ExplainPropertyText("Graph Route", route_name(stmt->graph_route_hint), es);
     graph_explain_property_bool("Graph Route Forced", true, es);
-    ExplainPropertyText("Graph Provider", stmt->graph_route_hint == ROUTE_RELATIONAL ?
-        "relational" : "btree", es);
+    ExplainPropertyText("Graph Provider", route_name(stmt->graph_route_hint), es);
     if (OidIsValid(stmt->graph_route_index))
         ExplainPropertyText("Graph Index", get_rel_name(stmt->graph_route_index), es);
 }

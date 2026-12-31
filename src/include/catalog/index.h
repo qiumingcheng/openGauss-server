@@ -34,6 +34,7 @@
 #define DEFAULT_DISKANN_INDEX_TYPE "diskann"
 #define DEFAULT_BLOOM_INDEX_TYPE "bloom"
 #define DEFAULT_GRAPH_INDEX_TYPE "gv_graph"
+#define DEFAULT_GRAPH_ADJ_INDEX_TYPE "graph_adj"
 
 /* Typedef for callback function for IndexBuildHeapScan */
 typedef void (*IndexBuildCallback)(Relation index, HeapTuple htup, Datum *values, const bool *isnull,

@@ -222,6 +222,42 @@ Datum ubtbuildempty(PG_FUNCTION_ARGS)
     PG_RETURN_VOID();
 }
 
+/*
+ * Fixed-width, by-value attributes one machine word wide have exactly the
+ * same representation in a Datum array and a non-null index tuple. Keep the
+ * common short tuple in the caller's frame until the synchronous AM method
+ * has copied it. Variable-length, nullable and other layouts use the full
+ * index_form_tuple path, including its TOAST handling and size checks.
+ */
+struct UBTreeWriteTuple {
+    IndexTupleData header;
+    Datum values[8];
+    uint64 xidSpace;
+};
+
+static inline IndexTuple UBTreeFormWriteTuple(Relation rel, Datum *values, const bool *isnull,
+    bool isPCR, UBTreeWriteTuple *storage)
+{
+    TupleDesc desc = RelationGetDescr(rel);
+    int natts = desc->natts;
+    if (sizeof(Datum) == sizeof(uint64) && offsetof(UBTreeWriteTuple, values) == IndexInfoFindDataOffset(0) &&
+        natts > 0 && natts <= (int)lengthof(storage->values)) {
+        int i = 0;
+        for (; i < natts; ++i) {
+            Form_pg_attribute att = TupleDescAttr(desc, i);
+            if (isnull[i] || !att->attbyval || att->attlen != (int)sizeof(Datum)) {
+                break;
+            }
+        }
+        if (i == natts) {
+            memcpy(storage->values, values, sizeof(Datum) * natts);
+            storage->header.t_info = (uint16)(IndexInfoFindDataOffset(0) + sizeof(Datum) * natts);
+            return &storage->header;
+        }
+    }
+    return index_form_tuple(desc, values, isnull, RelationIsUBTree(rel), isPCR);
+}
+
 bool UBTreeDelete(Relation rel, Datum* values, const bool* isnull, ItemPointer heapTCtid, bool isRollbackIndex)
 {
     bool ret;
@@ -231,14 +267,18 @@ bool UBTreeDelete(Relation rel, Datum* values, const bool* isnull, ItemPointer h
 
     WHITEBOX_TEST_STUB("UBTreeDelete", WhiteboxDefaultErrorEmit);
 
-    itup = index_form_tuple(RelationGetDescr(rel), values, isnull, RelationIsUBTree(rel), UBTreeIndexIsPCRType(rel));
+    UBTreeWriteTuple storage;
+    bool isPCR = UBTreeIndexIsPCRType(rel);
+    itup = UBTreeFormWriteTuple(rel, values, isnull, isPCR, &storage);
     itup->t_tid = *heapTCtid;
-    if (UBTreeIndexIsPCRType(rel)) {
+    if (isPCR) {
         ret = UBTreePCRDoDelete(rel, itup, isRollbackIndex);
     } else {
         ret = UBTreeDoDelete(rel, itup, isRollbackIndex);
     }
-    pfree(itup);
+    if (itup != &storage.header) {
+        pfree(itup);
+    }
 
     return ret;
 }
@@ -274,10 +314,12 @@ Datum ubtinsert(PG_FUNCTION_ARGS)
     }
 
     /* generate an index tuple */
-    itup = index_form_tuple(RelationGetDescr(rel), values, isnull, RelationIsUBTree(rel), UBTreeIndexIsPCRType(rel));
+    UBTreeWriteTuple storage;
+    bool isPCR = UBTreeIndexIsPCRType(rel);
+    itup = UBTreeFormWriteTuple(rel, values, isnull, isPCR, &storage);
     itup->t_tid = *htCtid;
 
-    if (!UBTreeIndexIsPCRType(rel)) { 
+    if (!isPCR) {
         /* reserve space for xmin/xmax */
         Size newsize = IndexTupleSize(itup) + sizeof(ShortTransactionId) * 2;
         IndexTupleSetSize(itup, newsize);
@@ -286,7 +328,9 @@ Datum ubtinsert(PG_FUNCTION_ARGS)
         result = UBTreePCRDoInsert(rel, itup, checkUnique, heapRel);
     }
 
-    pfree(itup);
+    if (itup != &storage.header) {
+        pfree(itup);
+    }
 
     PG_RETURN_BOOL(result);
 }

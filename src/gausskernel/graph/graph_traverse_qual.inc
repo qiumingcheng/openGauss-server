@@ -234,14 +234,14 @@ bind_qual(GgcTraverseStore *store, JsonbSuperHeader obj)
 	qual->dst_idx_off = -1;
 	if (element->source != NULL)
 	{
-		if (element->src.index != NULL && RelationIsUBTree(element->src.index))
+		if (probe_can_return(&element->src))
 		{
 			qual->src_idx_attno = index_find_attno(element->src.index, qual->attno);
 			if (qual->src_idx_attno > 0)
 				qual->src_idx_off = compute_fixed_index_offset(element->src.index,
 					qual->src_idx_attno, &qual->src_idx_int8);
 		}
-		if (element->dst.index != NULL && RelationIsUBTree(element->dst.index))
+		if (probe_can_return(&element->dst))
 		{
 			qual->dst_idx_attno = index_find_attno(element->dst.index, qual->attno);
 			if (qual->dst_idx_attno > 0)
@@ -393,8 +393,8 @@ GgcTraverseSetQuals(GgcTraverseStore *store, Jsonb *filters, Size budget)
 	for (int i = 0; i < store->nedges; i++)
 	{
 		TraverseElement *edge = &store->edges[i];
-		bool src_ok = (edge->src.index != NULL && RelationIsUBTree(edge->src.index));
-		bool dst_ok = (edge->dst.index != NULL && RelationIsUBTree(edge->dst.index));
+		bool src_ok = (probe_can_return(&edge->src));
+		bool dst_ok = (probe_can_return(&edge->dst));
 
 		for (TraverseQual *q = edge->quals; q; q = q->next)
 		{
@@ -546,11 +546,8 @@ element_matches(GgcTraverseStore *store, TraverseElement *element)
 /* Return a negative sentinel on an unrepresentable weight. An edge with
  * filtered or missing endpoints is not part of the traversable graph. */
 static double
-read_weight(GgcTraverseStore *store, TupleTableSlot *slot)
+weight_value(GgcTraverseStore *store, Datum value, bool isnull)
 {
-	bool		isnull;
-	Datum		value = slot_getattr(slot, store->weight_attno, &isnull);
-
 	if (isnull)
 		return -1;
 	if (GgcIntegerKeyType(store->weight_type))
@@ -584,6 +581,15 @@ read_weight(GgcTraverseStore *store, TupleTableSlot *slot)
 		MemoryContextReset(store->qual_scratch);
 		return ok ? DatumGetFloat8(result) : -1;
 	}
+}
+
+static double
+read_weight(GgcTraverseStore *store, TupleTableSlot *slot)
+{
+	bool isnull;
+	Datum value = slot_getattr(slot, store->weight_attno, &isnull);
+
+	return weight_value(store, value, isnull);
 }
 
 static void
@@ -681,6 +687,13 @@ GgcTraverseSetWeight(GgcTraverseStore *store, const char *property)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("graph edge weight requires a numeric property")));
+	/* Validate the entire eligible graph before Dijkstra early exit,
+	 * even when every subsequent expansion can read its weight inline. */
+	TraverseElement *edge = store->edges;
+	if (edge->src.adj)
+		edge->src.weight_index_attno = index_find_attno(edge->src.index, store->weight_attno);
+	if (edge->dst.adj)
+		edge->dst.weight_index_attno = index_find_attno(edge->dst.index, store->weight_attno);
 	validate_weights(store);
 }
 

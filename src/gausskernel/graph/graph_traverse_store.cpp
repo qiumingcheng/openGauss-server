@@ -3,7 +3,7 @@
  *    Snapshot-local access to a property graph's ordinary element tables.
  *
  * The catalog supplies both identities and the orientation of the edge.
- * Reuse ordinary table slots and B-tree scans. Cache visible vertex IDs
+ * Use ordinary table slots, B-tree and graph_adj scans. Cache visible vertex IDs
  * only within a single search. Results are copied into the caller's context.
  *-------------------------------------------------------------------------
  */
@@ -14,7 +14,7 @@
 #include "access/heapam.h"
 #include "access/ubtree.h"
 #include "access/tableam.h"
-#include "access/tableam.h"
+#include "access/xact.h"
 #include "access/transam.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_index.h"
@@ -57,6 +57,8 @@ typedef struct TraverseProbe
 	IndexScanDesc scan;
 	ScanKeyData eq_key;
 	bool		eq_key_ready;
+	bool		adj;			/* graph_adj uses strategy 1 on either key */
+	AttrNumber	weight_index_attno;
 	AttrNumber	other_index_attno;	/* 1-based index attr for opposite endpoint, 0 if not covered */
 	AttrNumber	key_index_attno;	/* 1-based index attr for edge identity, 0 if not covered */
 	int16		other_index_offset;	/* fixed byte offset past MAXALIGN(IndexTupleData), -1 if dynamic */
@@ -117,6 +119,9 @@ struct GgcTraverseStore
 	int			nedges;
 	bool		out_indexed;
 	bool		in_indexed;
+	uint64		adj_probes;
+	uint64		adj_covered;
+	uint64		adj_heap_fetches;
 	int			max_neighbors;
 	MemoryContext qual_context;
 	MemoryContext qual_scratch;
@@ -375,7 +380,17 @@ init_probe_metadata(TraverseProbe *probe, Relation rel, Snapshot snapshot,
 	probe->key_is_int8 = false;
 	if (probe->index)
 	{
-		GgcIntegerScanKey(&probe->eq_key, probe->type, BTEqualStrategyNumber, (Datum) 0);
+		probe->adj = idx->rd_rel->relam == GRAPHADJ_AM_OID;
+		if (probe->adj)
+		{
+			/* This AM uses the endpoint's physical column number to
+			 * select the stream. A reversed index is equally valid. */
+			AttrNumber key = idx->rd_index->indkey.values[0] == probe->attno ? 1 : 2;
+			ScanKeyEntryInitialize(&probe->eq_key, 0, key, 1, INT8OID, InvalidOid,
+								   F_INT8EQ, (Datum) 0);
+		}
+		else
+			GgcIntegerScanKey(&probe->eq_key, probe->type, BTEqualStrategyNumber, (Datum) 0);
 		probe->eq_key_ready = true;
 		if (probe->other_index_attno > 0)
 			probe->other_index_offset = compute_fixed_index_offset(probe->index,
@@ -460,7 +475,6 @@ open_edge(GgcTraverseStore *store, const char *edge_alias, bool pattern)
 	HeapTuple	tuple;
 	Form_pg_propgraph_element e;
 	TraverseElement *edge;
-	Relation	edge_index;
 	Oid			src_eq;
 	Oid			dst_eq;
 
@@ -523,6 +537,8 @@ open_edge(GgcTraverseStore *store, const char *edge_alias, bool pattern)
 		Relation	src_idx = NULL, dst_idx = NULL;
 		AttrNumber	src_other = 0, src_key = 0, dst_other = 0, dst_key = 0;
 		bool		src_cov = false, dst_cov = false;
+		Relation	adj = NULL;
+		AttrNumber	adj_id = 0;
 
 		foreach_oid(oid, indexes)
 		{
@@ -531,6 +547,32 @@ open_edge(GgcTraverseStore *store, const char *edge_alias, bool pattern)
 			int			nkeyatts = graph_index_nkeyatts(idx);
 			bool		kept = false;
 
+			/* An adjacency index supplies both endpoint probes, but is
+			 * never a proof of edge identity uniqueness. Check the exact
+			 * endpoint pair before accepting either physical direction. */
+			if (is_ustore && idx->rd_rel->relam == GRAPHADJ_AM_OID &&
+				ind->indrelid == RelationGetRelid(edge->rel) && IndexIsValid(ind) &&
+				ind->indisready && graph_index_xmin_valid(idx) && nkeyatts == 2 &&
+				edge->src.attno != edge->dst.attno && edge->src.type == INT8OID &&
+				edge->dst.type == INT8OID && idx->rd_opcintype[0] == INT8OID &&
+				idx->rd_opcintype[1] == INT8OID &&
+				((ind->indkey.values[0] == edge->src.attno && ind->indkey.values[1] == edge->dst.attno) ||
+				 (ind->indkey.values[0] == edge->dst.attno && ind->indkey.values[1] == edge->src.attno)) &&
+				RelationGetIndexPredicate(idx) == NIL && RelationGetIndexExpressions(idx) == NIL)
+			{
+				AttrNumber id = index_find_attno(idx, edge->key.attno);
+
+				if (!adj || (id > 0 && (!adj_id || ind->indnatts > adj->rd_index->indnatts)))
+				{
+					if (adj)
+						index_close(adj, AccessShareLock);
+					adj = idx;
+					adj_id = id;
+				}
+				else
+					index_close(idx, AccessShareLock);
+				continue;
+			}
 			if (graph_index_is_btree_family(idx) &&
 				ind->indrelid == RelationGetRelid(edge->rel) &&
 				IndexIsValid(ind) && ind->indisready &&
@@ -605,10 +647,37 @@ open_edge(GgcTraverseStore *store, const char *edge_alias, bool pattern)
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("graph traversal requires an immediate unique B-tree/UBTree on the identity of relation \"%s\"",
 							RelationGetRelationName(edge->rel))));
+		if (adj)
+		{
+			/* Preserve existing covering UBTree choices. Each probe owns
+			 * its own relcache reference and independently resumable scan. */
+			bool use_src = !src_idx || (!src_cov && adj_id > 0);
+			bool use_dst = !dst_idx || (!dst_cov && adj_id > 0);
+
+			if (use_src)
+			{
+				if (src_idx)
+					index_close(src_idx, AccessShareLock);
+				src_idx = adj;
+				src_other = index_find_attno(adj, edge->dst.attno);
+				src_key = adj_id;
+			}
+			if (use_dst)
+			{
+				if (dst_idx)
+					index_close(dst_idx, AccessShareLock);
+				dst_idx = use_src ? index_open(RelationGetRelid(adj), AccessShareLock) : adj;
+				dst_other = index_find_attno(adj, edge->src.attno);
+				dst_key = adj_id;
+			}
+			if (!use_src && !use_dst)
+				index_close(adj, AccessShareLock);
+			else if (IsolationIsSerializable())
+				PredicateLockRelation(edge->rel, store->snapshot);
+		}
 		init_probe_metadata(&edge->src, edge->rel, store->snapshot, src_idx, src_other, src_key);
 		init_probe_metadata(&edge->dst, edge->rel, store->snapshot, dst_idx, dst_other, dst_key);
 	}
-	(void) edge_index;
 	/* PGQ comparisons put the referenced vertex on the left. */
 	if (src_eq != get_opfamily_member(INTEGER_BTREE_FAM_OID, edge->source->key.type,
 									   edge->src.type, BTEqualStrategyNumber) ||
@@ -824,6 +893,12 @@ GgcTraverseSetFilters(GgcTraverseStore *store, HTAB *vertices, HTAB *edges)
 	}
 }
 
+static inline bool
+probe_can_return(const TraverseProbe *probe)
+{
+	return probe->index && (probe->adj || RelationIsUBTree(probe->index));
+}
+
 #include "graph_traverse_qual.inc"
 
 static void
@@ -953,8 +1028,31 @@ batch_verify_vertices(GgcTraverseStore *store, TraverseElement *vertex,
 	int			nuniq = 0;
 	int			nfound = 0;
 
-	qsort(keys, nkeys, sizeof(int64), traverse_int64_cmp);
-	uniq = palloc_array(int64, nkeys);
+	/* This is the caller's private list of pending checks. Compact in
+	 * place without changing adjacency order or path multiplicity. */
+	for (int i = 1; i < nkeys; ++i)
+	{
+		if (keys[i] >= keys[i - 1])
+			continue;
+		if (nkeys <= 32)
+		{
+			for (; i < nkeys; ++i)
+			{
+				int64 key = keys[i];
+				int j = i;
+				while (j && keys[j - 1] > key)
+				{
+					keys[j] = keys[j - 1];
+					--j;
+				}
+				keys[j] = key;
+			}
+		}
+		else
+			qsort(keys, nkeys, sizeof(int64), traverse_int64_cmp);
+		break;
+	}
+	uniq = keys;
 	for (int i = 0; i < nkeys; i++)
 	{
 		if (nuniq == 0 || keys[i] != uniq[nuniq - 1])
@@ -981,7 +1079,6 @@ batch_verify_vertices(GgcTraverseStore *store, TraverseElement *vertex,
 		MemoryContextSwitchTo(old);
 		if (nfound == nuniq)
 		{
-			pfree(uniq);
 			pfree(found);
 			*out_uniq = NULL;
 			*out_found = NULL;
@@ -1082,7 +1179,6 @@ batch_verify_vertices(GgcTraverseStore *store, TraverseElement *vertex,
 	MemoryContextSwitchTo(old);
 	if (nfound == nuniq)
 	{
-		pfree(uniq);
 		pfree(found);
 		*out_uniq = NULL;
 		*out_found = NULL;
@@ -1358,8 +1454,8 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 		bool		quals_ok = (edge->quals == NULL) ||
 			(incoming ? edge->dst_quals_covered : edge->src_quals_covered);
 		bool		index_only = indexed &&
-			quals_ok &&
-			list->weights == NULL &&
+			quals_ok && (!probe->adj || !IsolationIsSerializable()) &&
+			(list->weights == NULL || (probe->adj && probe->weight_index_attno > 0)) &&
 			RelationIsUstoreFormat(edge->rel) &&
 			probe->other_index_attno > 0 &&
 			probe->key_index_attno > 0;
@@ -1367,7 +1463,7 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 		TableScanDesc heap = NULL;
 		bool		complete = true;
 		TraverseElement *target_vertex = incoming ? edge->source : edge->destination;
-		bool		batch_vcheck = index_only &&
+		bool		batch_vcheck = index_only && list->weights == NULL &&
 			!store->identities &&
 			store->vertex_filter == NULL &&
 			target_vertex->quals == NULL &&
@@ -1429,7 +1525,11 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 		if (!ubt_fast_done)
 		{
 		if (indexed)
+		{
 			start_probe(probe, id, index_only);
+			if (probe->adj)
+				store->adj_probes++;
+		}
 		else
 			heap = tableam_scan_begin(edge->rel, store->snapshot, 0, NULL);
 		for (;;)
@@ -1469,6 +1569,15 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 					break;
 			}
 
+			if (indexed && probe->adj)
+			{
+				if (unlikely(probe->scan->xs_recheck))
+					elog(ERROR, "graph adjacency probe returned a lossy match");
+				if (from_itup)
+					store->adj_covered++;
+				else
+					store->adj_heap_fetches++;
+			}
 			CHECK_FOR_INTERRUPTS();
 			/* Stop speculative work even when most edges fail their quals.
 			 * Actual searches never inherit this sampling limit. */
@@ -1610,7 +1719,19 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 				}
 			}
 			if (list->weights)
-				(*list->weights)[list->count] = edge_weight(store, ensure_element_slot(store, edge));
+			{
+				if (from_itup)
+				{
+					Datum weight = index_getattr(probe->scan->xs_itup,
+						probe->weight_index_attno, idxdesc, &isnull);
+					double converted = weight_value(store, weight, isnull);
+
+					check_weight(converted);
+					(*list->weights)[list->count] = converted;
+				}
+				else
+					(*list->weights)[list->count] = edge_weight(store, ensure_element_slot(store, edge));
+			}
 			if (store->identities)
 				edge_id = lookup_identity(store, edge, edge_id, true)->token;
 			list->items[list->count++] = (GgcNeighbor) {neighbor, edge_id};
@@ -1620,7 +1741,10 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 		if (indexed)
 		{
 			probe->scan->xs_want_itup = false;
-			index_rescan(probe->scan, NULL, 1, NULL, 0);
+			/* graph_adj retains only private tuple bytes. A NULL-key
+			 * rescan would repeat the same directory and slot lookup. */
+			if (!probe->adj || !index_only)
+				index_rescan(probe->scan, NULL, 1, NULL, 0);
 		}
 		else
 			tableam_scan_end(heap);
@@ -1688,7 +1812,6 @@ scan_neighbors(GgcTraverseStore *store, TraverseElement *edge, int64 id,
 							list->items[dst_i++] = list->items[i];
 					}
 					list->count = dst_i;
-					pfree(uniq);
 					pfree(vfound);
 				}
 			}
@@ -1825,6 +1948,15 @@ GgcTraverseWeightedNeighbors(GgcTraverseStore *store, int64 id,
 	if (!store->weight_validated)
 		validate_weights(store);
 	return expand_neighbors(store, id, direction, result, 0, store->nedges, limit, weights);
+}
+
+void
+GgcTraverseAccumulateAdjStats(const GgcTraverseStore *store, uint64 *probes,
+							  uint64 *covered, uint64 *heap_fetches)
+{
+	*probes += store->adj_probes;
+	*covered += store->adj_covered;
+	*heap_fetches += store->adj_heap_fetches;
 }
 
 void

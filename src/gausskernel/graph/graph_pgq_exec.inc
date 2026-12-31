@@ -12,7 +12,8 @@ typedef struct PgqPropertyColumn
 	bool		isnull;
 } PgqPropertyColumn;
 
-/* One same-snapshot scan and optional last-row cache per graph variable. */
+/* Edge attributes may be carried directly by the live or copied binding.
+ * Other properties use a unique same-snapshot scan and last-row cache. */
 typedef struct PgqPropertyScan
 {
 	Relation	relation;
@@ -27,6 +28,7 @@ typedef struct PgqPropertyScan
 	PgqPropertyColumn *columns;
 	int			ncolumns;
 	bool		has_byref;
+	bool		edge_projection;
 	Size		cache_bytes;
 	int64		cached_identity;
 	bool		cache_valid;
@@ -217,12 +219,17 @@ init_property_scans(PgqFixedScanState *state, EState *estate)
 		property->kind = spec->kind;
 		property->position = spec->position;
 		property->relation = table_open(relid, AccessShareLock);
-		property->index = index_open(indexid, AccessShareLock);
 		if (state->endpoint_set ||
 			!graph_rel_is_row_table(property->relation) ||
 			graph_rel_has_rls(property->relation) ||
 			property->relation->rd_rel->relhassubclass ||
-			!graph_index_is_btree_family(property->index) ||
+			keyatt <= 0 || keyatt > RelationGetDescr(property->relation)->natts ||
+			TupleDescAttr(RelationGetDescr(property->relation), keyatt - 1)->attisdropped)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("graph property relation is no longer valid")));
+		if (OidIsValid(indexid))
+			property->index = index_open(indexid, AccessShareLock);
+		if (property->index && (!graph_index_is_btree_family(property->index) ||
 			property->index->rd_index->indrelid != relid ||
 			!property->index->rd_index->indisunique ||
 			!property->index->rd_index->indisvalid ||
@@ -235,7 +242,7 @@ init_property_scans(PgqFixedScanState *state, EState *estate)
 			!GgcIntegerKeyType(property->index->rd_opcintype[0]) ||
 			property->index->rd_opcintype[0] != get_atttype(relid, keyatt) ||
 			get_opfamily_proc(property->index->rd_opfamily[0], INT8OID, INT8OID,
-				BTORDER_PROC) != F_BTINT8CMP)
+				BTORDER_PROC) != F_BTINT8CMP))
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("graph property lookup identity is no longer valid")));
 		{
@@ -244,15 +251,43 @@ init_property_scans(PgqFixedScanState *state, EState *estate)
 			for (int i = 0; i < decoded->output_count; i++)
 				if (decoded->outputs[i].kind == GGC_PGQ_OUTPUT_PROPERTY &&
 					decoded->outputs[i].position == position)
-					columns = bms_add_member(columns, decoded->outputs[i].attribute);
+				{
+					const GgcPgqOutputMapping *mapping = &decoded->outputs[i];
+					TupleDesc desc = RelationGetDescr(property->relation);
+					if (mapping->attribute <= 0 || mapping->attribute > desc->natts)
+						elog(ERROR, "invalid graph property column");
+					Form_pg_attribute attr = TupleDescAttr(desc, mapping->attribute - 1);
+					if (attr->attisdropped || attr->attbyval != mapping->typbyval ||
+						attr->attlen != mapping->typlen)
+						elog(ERROR, "graph property representation changed");
+					columns = bms_add_member(columns, mapping->attribute);
+				}
 			if (!GgcSelectColumnsAllowed(relid, columns, GetUserId()))
 				aclcheck_error(ACLCHECK_NO_PRIV, ACL_KIND_CLASS,
 					RelationGetRelationName(property->relation));
+			if (spec->kind == GGC_PGQ_OUTPUT_EDGE && !decoded->join.meet_position &&
+				(!property->index ||
+				 GgcProviderRefEqual(&decoded->stages[spec->position].primary.provider,
+					&GetGgcGraphAdjProvider()->identity) ||
+				 (decoded->has_reverse &&
+				  GgcProviderRefEqual(&decoded->reverse_access[spec->position].provider,
+					&GetGgcGraphAdjProvider()->identity))))
+			{
+				columns = bms_del_member(columns, keyatt);
+				property->edge_projection = GgcFixedSetEdgeProjection(state->fixed,
+					spec->position, relid, keyatt, columns);
+			}
 			bms_free(columns);
 		}
-		property->slot = graph_slot_create(property->relation, &estate->es_tupleTable);
-		property->scan = index_beginscan(property->relation, property->index,
-			estate->es_snapshot, 1, 0);
+		if (!property->edge_projection)
+		{
+			if (!property->index)
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								errmsg("graph property requires its original edge binding")));
+			property->slot = graph_slot_create(property->relation, &estate->es_tupleTable);
+			property->scan = index_beginscan(property->relation, property->index,
+				estate->es_snapshot, 1, 0);
+		}
 		for (int i = 0; i < decoded->output_count; i++)
 			if (decoded->outputs[i].kind == GGC_PGQ_OUTPUT_PROPERTY &&
 				decoded->outputs[i].position == position)
@@ -378,6 +413,24 @@ fill_property_slots(PgqFixedScanState *state, const GgcFixedResult *result,
 			result->vertices[property->position] : result->edges[property->position];
 
 		CHECK_FOR_INTERRUPTS();
+		if (property->edge_projection)
+		{
+			for (int j = 0; j < property->ncolumns; j++)
+			{
+				PgqPropertyColumn *column = &property->columns[j];
+				Datum value;
+
+				if (needed && !bms_is_member(column->output, needed))
+					continue;
+				if (!GgcFixedReadEdgeProjection(state->fixed, result, property->position,
+						column->attribute, &value, &slot->tts_isnull[column->output]))
+					elog(ERROR, "graph edge property lost its original binding");
+				if (!slot->tts_isnull[column->output])
+					slot->tts_values[column->output] = datumCopy(value,
+						column->typbyval, column->typlen);
+			}
+			continue;
+		}
 		cached = property->cache_valid && property->cached_identity == identity;
 		if (cached)
 			property->hits++;
@@ -617,6 +670,8 @@ pgq_begin_fixed(GraphExpandState *node, EState *estate, int eflags)
 		state->fixed = GgcFixedBegin(node->ss.ps.lefttree, estate, stages, split, &options);
 		options.anchor_attnum = decoded->join.meet_attnum;
 		state->right = GgcFixedBegin(node->ss.ps.righttree, estate, reverse, nright, &options);
+		GgcFixedSetEdgeIndexOnly(state->fixed, graph_edge_index_only);
+		GgcFixedSetEdgeIndexOnly(state->right, graph_edge_index_only);
 		state->meet = GgcMeetBegin(state->fixed, state->right, split, nright,
 								   mul_size((Size) GRAPH_WORK_MEM, 1024),
 								   decoded->output_count == 1 &&
@@ -637,6 +692,8 @@ pgq_begin_fixed(GraphExpandState *node, EState *estate, int eflags)
 	}
 	state->fixed = GgcFixedBegin(node->ss.ps.lefttree, estate, stages,
 		state->stage_count, &options);
+	if (state->join_mode && !state->endpoint_set)
+		GgcFixedSetEdgeIndexOnly(state->fixed, graph_edge_index_only);
 	if (decoded->has_reverse)
 		GgcFixedSetUndirectedStages(state->fixed, decoded->reverse_access, state->stage_count);
 	if (decoded->join.has_binding_positions)
@@ -932,9 +989,13 @@ pgq_end_fixed(GraphExpandState *node)
 		PgqPropertyScan *property = &state->properties[i];
 
 		pgq_reset_property_cache(state, property);
-		ExecClearTuple(property->slot);
-		index_endscan(property->scan);
-		index_close(property->index, NoLock);
+		if (property->scan)
+		{
+			ExecClearTuple(property->slot);
+			index_endscan(property->scan);
+		}
+		if (property->index)
+			index_close(property->index, NoLock);
 		table_close(property->relation, NoLock);
 	}
 	ExecEndNode(node->ss.ps.lefttree);
@@ -1073,13 +1134,18 @@ pgq_explain_fixed(GraphExpandState *node, List *ancestors, ExplainState *es)
 	{
 		uint64 fetches = 0;
 		uint64 hits = 0;
+		int scans = 0;
 
 		for (int i = 0; i < state->property_count; i++)
 		{
+			scans += state->properties[i].scan != NULL;
 			fetches += state->properties[i].fetches;
 			hits += state->properties[i].hits;
 		}
-		graph_explain_property_int64("Graph Property Scans", NULL, state->property_count, es);
+		graph_explain_property_int64("Graph Property Scans", NULL, scans, es);
+		if (state->property_count > scans)
+			graph_explain_property_int64("Graph Edge Property Bindings", NULL,
+				state->property_count - scans, es);
 		if (es->analyze)
 		{
 			graph_explain_property_uint64("Graph Property Fetches", NULL, fetches, es);
@@ -1320,11 +1386,13 @@ pgq_explain_fixed(GraphExpandState *node, List *ancestors, ExplainState *es)
 						(unsigned long long) stage->direct_calls,
 						(unsigned long long) stage->lease_acquisitions,
 						(unsigned long long) stage->memory_checks), es);
-			if (state->endpoint_set && (stage->edge_index_only || stage->edge_heap_fetches))
+			if (stage->batch.provider_slot_dereferences ||
+				(state->endpoint_set && (stage->edge_index_only || stage->edge_heap_fetches)))
 				ExplainPropertyText(psprintf("Stage %u Edge Read", i + 1),
 					psprintf("edge_index_only=%llu edge_heap_fetches=%llu",
 						(unsigned long long) stage->edge_index_only,
-						(unsigned long long) stage->edge_heap_fetches), es);
+						(unsigned long long) (stage->edge_heap_fetches +
+							(stage->batch.provider_slot_dereferences ? stage->batch.tableam_fetches : 0))), es);
 		}
 	}
 }

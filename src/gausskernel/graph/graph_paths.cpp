@@ -170,17 +170,29 @@ path_filter(ArrayType *array, Size budget)
 	return ids;
 }
 
-static Datum
-key_array(const int64 *ids, int count)
+/* Path key vectors already have SQL bigint[]'s contiguous, non-null
+ * layout. tuplestore_putvalues copies the full row synchronously. */
+#define GGC_INLINE_PATH_KEYS 16
+typedef struct GgcPathArray
 {
-	Datum	   *items;
+	int64 data[ARR_OVERHEAD_NONULLS(1) / sizeof(int64) + GGC_INLINE_PATH_KEYS];
+} GgcPathArray;
 
+static inline Datum
+key_array(const int64 *ids, int count, GgcPathArray *buffer)
+{
 	if (!count)
 		return PointerGetDatum(construct_empty_array(INT8OID));
-	items = palloc_array(Datum, count);
-	for (int i = 0; i < count; i++)
-		items[i] = Int64GetDatum(ids[i]);
-	return PointerGetDatum(graph_construct_int8_array(items, count));
+	Size bytes = add_size(ARR_OVERHEAD_NONULLS(1), mul_size(count, sizeof(int64)));
+	ArrayType *array = bytes <= sizeof(*buffer) ? (ArrayType *) buffer : (ArrayType *) palloc(bytes);
+	memset(array, 0, ARR_OVERHEAD_NONULLS(1));
+	SET_VARSIZE(array, bytes);
+	ARR_NDIM(array) = 1;
+	ARR_ELEMTYPE(array) = INT8OID;
+	ARR_DIMS(array)[0] = count;
+	ARR_LBOUND(array)[0] = 1;
+	memcpy(ARR_DATA_PTR(array), ids, sizeof(int64) * count);
+	return PointerGetDatum(array);
 }
 
 /* The search uses opaque, invocation-local identity tokens. Return
@@ -352,14 +364,20 @@ emit_path(GgcTraverseRequest *request, int depth,
 	ReturnSetInfo *rs = output->rsinfo;
 	Datum		values[9];
 	bool		nulls[9] = {false};
-	MemoryContext old;
+	MemoryContext old = NULL;
+	GgcPathArray vertex_array;
+	GgcPathArray edge_array;
 
 	CHECK_FOR_INTERRUPTS();
 	Assert(depth >= request->min_depth &&
 		   (request->max_depth < 0 || depth <= request->max_depth));
 	Assert(vertices[0] == request->start &&
 		   (!request->has_target || vertices[depth] == request->target));
-	old = MemoryContextSwitchTo(output->scratch);
+	/* Ordinary short, forward paths require no per-row allocations. */
+	if (depth <= 0 || depth >= GGC_INLINE_PATH_KEYS || output->reverse ||
+		output->mixed || output->weighted || request->nsteps || request->targets_done ||
+		!FLOAT8PASSBYVAL)
+		old = MemoryContextSwitchTo(output->scratch);
 	if (request->targets_done)
 		account_target(request, vertices[depth], depth);
 	if (output->reverse)
@@ -375,8 +393,8 @@ emit_path(GgcTraverseRequest *request, int depth,
 	values[0] = Int64GetDatum(vertices[0]);
 	values[1] = Int64GetDatum(vertices[depth]);
 	values[2] = Int32GetDatum(depth);
-	values[3] = key_array(vertices, depth + 1);
-	values[4] = key_array(edges, depth);
+	values[3] = key_array(vertices, depth + 1, &vertex_array);
+	values[4] = key_array(edges, depth, &edge_array);
 	if (request->nsteps)
 	{
 		Assert(depth % request->nsteps == 0);
@@ -386,8 +404,11 @@ emit_path(GgcTraverseRequest *request, int depth,
 	if (output->weighted)
 		values[5] = Float8GetDatum(request->total_weight);
 	tuplestore_putvalues(rs->setResult, rs->setDesc, values, nulls);
-	MemoryContextSwitchTo(old);
-	MemoryContextReset(output->scratch);
+	if (old)
+	{
+		MemoryContextSwitchTo(old);
+		MemoryContextReset(output->scratch);
+	}
 }
 
 /* Per expression, never global. A lateral rescan may choose a different
@@ -402,6 +423,9 @@ typedef struct GraphPathStats
 	uint64		histories;
 	uint64		pruned;
 	uint64		unindexed;
+	uint64		adj_probes;
+	uint64		adj_covered;
+	uint64		adj_heap_fetches;
 	uint64		filtered;
 	uint64		sequences;
 	uint64		weighted;
@@ -446,6 +470,12 @@ GgcExplainGraphPaths(FmgrInfo *function, ExplainState *es)
 	SHOW_PATH_COUNT(filtered, "Graph Prefiltered Searches");
 	SHOW_PATH_COUNT(pruned, "Graph Reverse Distance Searches");
 	SHOW_PATH_COUNT(unindexed, "Graph Unindexed Searches");
+	if (stats->adj_probes)
+	{
+		graph_explain_property_uint64("Graph Adjacency Probes", NULL, stats->adj_probes, es);
+		graph_explain_property_uint64("Graph Adjacency Index Only", NULL, stats->adj_covered, es);
+		graph_explain_property_uint64("Graph Adjacency Heap Fetches", NULL, stats->adj_heap_fetches, es);
+	}
 	SHOW_PATH_COUNT(sequences, "Graph Repeated Sequences");
 	SHOW_PATH_COUNT(weighted, "Graph Weighted Searches");
 	SHOW_PATH_COUNT(batches, "Graph Batch Requests");
@@ -566,6 +596,8 @@ search_graph_paths(FunctionCallInfo fcinfo, PathForm form)
 		run_search(&r, form, stats);
 	else
 		stats->missing++;
+	GgcTraverseAccumulateAdjStats(r.store, &stats->adj_probes, &stats->adj_covered,
+								 &stats->adj_heap_fetches);
 	GgcTraverseClose(r.store);
 	MemoryContextSwitchTo(parent);
 	MemoryContextDelete(query);

@@ -9,6 +9,7 @@
 #include "graph/graph_traverse.h"
 #include "miscadmin.h"
 #include "utils/memutils.h"
+#include "utils/hashfn.h"
 
 typedef struct SearchVertex SearchVertex;
 
@@ -57,6 +58,74 @@ init_side(SearchSide *side, int64 id, GgcSearchDir direction)
 }
 
 /*
+ * Pair searches often meet after visiting only a small number of vertices.
+ * Keep those vertices (and their first witnesses) in fixed storage. Entries
+ * never move, including when a larger search spills into dynahash. Distance
+ * pruning below still uses a context-owned hash, since it outlives its stack.
+ */
+struct PairSide : SearchSide
+{
+    static const unsigned int CAPACITY = 32;
+    uint8 buckets[2 * CAPACITY];
+    uint8 count;
+    SearchVertex nodes[CAPACITY];
+    SearchLink first[CAPACITY];
+};
+
+static inline SearchVertex *
+pair_vertex(PairSide *side, int64 id, bool *found = NULL, SearchLink **first = NULL)
+{
+    unsigned int slot = murmurhash64(id) & (2 * PairSide::CAPACITY - 1);
+    while (side->buckets[slot]) {
+        SearchVertex *v = &side->nodes[side->buckets[slot] - 1];
+        if (v->id == id) {
+            if (found)
+                *found = true;
+            return v;
+        }
+        slot = (slot + 1) & (2 * PairSide::CAPACITY - 1);
+    }
+    if (side->count < PairSide::CAPACITY) {
+        if (!found)
+            return NULL;
+        *found = false;
+        unsigned int pos = side->count++;
+        side->buckets[slot] = pos + 1;
+        side->nodes[pos].id = id;
+        if (first)
+            *first = &side->first[pos];
+        return &side->nodes[pos];
+    }
+    if (!side->seen) {
+        if (!found)
+            return NULL;
+        HASHCTL ctl = {0};
+        ctl.keysize = sizeof(int64);
+        ctl.entrysize = sizeof(SearchVertex);
+        ctl.hcxt = CurrentMemoryContext;
+        side->seen = hash_create("Graph BFS overflow", 64, &ctl,
+                                 HASH_CONTEXT | HASH_BLOBS | HASH_ELEM);
+    }
+    return (SearchVertex *) hash_search(side->seen, &id, found ? HASH_ENTER : HASH_FIND, found);
+}
+
+static inline void
+init_pair(PairSide *side, int64 id, GgcSearchDir direction)
+{
+    bool found;
+    side->seen = NULL;
+    side->count = 0;
+    memset(side->buckets, 0, sizeof(side->buckets));
+    side->frontier = pair_vertex(side, id, &found);
+    side->frontier->links = NULL;
+    side->frontier->next = NULL;
+    side->frontier->depth = 0;
+    side->size = 1;
+    side->depth = 0;
+    side->direction = direction;
+}
+
+/*
  * Take the Cartesian product of the predecessor DAGs at one meeting
  * vertex, without materializing either set of paths. The first cut
  * decisions walk back to the source; the rest walk toward the target.
@@ -67,9 +136,11 @@ join_witnesses(GgcTraverseRequest *r, SearchVertex *left, SearchVertex *right)
 {
 	int			cut = left->depth;
 	int			depth = cut + right->depth;
-	int64	   *vertices = palloc_array(int64, depth + 1);
-	int64	   *edges = palloc_array(int64, depth);
-	SearchLink **choice = palloc_array(SearchLink *, depth);
+	int64       vertex_buf[17], edge_buf[16];
+    SearchLink *choice_buf[16];
+    int64      *vertices = depth <= 16 ? vertex_buf : palloc_array(int64, depth + 1);
+	int64	   *edges = depth <= 16 ? edge_buf : palloc_array(int64, depth);
+	SearchLink **choice = depth <= 16 ? choice_buf : palloc_array(SearchLink *, depth);
 	int			i = 0;
 
 	Assert(left->id == right->id && depth > 0);
@@ -104,9 +175,11 @@ join_witnesses(GgcTraverseRequest *r, SearchVertex *left, SearchVertex *right)
 			choice[i] = i == cut ? right->links : link->parent->links;
 		}
 	}
-	pfree(choice);
-	pfree(vertices);
-	pfree(edges);
+    if (depth > 16) {
+        pfree(choice);
+        pfree(vertices);
+        pfree(edges);
+    }
 }
 
 /*
@@ -122,8 +195,8 @@ join_witnesses(GgcTraverseRequest *r, SearchVertex *left, SearchVertex *right)
 bool
 GgcTraverseBidirectional(GgcTraverseRequest *r)
 {
-	SearchSide	left;
-	SearchSide	right;
+	PairSide	left;
+	PairSide	right;
 	GgcSearchDir reverse;
 	bool		ties = r->kind == GGC_SEARCH_ALL_SHORTEST ||
 		(r->kind == GGC_SEARCH_SHORTEST_GROUPS && r->k == 1);
@@ -136,16 +209,16 @@ GgcTraverseBidirectional(GgcTraverseRequest *r)
 		return false;
 	reverse = r->direction == GGC_DIR_OUT ? GGC_DIR_IN :
 		r->direction == GGC_DIR_IN ? GGC_DIR_OUT : GGC_DIR_BOTH;
-	init_side(&left, r->start, r->direction);
-	init_side(&right, r->target, reverse);
+	init_pair(&left, r->start, r->direction);
+	init_pair(&right, r->target, reverse);
 
 	while (left.frontier && right.frontier &&
 		   (r->max_depth < 0 || left.depth + right.depth < r->max_depth))
 	{
 		bool		forward = left.size < right.size ||
 			(left.size == right.size && left.depth <= right.depth);
-		SearchSide *side = forward ? &left : &right;
-		SearchSide *other = forward ? &right : &left;
+		PairSide *side = forward ? &left : &right;
+		PairSide *other = forward ? &right : &left;
 		SearchVertex *pending = side->frontier;
 		bool		met = false;
 
@@ -163,14 +236,14 @@ GgcTraverseBidirectional(GgcTraverseRequest *r)
 			{
 				SearchVertex *node;
 				SearchVertex *match;
-				SearchLink *link;
+				SearchLink *link = NULL;
 				bool		found;
 
 				CHECK_FOR_INTERRUPTS();
-				match = (SearchVertex *) hash_search(other->seen, &items[i].vertex, HASH_FIND, NULL);
+				match = pair_vertex(other, items[i].vertex);
 				if (met && !match)
 					continue;
-				node = (SearchVertex *) hash_search(side->seen, &items[i].vertex, HASH_ENTER, &found);
+				node = pair_vertex(side, items[i].vertex, &found, &link);
 				if (found && (!ties || node->depth != side->depth))
 					continue;
 				if (!found)
@@ -188,7 +261,8 @@ GgcTraverseBidirectional(GgcTraverseRequest *r)
 					ereport(ERROR,
 							(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 							 errmsg("bidirectional graph search exceeds the memory budget")));
-				link = palloc_object(SearchLink);
+				if (!link)
+					link = palloc_object(SearchLink);
 				link->parent = pending;
 				link->edge = items[i].edge;
 				link->next = node->links;
@@ -210,7 +284,7 @@ GgcTraverseBidirectional(GgcTraverseRequest *r)
 		{
 			for (SearchVertex *v = side->frontier; v; v = v->next)
 			{
-				SearchVertex *match = (SearchVertex *) hash_search(other->seen, &v->id, HASH_FIND, NULL);
+				SearchVertex *match = pair_vertex(other, v->id);
 
 				CHECK_FOR_INTERRUPTS();
 				if (match)

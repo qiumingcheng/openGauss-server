@@ -248,6 +248,7 @@ typedef struct GgcIndexMetadataOps
 
 extern void GgcRegisterIndexMetadata(const GgcAdjProviderV2 *provider,
                                      const GgcIndexMetadataOps *ops);
+extern bool GgcAdjScopeValid(const GgcOpenRequestV2 *request, GgcRejectReason *reason);
 extern bool GgcGetIndexBuildGeneration(Relation index, uint64 *generation);
 
 extern void GgcRegisterAdjProvider(const GgcAdjProviderV2 *provider);

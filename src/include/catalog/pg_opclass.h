@@ -415,6 +415,10 @@ DATA(insert OID = 8951 (4439  vector_ops PGNSP PGUID 8375 8305 t 0));
 DATA(insert OID = 8952 (4439  sparsevec_ops PGNSP PGUID 8376 8307 t 0));
 DATA(insert OID = 8521 (4439  halfvec_ops PGNSP PGUID 8582 8306 t 0));
 
+/* graph_adj endpoint equality */
+DATA(insert OID = 8981 (8305  graphadj_int8_ops PGNSP PGUID 8980 20 t 0));
+#define GRAPHADJ_INT8_OPS_OID 8981
+
 /* bm25 index */
 DATA(insert OID = 9737 (8302  bm25_textarr_ops PGNSP PGUID 6509 1009 t 0));
 DATA(insert OID = 9738 (8302  bm25_text_ops PGNSP PGUID 6510 25 t 0));

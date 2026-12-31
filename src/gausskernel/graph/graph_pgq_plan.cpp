@@ -231,7 +231,7 @@ decode_stages(GgcPgqPlan *plan, List *wire)
         }
         fields = node_list(entry, "stage fields");
         count = list_length(fields);
-        if (count != 13 && count != 15 && count != 16 && count != 21)
+        if (count != 13 && count != 15 && count != 16 && count != 21 && count != 23)
             invalid_plan("stage field count");
         plan->stage_specs++;
         stage->edge_relid = (Oid) integer_field(fields, 0, "edge relation");
@@ -268,7 +268,16 @@ decode_stages(GgcPgqPlan *plan, List *wire)
                 plan->has_reverse = true;
             }
         }
-        if (count == 21)
+        if (count == 23)
+        {
+            GgcFixedAccessPlan *reverse = &plan->reverse_access[position];
+
+            if (!OidIsValid(reverse->index_relid))
+                invalid_plan("missing reverse index");
+            decode_provider(list_field(fields, 21, "reverse provider"), &reverse->provider);
+            reverse->build_generation = unsigned_field(fields, 22, "reverse generation");
+        }
+        if (count >= 21)
         {
             stage->edge_identity_attnum = (AttrNumber) bounded_field(fields, 16, 1, PG_INT16_MAX, "edge key column");
             stage->source_attnum = (AttrNumber) bounded_field(fields, 17, 1, PG_INT16_MAX, "source column");

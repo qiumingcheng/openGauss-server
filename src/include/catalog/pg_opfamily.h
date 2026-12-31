@@ -233,6 +233,7 @@ DATA(insert OID = 8402 (8303 vector_cosine_ops PGNSP PGUID));
 DATA(insert OID = 8394 (8301 bit_hamming_ops PGNSP PGUID));
 DATA(insert OID = 8392 (403 vector_ops PGNSP PGUID));
 DATA(insert OID = 8397 (403 sparsevec_ops PGNSP PGUID));
+DATA(insert OID = 8980 (8305 graphadj_int8_ops PGNSP PGUID));
 DATA(insert OID = 8520 (403 halfvec_ops PGNSP PGUID));
 
 DATA(insert OID = 8375 (4439 vector_ops PGNSP PGUID));

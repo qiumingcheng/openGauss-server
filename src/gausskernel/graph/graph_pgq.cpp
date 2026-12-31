@@ -11,6 +11,7 @@
 #include <math.h>
 
 #include "access/genam.h"
+#include "access/graphadj.h"
 #include "access/htup.h"
 #include "access/nbtree.h"
 #include "access/tableam.h"
@@ -65,11 +66,17 @@
 
 /* Resolve the actual AM. The common layer links to no concrete provider. */
 static const GgcAdjProviderV2 *
-graph_index_provider(Oid indexid)
+graph_index_provider(Oid indexid, uint64 *generation = NULL)
 {
 	Relation index = index_open(indexid, AccessShareLock);
 	const GgcAdjProviderV2 *provider = GgcGetIndexAdjProvider(index);
 
+	if (generation)
+		*generation = 0;
+	if (generation && provider && (provider->capabilities & GGC_CAP_BUILD_GENERATION) &&
+		(!GgcGetIndexBuildGeneration(index, generation) || *generation == 0))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("cannot identify graph index generation")));
 	index_close(index, AccessShareLock);
 	if (!provider)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -485,15 +492,25 @@ serialize_config(void)
 	List	   *options;
 
 	for (uint32 i = 0; i < test_config.stage_count; i++)
+	{
+		uint64 generation = test_config.primary_build_generation;
+
+		/* Ordinary diagnostic plans have no explicit generation. Resolve
+		 * each graph_adj index separately, preserving explicit stale values
+		 * used to test startup rejection. */
+		if (!generation && !test_config.wrapper_mode &&
+			GgcProviderRefEqual(&test_config.primary_provider, &GetGgcGraphAdjProvider()->identity))
+			(void) graph_index_provider(test_config.index_relids[i], &generation);
 		stages = lappend(stages, serialize_stage(
 			test_config.edge_relids[i], test_config.index_relids[i],
 			(GgcDirection) test_config.directions[i], &test_config.primary_provider,
-			test_config.primary_build_generation, test_config.has_fallback,
+			generation, test_config.has_fallback,
 			test_config.has_fallback ? test_config.fallback_index_relids[i] :
 				InvalidOid, &test_config.fallback_provider,
 			test_config.graph_oid, test_config.catalog_generation,
 			test_config.statistics_generation,
 			test_config.endpoint_domain_is_edge ? test_config.edge_relids[i] : 77));
+	}
 	options = list_make4(makeInteger(test_config.pause_ms),
 		makeInteger(test_config.anchor_batch_size),
 		makeInteger(test_config.max_parent_batch),
@@ -542,16 +559,16 @@ serialize_join_config(GgcFixedProgram *program,
 
 		if (index_choices)
 			indexoid = index_choices[i].edge_index;
-		else if (route_uses_btree() && directions)
+		else if (route_uses_index() && directions)
 			indexoid = route_choose_index(edgeoid,
 				direction == GGC_IN ? dst : src, direction == GGC_IN ? src : dst);
-		provider = graph_index_provider(indexoid);
+		uint64 generation;
+		provider = graph_index_provider(indexoid, &generation);
 		serialized = serialize_stage(edgeoid,
 			indexoid,
 			direction == GGC_UNDIRECTED ? GGC_OUT : direction,
 			&provider->identity,
-			(provider->capabilities & GGC_CAP_BUILD_GENERATION) ?
-			cbo_config.physical_scope.build_generation : 0, false, InvalidOid,
+			generation, false, InvalidOid,
 			&provider->identity, cbo_config.logical_scope.graph_oid,
 			cbo_config.logical_scope.catalog_generation,
 			cost->cost_profile.statistics_generation,
@@ -563,14 +580,26 @@ serialize_join_config(GgcFixedProgram *program,
 			serialized = lappend(serialized, makeInteger((int)
 				(index_choices ? index_choices[i].vertex_index :
 				 pgq_vertex_index(vertex->relation_oid, vertex->identity_attnum))));
-			serialized = lappend(serialized, makeInteger(direction == GGC_UNDIRECTED ?
-				(int) (index_choices ? index_choices[i].reverse_index :
-				 route_choose_index(edgeoid, dst, src)) : InvalidOid));
+			Oid reverse = direction == GGC_UNDIRECTED ?
+				(index_choices ? index_choices[i].reverse_index :
+				 route_choose_index(edgeoid, dst, src)) : InvalidOid;
+			serialized = lappend(serialized, makeInteger((int) reverse));
 			serialized = lappend(serialized, makeInteger(edge->identity_attnum));
 			serialized = lappend(serialized, makeInteger(src));
 			serialized = lappend(serialized, makeInteger(dst));
 			serialized = lappend(serialized, makeInteger(pgq_payload_attnum(edge)));
 			serialized = lappend(serialized, makeInteger(vertex->identity_attnum));
+			if (OidIsValid(reverse) && reverse != indexoid)
+			{
+				uint64 reverse_generation;
+				const GgcAdjProviderV2 *other = graph_index_provider(reverse, &reverse_generation);
+
+				if (other != provider || reverse_generation != generation)
+				{
+					serialized = lappend(serialized, serialize_provider_ref(&other->identity));
+					serialized = lappend(serialized, makeString(psprintf(UINT64_FORMAT, reverse_generation)));
+				}
+			}
 		}
 		stages = lappend(stages, serialized);
 		rtis = lappend(rtis, makeInteger(stage_rtis[i]));
@@ -789,7 +818,7 @@ pgq_vertex_index(Oid vertex_relid, AttrNumber key_attnum)
 	Relation rel = table_open(vertex_relid, AccessShareLock);
 	Oid index_oid = InvalidOid;
 	List *indexes = RelationGetIndexList(rel);
-	bool primary_only = !route_uses_btree();
+	bool primary_only = !route_uses_index();
 
 	foreach_oid(candidate, indexes)
 	{
@@ -849,6 +878,35 @@ pgq_undirected_edge(GgcFixedProgram *program, int variable_id)
 	return false;
 }
 
+/* Additional edge properties do not require a separate identity index
+ * when adjacency can carry the corresponding row. AUTO may still choose a
+ * competing native TID path, whose restored row supports the same projection. */
+static bool
+pgq_adj_projection_candidate(GgcVariable *edge)
+{
+	if (edge->entity_kind != GGC_EDGE)
+		return false;
+	if (route_active == ROUTE_ADJ)
+		return true;	/* The physical stage still must pass ADJ admission. */
+	if (!route_auto_active)
+		return false;
+	Relation relation = table_open(edge->relation_oid, AccessShareLock);
+	List *indexes = RelationGetIndexList(relation);
+	bool available = false;
+	foreach_oid(oid, indexes)
+	{
+		Relation index = index_open(oid, AccessShareLock);
+		available = index->rd_rel->relam == GRAPHADJ_AM_OID &&
+			route_edge_index_eligible(index, edge->source_attnum, edge->destination_attnum);
+		index_close(index, AccessShareLock);
+		if (available)
+			break;
+	}
+	list_free(indexes);
+	table_close(relation, AccessShareLock);
+	return available;
+}
+
 static bool
 pgq_target_var_supported(GgcFixedProgram *program, Var *var)
 {
@@ -872,9 +930,10 @@ pgq_target_var_supported(GgcFixedProgram *program, Var *var)
 			direct = false;
 		if (direct)
 			return true;
-		/* Additional properties need a unique, same-snapshot row identity.
-		 * Do not turn the unique-key requirement into an implicit LIMIT 1. */
-		if (route_uses_btree() &&
+		/* A separate property lookup must identify one visible row. Edge
+		 * properties can instead travel with the actual expanded row, even
+		 * when the graph declares a key with no physical unique index. */
+		if (route_uses_index() &&
 			GgcSelectColumnAllowed(variable->relation_oid, var->varattno, GetUserId()))
 		{
 			Oid indexoid = pgq_vertex_index(variable->relation_oid, variable->identity_attnum);
@@ -882,7 +941,7 @@ pgq_target_var_supported(GgcFixedProgram *program, Var *var)
 			bool supported;
 
 			if (!OidIsValid(indexoid))
-				return false;
+				return pgq_adj_projection_candidate(variable);
 			index = index_open(indexoid, AccessShareLock);
 			supported = graph_index_is_btree_family(index) &&
 				get_opfamily_proc(index->rd_opfamily[0], INT8OID, INT8OID,
@@ -1103,8 +1162,9 @@ pgq_local_quals_supported(List *quals, Index rti, Oid relation)
 
 /*
  * Destination vertices are checked against the query snapshot by the runtime.
- * Local property predicates use the visible tuple. Additional properties use
- * a proven unique same-snapshot lookup; RLS remains relational-only.
+ * Local property predicates use the visible tuple. Output properties come
+ * from that exact edge row or a unique same-snapshot lookup. RLS remains
+ * relational-only.
  */
 static bool
 pgq_program_contract(PlannerInfo *root, RelOptInfo *joinrel,
@@ -1116,7 +1176,7 @@ pgq_program_contract(PlannerInfo *root, RelOptInfo *joinrel,
 	Relids		bound_relids = NULL;
 	Bitmapset  *edge_variables = NULL;
 	uint32		stage = 0;
-	bool		flexible = route_uses_btree();
+	bool		flexible = route_uses_index();
 
 	*local_quals = *local_rinfos = NIL;
 	if (program->native_access || program->semantic_version != GGC_GRAPH_SEMANTIC_VERSION ||
@@ -1232,7 +1292,7 @@ pgq_program_contract(PlannerInfo *root, RelOptInfo *joinrel,
 			output->entity_kind != GGC_VERTEX ||
 			
 			(hop->direction != GGC_OUT &&
-			 (!route_uses_btree() ||
+			 (!route_uses_index() ||
 			  (hop->direction != GGC_IN && hop->direction != GGC_UNDIRECTED))) ||
 			edge->fallback_rti == input->fallback_rti ||
 			edge->fallback_rti == output->fallback_rti)
@@ -1272,7 +1332,7 @@ pgq_program_contract(PlannerInfo *root, RelOptInfo *joinrel,
 		{
 			/* Other providers and legacy manually configured test routes retain
 			 * their old admission contract; opt-in B-tree shares the new contract. */
-			if (!route_uses_btree() ||
+			if (!route_uses_index() ||
 				!pgq_local_quals_supported(edge_quals, edge->fallback_rti, edge->relation_oid) ||
 				!pgq_local_quals_supported(vertex_quals, output->fallback_rti, output->relation_oid))
 				return false;
@@ -1407,7 +1467,7 @@ find_pgq_quals(GgcFixedProgram *program, List *available,
 	{
 		if (list_member_ptr(*consumed, rinfo))
 			continue;
-		if (!route_uses_btree() || rinfo->security_level ||
+		if (!route_uses_index() || rinfo->security_level ||
 			rinfo->pseudoconstant || contain_volatile_functions((Node *) rinfo->clause) ||
 			expression_returns_set((Node *) rinfo->clause) ||
 			pgq_binding_expression_unsafe((Node *) rinfo->clause, program))
@@ -1426,7 +1486,7 @@ pgq_endpoint_query_level(PlannerInfo *root)
 	PlannerInfo *parent = root->parent_root;
 
 	return !parent ||
-		(route_uses_btree() && !parent->parent_root &&
+		(route_uses_index() && !parent->parent_root &&
 		 list_length(root->parse->distinctClause) == 1 &&
 		 pgq_counts_distinct_subquery(parent->parse));
 }
@@ -2211,7 +2271,7 @@ pgq_select_btree_index(PlannerInfo *root, Index rti, AttrNumber key,
 					  AttrNumber opposite, AttrNumber identity, Expr *value,
 					  Index input_rti, double probes, bool vertex,
 					  bool allow_indexonly, int batch_size, Cost *lookup_cost,
-					  PgqIndexCostCache *cache)
+					  PgqIndexCostCache *cache, double logical_edges = 0, List *edge_quals = NIL)
 {
 	RelOptInfo *rel = root->simple_rel_array[rti];
 	Oid relationoid = planner_rt_fetch(rti, root)->relid;
@@ -2226,9 +2286,20 @@ pgq_select_btree_index(PlannerInfo *root, Index rti, AttrNumber key,
 		Cost cost;
 
 		CHECK_FOR_INTERRUPTS();
-		if (candidate->hypothetical || !OID_IS_BTREE(candidate->relam) ||
-			candidate->nkeycolumns < 1 || candidate->indexkeys[0] != key ||
+		bool is_ga = (!vertex && candidate->relam == GRAPHADJ_AM_OID);
+		if (candidate->hypothetical ||
+			(!vertex && route_forced_index() && is_ga != (route_active == ROUTE_ADJ)) ||
+			(!OID_IS_BTREE(candidate->relam) && !is_ga) ||
 			candidate->indpred != NIL || candidate->indexprs != NIL)
+			continue;
+		if (is_ga)
+		{
+			if (candidate->nkeycolumns < 2 ||
+				!((candidate->indexkeys[0] == key && candidate->indexkeys[1] == opposite) ||
+				  (candidate->indexkeys[0] == opposite && candidate->indexkeys[1] == key)))
+				continue;
+		}
+		else if (candidate->nkeycolumns < 1 || candidate->indexkeys[0] != key)
 			continue;
 		index = index_open(candidate->indexoid, AccessShareLock);
 		eligible = vertex ?
@@ -2239,11 +2310,49 @@ pgq_select_btree_index(PlannerInfo *root, Index rti, AttrNumber key,
 		index_close(index, NoLock);
 		if (!eligible)
 			continue;
-		indexonly = allow_indexonly && (vertex ||
+		indexonly = allow_indexonly && (vertex || is_ga ||
 			(pgq_index_returns_attribute(candidate, opposite) &&
 			 pgq_index_returns_attribute(candidate, identity)));
-		cost = pgq_btree_lookup_cost(root, rti, candidate, value,
-			input_rti, probes, indexonly, batch_size, cache);
+		if (is_ga)
+		{
+			/* Use the stage's directional fanout, including anchor skew.
+			 * The catalog counts both orientations. Account for a slot
+			 * per endpoint and additional pages for larger neighborhoods. */
+			double entries = Max(0.0, logical_edges);
+			double pages = Max(probes, entries * candidate->pages / Max(1.0, 2.0 * rel->tuples));
+
+			if (!indexonly && graph_edge_index_only && !IsolationIsSerializable())
+			{
+				/* Edge bindings need the identity, their projected values
+				 * and every column of the stage's local predicates. */
+				Bitmapset *columns = NULL;
+				for (int j = 0; j < candidate->ncolumns; j++)
+					if (candidate->indexkeys[j] > 0)
+						columns = bms_add_member(columns, candidate->indexkeys[j]);
+				indexonly = bms_is_member(identity, columns);
+				List *vars = list_concat(
+					pull_var_clause((Node *) rel->reltarget->exprs, PVC_REJECT_AGGREGATES, PVC_RECURSE_PLACEHOLDERS),
+					pull_var_clause((Node *) edge_quals, PVC_REJECT_AGGREGATES, PVC_RECURSE_PLACEHOLDERS));
+				foreach_node(Var, var, vars)
+					if (var->varno == rti &&
+						(var->varattno <= 0 || !bms_is_member(var->varattno, columns)))
+						indexonly = false;
+				list_free(vars);
+				bms_free(columns);
+			}
+			if (IsolationIsSerializable())
+				indexonly = false;
+			cost = pages * u_sess->attr.attr_sql.seq_page_cost +
+				entries * u_sess->attr.attr_sql.cpu_index_tuple_cost;
+			if (!indexonly)
+				cost += entries * u_sess->attr.attr_sql.cpu_tuple_cost +
+					Min(entries, (double) rel->pages) * u_sess->attr.attr_sql.random_page_cost;
+		}
+		else
+		{
+			cost = pgq_btree_lookup_cost(root, rti, candidate, value,
+				input_rti, probes, indexonly, batch_size, cache);
+		}
 		/*
 		 * For batched covering Ustore+UBTree probes (batch_size > 1 on an
 		 * eligible single-key ascending UBTree), the executor sorts the batch
@@ -2305,7 +2414,7 @@ pgq_btree_fallback_cost(PlannerInfo *root, const int *stage_rtis,
 	PgqIndexCostCache cache;
 
 	*index_choices = NULL;
-	if (!route_uses_btree())
+	if (!route_uses_index())
 		return false;
 	cache.count = 0;
 	cache.array_parameters = NIL;
@@ -2338,7 +2447,8 @@ pgq_btree_fallback_cost(PlannerInfo *root, const int *stage_rtis,
 				stage->requests, false,
 				endpoint_sets && graph_edge_index_only,
 				endpoint_sets && graph_edge_probe_batch ? graph_endpoint_batch_size : 1,
-				&lookup, &cache);
+				&lookup, &cache, stage->logical_edges,
+				local_quals ? (List *) list_nth(local_quals, 2 * i) : NIL);
 
 			if (!OidIsValid(indexoid))
 				return false;
@@ -2947,7 +3057,7 @@ test_pgq_add_path(PlannerInfo *root, RelOptInfo *joinrel,
 	native_btree_cost = pgq_btree_fallback_cost(root, stage_rtis, vertex_rtis,
 		input_positions, directions, local_quals, request.estimate.endpoint_sets,
 		&result, &index_choices);
-	if (route_uses_btree() && !index_choices)
+	if (route_uses_index() && !index_choices)
 		return;
 	result.path->graph_private = serialize_join_config(program, stage_rtis,
 		vertex_rtis, directions, &result.cost,
@@ -3081,7 +3191,7 @@ test_pgq_set_join_pathlist(PlannerInfo *root, RelOptInfo *joinrel,
 		region->considered = true;
 		PG_TRY();
 		{
-			if (route_uses_btree())
+			if (route_uses_index())
 			{
 				route_candidate_mode = true;
 				pgq_search_orders(root, joinrel, outerrel, innerrel, jointype, extra);
@@ -3152,9 +3262,7 @@ route_graph_join_search(PlannerInfo *root, int levels_needed, List *initial_rels
 		if (!automatic->eligible || automatic->considered || automatic->distinct_path)
 			goto ordinary_search;
 	}
-	else if ((route_active != ROUTE_BTREE && route_active != ROUTE_ADJ) ||
-			 (route_active == ROUTE_BTREE &&
-			  !program && !root->parse->graph_program_disabled))
+	else if (!route_forced_index() || (!program && !root->parse->graph_program_disabled))
 		goto ordinary_search;
 	if (!program || root->parse->graph_program_disabled ||
 		(route_active != ROUTE_BTREE && root->parse->hasRowSecurity) || root->join_info_list != NIL ||
@@ -3730,7 +3838,7 @@ pgq_plan_fixed_path(PlannerInfo *root, RelOptInfo *rel,
 					bool incoming = (intVal(lsecond(stage_spec)) == GGC_IN) !=
 						(meet && stage >= meet);
 					bool undirected = pgq_stage_undirected(stage_spec);
-					bool mapped = list_length(stage_spec) == PGQ_STAGE_FIELDS;
+					bool mapped = list_length(stage_spec) >= PGQ_STAGE_FIELDS;
 					AttrNumber identity = mapped ? intVal(list_nth(stage_spec, PGQ_STAGE_IDENTITY)) : 1;
 					AttrNumber source = mapped ? intVal(list_nth(stage_spec, PGQ_STAGE_SOURCE)) : 2;
 					AttrNumber destination = mapped ? intVal(list_nth(stage_spec, PGQ_STAGE_DESTINATION)) : 3;
@@ -3803,14 +3911,18 @@ pgq_plan_fixed_path(PlannerInfo *root, RelOptInfo *rel,
 						}
 					}
 					indexoid = pgq_vertex_index(relationoid, keyatt);
-					if (!entity || !OidIsValid(indexoid))
+					/* InvalidOid means that this binding must carry the actual edge
+					 * attributes. It never authorizes a nonunique lookup by ID. */
+					if (!entity || (!OidIsValid(indexoid) &&
+						(entity != GGC_PGQ_OUTPUT_EDGE || meet)))
 						elog(ERROR, "GraphExpandFixed cannot map property Var %u.%d",
 							 var->varno, var->varattno);
 					property_specs = lappend(property_specs, lappend(list_make5(
 						makeInteger(var->varno), makeInteger(relationoid),
 						makeInteger(indexoid), makeInteger(entity), makeInteger(binding)), makeInteger(keyatt)));
-					root->glob->relationOids = list_append_unique_oid(
-						root->glob->relationOids, indexoid);
+					if (OidIsValid(indexoid))
+						root->glob->relationOids = list_append_unique_oid(
+							root->glob->relationOids, indexoid);
 				}
 				kind = GGC_PGQ_OUTPUT_PROPERTY;
 				position = property;

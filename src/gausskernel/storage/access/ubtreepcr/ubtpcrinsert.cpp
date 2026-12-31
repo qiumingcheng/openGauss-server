@@ -30,6 +30,7 @@
 #include "storage/procarray.h"
 #include "catalog/index.h"
 #include "catalog/pg_partition_fn.h"
+#include "../ubtree/ubtwrite.h"
 
 void UBTreeResetWaitTimeForTDSlot();
 static TransactionId UBTreePCRCheckUnique(Relation rel, IndexTuple itup, Relation heapRel, Buffer buf,
@@ -104,7 +105,8 @@ bool UBTreePCRDoInsert(Relation rel, IndexTuple itup, IndexUniqueCheck checkUniq
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("relation or rd_rel is NULL")));
     }
     /* we need an insertion scan key to do our search, so build one */
-    itupKey = UBTreeMakeScanKey(rel, itup);
+    UBTreeWriteKey keyStorage;
+    itupKey = UBTreeMakeWriteKey(rel, itup, &keyStorage);
     GPIScanDesc gpiScan = NULL;
 
     if (RelationIsGlobalIndex(rel)) {
@@ -166,6 +168,8 @@ bool UBTreePCRDoInsert(Relation rel, IndexTuple itup, IndexUniqueCheck checkUniq
      * chances to finding an insertion place in this page.
      */
 top:
+    /* A retry may use a cached leaf after freeing the former descent. */
+    stack = NULL;
     bool fastpath = false;
     offset = InvalidOffsetNumber;
 
@@ -391,7 +395,7 @@ top:
     if (stack) {
         _bt_freestack(stack);
     }
-    pfree(itupKey);
+    UBTreeReleaseWriteKey(itupKey, &keyStorage);
 
     if (gpiScan != NULL) { // means rel switch happened
         if (indexHeapRelOid == heapRel->grandparentId) {  // For subpartitiontable
@@ -418,7 +422,8 @@ bool UBTreePCRDoDelete(Relation rel, IndexTuple itup, bool isRollbackIndex)
     BTStack stack = NULL;
 
     /* Create an insertion scan key to search itup. */
-    itupKey = UBTreeMakeScanKey(rel, itup);
+    UBTreeWriteKey keyStorage;
+    itupKey = UBTreeMakeWriteKey(rel, itup, &keyStorage);
     UBTreeResetWaitTimeForTDSlot();
 
 DELETE_RETRY:
@@ -494,7 +499,7 @@ DELETE_RETRY:
         UBTreePCRTryRecycleEmptyPage(rel);
     }
     /* be tidy */
-    pfree(itupKey);
+    UBTreeReleaseWriteKey(itupKey, &keyStorage);
     return found;
 }
 

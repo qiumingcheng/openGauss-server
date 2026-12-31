@@ -158,6 +158,11 @@ GgcBatchViewGetAttr(const GgcBatchView *view, AttrNumber attnum, bool *isnull)
 
 typedef struct GgcBatchState GgcBatchState;
 
+/* Only for binding consumers with a complete, ACL-checked read set.
+ * Covered views expose values/nulls, with no owned heap tuple. */
+extern bool GgcBatchEnableAdjCover(GgcBatchState *state, AttrNumber identity,
+                                   AttrNumber payload, const Bitmapset *filters,
+                                   uint64 *covered);
 extern bool GgcBatchEnableIndexLease(GgcBatchState *state);
 extern uint64 GgcBatchGetIndexLeaseGroups(const GgcBatchState *state);
 

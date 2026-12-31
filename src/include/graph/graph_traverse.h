@@ -88,6 +88,8 @@ extern int	GgcTraverseNeighbors(GgcTraverseStore *store, int64 id,
 extern int	GgcTraverseLimitedNeighbors(GgcTraverseStore *store, int64 id,
 										GgcSearchDir direction, GgcNeighbor **result, int limit);
 extern bool GgcPrepareDistancePruning(GgcTraverseRequest *request);
+extern void GgcTraverseAccumulateAdjStats(const GgcTraverseStore *store, uint64 *probes,
+										  uint64 *covered, uint64 *heap_fetches);
 extern void GgcTraverseClose(GgcTraverseStore *store);
 extern bool GgcTraverseBidirectional(GgcTraverseRequest *request);
 extern int	GgcTraverseStepNeighbors(GgcTraverseStore *store, int64 id,

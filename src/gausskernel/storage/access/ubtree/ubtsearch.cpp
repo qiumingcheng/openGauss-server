@@ -35,6 +35,7 @@
 #include "utils/fmgroids.h"
 #include "utils/snapmgr.h"
 #include "access/xact.h"
+#include "ubtwrite.h"
 
 static bool UBTreeEndPoint(IndexScanDesc scan, ScanDirection dir);
 static void UBTreeSaveItem(BTScanOpaque so, int itemIndex, OffsetNumber offnum, const IndexTuple itup,
@@ -274,6 +275,43 @@ static inline void ubt_save_posting_items(Relation rel, BTScanOpaque so, int *it
         Size need = (Size)so->currPos.nextTupleOffset +
             ((layout->payload_len == 0 && !needRecheck) ? stride : (Size)n * stride);
         ubt_ensure_curr_tuples(so, need);
+    }
+    /* Point updates and deletes typically need only TIDs. Hoist type and
+     * offset decoding out of the posting loop for a bigint INCLUDE filter.
+     * An unaligned entry is read with memcpy. Additional predicates are
+     * checked only on hits and the original visibility/recheck path remains
+     * responsible for every emitted candidate. */
+    if (hasFilter && forward && !needTuple) {
+        const UBTreeIdxFilterKey *first = &so->idx_filter_buf[0];
+        if (first->is_null) {
+            return;
+        }
+        if (first->typid == INT8OID && first->attno > (AttrNumber)layout->nkeyatts &&
+            first->data_off >= layout->include_data_off &&
+            first->data_off - layout->include_data_off + sizeof(int64) <= layout->payload_len) {
+            const char *base = UBTreeTupleGetPostingBase(itup);
+            Size stride = UBTreeTupleGetPostingEntrySize(itup);
+            Size off = sizeof(ItemPointerData) + first->data_off - layout->include_data_off;
+            int64 value = DatumGetInt64(first->value);
+            int idx = *itemIndexP;
+            for (uint16 j = 0; j < n; ++j) {
+                int64 attr;
+                const char *entry = base + j * stride;
+                memcpy(&attr, entry + off, sizeof(attr));
+                if (attr != value || (so->idx_nfilter_keys > 1 &&
+                    !ubt_posting_entry_matches_filters(so, layout, itup, j))) {
+                    continue;
+                }
+                BTScanPosItem *ci = &so->currPos.items[idx++];
+                memcpy(&ci->heapTid, entry, sizeof(ItemPointerData));
+                ci->indexOffset = offnum;
+                ci->partitionOid = partOid;
+                ci->needRecheck = false;
+                ci->tupleOffset = INVALID_TUPLE_OFFSET;
+            }
+            *itemIndexP = idx;
+            return;
+        }
     }
     if (forward) {
         int idx = *itemIndexP;
@@ -815,6 +853,33 @@ Buffer UBTreeMoveRight(Relation rel, BTScanInsert itup_key, Buffer buf, bool for
     return buf;
 }
 
+static void UBTreeFixActiveTupleCount(Relation rel, Buffer buf, UBTPageOpaqueInternal opaque,
+    IndexTuple itup, ItemId iid);
+
+/*
+ * Same lower bound as UBTreeCompare(..., buf) for an ascending bigint leaf.
+ * The search only needs to know whether a tuple is strictly smaller. For a
+ * posting this means the last TID, since equality includes the whole run.
+ * Preserve the active-count/freeze maintenance performed by write probes.
+ */
+static inline bool ubt_write_before_key(Relation rel, BTScanInsert key, Buffer buf, Page page,
+    UBTPageOpaqueInternal opaque, OffsetNumber off, int64 value)
+{
+    ItemId iid = PageGetItemId(page, off);
+    IndexTuple itup = (IndexTuple)PageGetItem(page, iid);
+    if (unlikely(IndexTupleHasNulls(itup) || UBTreeTupleIsPivot(itup))) {
+        return UBTreeCompare(rel, key, page, off, buf) > 0;
+    }
+    if (!IndexItemIdIsFrozen(iid) && !ItemIdIsDead(iid)) {
+        UBTreeFixActiveTupleCount(rel, buf, opaque, itup, iid);
+    }
+    int32 cmp = ubt_compare_int8_tuple(value, itup);
+    if (cmp != 0) {
+        return cmp > 0;
+    }
+    return key->scantid != NULL && ItemPointerCompare(key->scantid, UBTreeTupleGetMaxHeapTID(itup)) > 0;
+}
+
 /*
  *	UBTreeBinarySearch() -- Do a binary search for a key on a particular page.
  *
@@ -892,6 +957,28 @@ OffsetNumber UBTreeBinarySearch(Relation rel, BTScanInsert key, Buffer buf, bool
         Assert(result_off == UBTreeBinarySearch(rel, &reference, buf, false));
 #endif
         return result_off;
+    }
+
+    if (fixActiveCount && P_ISLEAF(opaque) && !key->nextkey && key->keysz == 1 &&
+        key->scankeys[0].sk_func.fn_oid == F_BTINT8CMP &&
+        !(key->scankeys[0].sk_flags & (SK_ISNULL | SK_BT_DESC)) &&
+        TupleDescAttr(RelationGetDescr(rel), 0)->atttypid == INT8OID) {
+        int64 value = DatumGetInt64(key->scankeys[0].sk_argument);
+        /* Increasing keys (including the first uniqueness pass) need just
+         * one comparison on the rightmost leaf. */
+        if (P_RIGHTMOST(opaque) && ubt_write_before_key(rel, key, buf, page, opaque, high - 1, value)) {
+            low = high;
+        }
+        while (low < high) {
+            OffsetNumber mid = (uint16)((low + high) >> 1);
+            if (ubt_write_before_key(rel, key, buf, page, opaque, mid, value)) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        Assert(low == UBTreeBinarySearch(rel, key, buf, false));
+        return low;
     }
 
     cmpval = key->nextkey ? 0 : 1; /* select comparison value */
@@ -2208,6 +2295,15 @@ bool UBTreeReadPage(IndexScanDesc scan, ScanDirection dir, OffsetNumber offnum)
                             continue;
                         }
                     }
+                    /* The key is equal and this non-null tuple would enter
+                     * the slow MVCC path. Reject an impossible covering
+                     * match before consulting CLOG. Never infer visibility
+                     * from a filter hit or skip the key-range stop test. */
+                    if (so->idx_nfilter_keys > 0 && !UBTreeTupleIsPosting(itup) &&
+                        !ubt_itup_matches_filters(scan->indexRelation, so, itup)) {
+                        offnum = OffsetNumberNext(offnum);
+                        continue;
+                    }
                 }
                 bool needRecheck = false;
                 itup = UBTreeCheckKeys(scan, page, offnum, dir, &continuescan, &needRecheck);
@@ -3131,15 +3227,16 @@ static Buffer ubt_seek_leaf_int8_l1(Relation rel, BTScanInsert key, BTGraphL1Cac
  * Validated L1-cached direct leaf seek for BT_WRITE (INSERT & DELETE).
  * Strictly verifies under leaf BT_WRITE lock:
  *   1. P_ISLEAF && !P_IGNORE && !P_INCOMPLETE_SPLIT
- *   2. Lower bound: P_LEFTMOST || first_key < target
- *   3. Upper bound: P_RIGHTMOST || target < hikey
- *   4. Free space headroom: guarantees no leaf split (no BTStack needed).
- * On any miss or boundary condition, cleanly falls back to full UBTreeSearch.
+ *   2. Lower bound: P_LEFTMOST || first_tuple < key, including the TID
+ *   3. Upper bound: P_RIGHTMOST || key <= pivot (as in UBTreeMoveRight)
+ *   4. Free space headroom for inserts.
+ * These tests are independent of the cached downlink, so a stale candidate
+ * can only cause a miss. Delete follows the same stackless path as a full
+ * UBTreeSearch(..., BT_WRITE, false), including posting unpack and retry.
  */
-bool UBTreeTrySeekLeafWriteInt8L1(Relation rel, BTScanInsert itup_key, Buffer *bufP,
-    bool for_insert, Size itemsz, bool *from_l1)
+static inline bool ubt_try_leaf_write(Relation rel, BTScanInsert itup_key, Buffer *bufP,
+    bool for_insert, Size itemsz, BlockNumber *batchBlocks)
 {
-    *from_l1 = false;
     if (rel == NULL || rel->rd_index == NULL || itup_key == NULL ||
         !RelationIsUBTree(rel) || UBTreeIndexIsPCRType(rel) ||
         RelationIsGlobalIndex(rel) || !itup_key->heapkeyspace || itup_key->keysz < 1 ||
@@ -3149,6 +3246,7 @@ bool UBTreeTrySeekLeafWriteInt8L1(Relation rel, BTScanInsert itup_key, Buffer *b
         return false;
     }
     if ((itup_key->scankeys[0].sk_flags & SK_ISNULL) != 0 ||
+        itup_key->scankeys[0].sk_func.fn_oid != F_BTINT8CMP ||
         (rel->rd_indoption[0] & INDOPTION_DESC) != 0 ||
         TupleDescAttr(RelationGetDescr(rel), 0)->atttypid != INT8OID) {
         return false;
@@ -3166,23 +3264,34 @@ bool UBTreeTrySeekLeafWriteInt8L1(Relation rel, BTScanInsert itup_key, Buffer *b
         return false;
     }
 
+    /* New heap TIDs often land in the last leaf of an equal-key run.
+     * Use the last matching separator as a hint only, then prove both
+     * bounds below with the complete insertion key. Unique checks that
+     * omit the TID must start at the first possible duplicate instead. */
+    bool preferLast = itup_key->scantid != NULL;
     int lo = (lp->min_key == PG_INT64_MIN) ? 1 : 2;
     int hi = lp->count;
     while (lo < hi) {
         int mid = (lo + hi) >> 1;
-        if (lp->keys[mid] < target) {
+        if (lp->keys[mid] < target || (preferLast && lp->keys[mid] == target)) {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
     int idx = lo - 1;
-    if (idx > 0 && lp->keys[idx] >= target) {
+    if (idx > 0 && !preferLast && lp->keys[idx] >= target) {
         return false;
     }
 
     BlockNumber child = lp->children[idx];
-    BlockNumber nblocks = RelationGetNumberOfBlocksInFork(rel, MAIN_FORKNUM);
+    /* A batch holds its relation lock throughout. A size sampled now
+     * cannot shrink during the batch. Concurrent extensions just cause
+     * an ordinary root descent for a child outside the sampled range. */
+    if (batchBlocks && *batchBlocks == InvalidBlockNumber) {
+        *batchBlocks = RelationGetNumberOfBlocksInFork(rel, MAIN_FORKNUM);
+    }
+    BlockNumber nblocks = batchBlocks ? *batchBlocks : RelationGetNumberOfBlocksInFork(rel, MAIN_FORKNUM);
     if (child == InvalidBlockNumber || child >= nblocks) {
         return false;
     }
@@ -3205,52 +3314,53 @@ bool UBTreeTrySeekLeafWriteInt8L1(Relation rel, BTScanInsert itup_key, Buffer *b
         return false;
     }
 
-    /* Check strict upper bound (target < hikey, or rightmost leaf). */
-    if (!P_RIGHTMOST(op)) {
-        IndexTuple hikey = (IndexTuple)PageGetItem(page, PageGetItemId(page, P_HIKEY));
-        if (IndexTupleHasNulls(hikey) || UBTreeTupleGetNAtts(hikey, rel) < 1) {
-            _bt_relbuf(rel, buf);
+    if (!P_RIGHTMOST(op) && ubt_compare_int8_key(rel, itup_key, page, P_HIKEY) > 0) {
+        /* A cached separator can lag a leaf split. Probe at most one
+         * right sibling, without ever holding two write latches. The
+         * backlink is only a hint: both exact key/TID fences, page
+         * status and space must still pass on the locked target. */
+        BlockNumber right = op->btpo_next;
+        _bt_relbuf(rel, buf);
+        if (right >= nblocks || right == child || right == P_NONE)
             return false;
-        }
-        int64 hval;
-        memcpy(&hval, (char *)hikey + MAXALIGN(sizeof(IndexTupleData)), sizeof(hval));
-        if (target >= hval) {
+        buf = _bt_getbuf(rel, right, BT_WRITE);
+        page = BufferGetPage(buf);
+        op = (UBTPageOpaqueInternal)PageGetSpecialPointer(page);
+        if (!P_ISLEAF(op) || P_IGNORE(op) || P_INCOMPLETE_SPLIT(op) ||
+            op->btpo_prev != child ||
+            (!P_RIGHTMOST(op) && ubt_compare_int8_key(rel, itup_key, page, P_HIKEY) > 0)) {
             _bt_relbuf(rel, buf);
             return false;
         }
     }
-
-    /* Check strict lower bound (P_LEFTMOST, or first_key < target). */
     if (!P_LEFTMOST(op)) {
         OffsetNumber minoff = P_FIRSTDATAKEY(op);
-        OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
-        if (minoff > maxoff) {
-            _bt_relbuf(rel, buf);
-            return false;
-        }
-        IndexTuple first = (IndexTuple)PageGetItem(page, PageGetItemId(page, minoff));
-        if (IndexTupleHasNulls(first)) {
-            _bt_relbuf(rel, buf);
-            return false;
-        }
-        int64 fval;
-        memcpy(&fval, (char *)first + MAXALIGN(sizeof(IndexTupleData)), sizeof(fval));
-        if (fval >= target) {
+        if (minoff > PageGetMaxOffsetNumber(page) ||
+            ubt_compare_int8_key(rel, itup_key, page, minoff) <= 0) {
             _bt_relbuf(rel, buf);
             return false;
         }
     }
-
-    /* Ensure ample free space so neither insert nor posting split/delete needs a leaf split. */
-    Size need_free = for_insert ? (itemsz + 64) : (Size)128;
-    if (PageGetFreeSpace(page) < need_free) {
+    if (for_insert && PageGetFreeSpace(page) < itemsz + 64) {
         _bt_relbuf(rel, buf);
         return false;
     }
 
     *bufP = buf;
-    *from_l1 = true;
     return true;
+}
+
+bool UBTreeTrySeekLeafWriteInt8L1(Relation rel, BTScanInsert key, Buffer *bufP,
+    bool for_insert, Size itemsz, bool *from_l1)
+{
+    *from_l1 = ubt_try_leaf_write(rel, key, bufP, for_insert, itemsz, NULL);
+    return *from_l1;
+}
+
+bool UBTreeTryBatchLeafWrite(Relation rel, BTScanInsert key, Buffer *bufP,
+    Size itemsz, BlockNumber *batchBlocks)
+{
+    return ubt_try_leaf_write(rel, key, bufP, true, itemsz, batchBlocks);
 }
 
 static inline bool ubt_batch_tuple_visible(IndexScanDesc scan, Page page, UBTPageOpaqueInternal opaque,

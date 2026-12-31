@@ -91,37 +91,6 @@ reject(GgcRejectReason *reason, GgcRejectReason value)
 }
 
 static bool
-scope_valid(const GgcOpenRequestV2 *r, GgcRejectReason *reason)
-{
-    Oid         role;
-    int         security;
-    MemoryContext ancestor;
-
-    if (!r || r->struct_size != sizeof(*r) ||
-        r->abi_version != GGC_ADJ_ABI_VERSION)
-        return reject(reason, GGC_REJECT_ABI);
-    if (!r->estate || !r->scan_context || !r->resource_owner ||
-        r->resource_owner != t_thrd.utils_cxt.CurrentResourceOwner)
-        return reject(reason, GGC_REJECT_RESOURCE);
-    for (ancestor = r->scan_context; ancestor;
-         ancestor = MemoryContextGetParent(ancestor))
-        if (ancestor == r->estate->es_query_cxt)
-            break;
-    if (!ancestor)
-        return reject(reason, GGC_REJECT_RESOURCE);
-    if (!r->snapshot || !IsMVCCSnapshot(r->snapshot) ||
-        r->snapshot->regd_count == 0 ||
-        r->estate->es_snapshot != r->snapshot ||
-        r->snapshot->curcid != r->command_id ||
-        GetCurrentCommandId(false) != r->command_id)
-        return reject(reason, GGC_REJECT_SNAPSHOT);
-    GetUserIdAndSecContext(&role, &security);
-    if (r->effective_role != role || r->security_context != security)
-        return reject(reason, GGC_REJECT_SECURITY);
-    return true;
-}
-
-static bool
 relation_valid(const GgcOpenRequestV2 *r, Relation edge, Relation index,
                GgcRejectReason *reason)
 {
@@ -179,7 +148,7 @@ btree_request_valid(const GgcOpenRequestV2 *r, GgcRejectReason *reason)
 
     if (reason)
         *reason = GGC_ACCEPT;
-    if (!scope_valid(r, reason))
+    if (!GgcAdjScopeValid(r, reason))
         return false;
     if ((r->required_caps & ~BTREE_CAPS) ||
         (r->direction != GGC_OUT && r->direction != GGC_IN))
@@ -420,7 +389,7 @@ btree_getnext(GgcAdjScanV2 *scan, GgcAdjItemV2 *items, int capacity)
     if (!items || capacity <= 0)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("B-tree graph batch capacity must be positive")));
-    if (!scope_valid(&scan->request, &reason))
+    if (!GgcAdjScopeValid(&scan->request, &reason))
         ereport(ERROR,
                 (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                  errmsg("B-tree graph provider scope changed during scan (%d)", reason)));
@@ -522,7 +491,7 @@ btree_begin_lease(GgcAdjScanV2 *scan, uint32 capacity, bool want_index_tuple,
         (scan->request.request_count != 1 && !scan->primed && !array_probe_compatible(scan)) ||
         scan->request.budget.preserve_order)
         elog(ERROR, "invalid B-tree graph index lease request");
-    if (!scope_valid(&scan->request, &reason))
+    if (!GgcAdjScopeValid(&scan->request, &reason))
         elog(ERROR, "B-tree graph index lease scope changed (%d)", reason);
     if (scan->endpoint == scan->request.request_count)
         return false;
@@ -562,7 +531,7 @@ btree_finish_lease(GgcAdjScanV2 *scan, const GgcIndexLease *lease,
             scan->request.requests[0].request_id : 0) ||
         lease->capacity != scan->lease_capacity || consumed > lease->capacity)
         elog(ERROR, "invalid B-tree graph index lease return");
-    if (!scope_valid(&scan->request, &reason))
+    if (!GgcAdjScopeValid(&scan->request, &reason))
         elog(ERROR, "B-tree graph index lease scope changed (%d)", reason);
     scan->ordinal += consumed;
     if (eof)

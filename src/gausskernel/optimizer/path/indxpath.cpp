@@ -996,14 +996,16 @@ static List* build_index_paths(PlannerInfo* root, RelOptInfo* rel, IndexOptInfo*
          * If no clauses match the first index column, check for amoptionalkey
          * restriction.  We can't generate a scan over an index with
          * amoptionalkey = false unless there's at least one index clause.
-         * (When working on columns after the first, this test cannot fail. It
-         * is always okay for columns after the first to not have any
-         * clauses.)
+         * graph_adj has two symmetric entry points. Defer the check to
+         * the second endpoint, but never allow an unbound index-only scan.
          */
-        if (index_clauses == NIL && !index->amoptionalkey)
+        if (index_clauses == NIL && !index->amoptionalkey &&
+            !(index->relam == GRAPHADJ_AM_OID && index->nkeycolumns == 2 && indexcol == 0))
             return NIL;
     }
-    can_parallel = can_parallel && !with_array_keys;
+    /* Parallel index scans share a B-tree cursor. Independent adjacency
+     * cursors would each return the entire neighborhood. */
+    can_parallel = can_parallel && !with_array_keys && index->relam != GRAPHADJ_AM_OID;
     /* We do not want the index's rel itself listed in outer_relids */
     outer_relids = bms_del_member(outer_relids, rel->relid);
     /* Enforce convention that outer_relids is exactly NULL if empty */

@@ -24,12 +24,14 @@
  * ---------------------------------------------------------------------------------------
  */
 #include "opfusion/opfusion_util.h"
+#include "opfusion/opfusion_indexscan.h"
 
 #include "access/printtup.h"
 #include "access/ubtree.h"
 #include "access/ubtreepcr.h"
 #include "access/transam.h"
 #include "catalog/pg_aggregate.h"
+#include "catalog/pg_am.h"
 #include "catalog/pg_partition_fn.h"
 #include "catalog/pg_proc.h"
 #include "commands/copy.h"
@@ -41,6 +43,7 @@
 #include "optimizer/var.h"
 #include "parser/parsetree.h"
 #include "utils/dynahash.h"
+#include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/snapmgr.h"
 #include "utils/knl_partcache.h"
@@ -550,6 +553,96 @@ FusionType checkFusionSort(Sort *node, ParamListInfo params)
 
     return BYPASS_OK;
  }
+
+/* DML can use graph_adj when every extra equality is present in the
+ * covering tuple. Keep the same table-column mapping for EPQ as for
+ * UBTree, but never pass an adjacency cursor to a UBTree AM routine.
+ * A NULL destination performs just the plan eligibility check. */
+bool BuildAdjFusionFilters(IndexScan* plan, Relation index, ParamListInfo params, IndexScanFusion* dest)
+{
+    if (plan->indexqual == NIL || list_length(plan->indexqualorig) != list_length(plan->indexqual) ||
+        plan->scan.plan.dop > 1 || IndexRelationGetNumberOfKeyAttributes(index) != 2 ||
+        plan->scan.isPartTbl || plan->scan.plan.lefttree != NULL || plan->scan.plan.righttree != NULL ||
+        plan->scan.plan.initPlan != NIL || list_length(plan->scan.plan.qual) > UBT_MAX_IDX_FILTER_KEYS) {
+        return false;
+    }
+    /* EpqCheck addresses table columns using the uncommuted original
+     * clauses. Accept only clauses that already have the Var on the left. */
+    ListCell* lc = NULL;
+    foreach (lc, plan->indexqualorig) {
+        if (!IsA(lfirst(lc), OpExpr)) {
+            return false;
+        }
+        OpExpr* op = (OpExpr*)lfirst(lc);
+        if (list_length(op->args) != 2 || !IsA(linitial(op->args), Var)) {
+            return false;
+        }
+        Var* var = (Var*)linitial(op->args);
+        if (var->varno != plan->scan.scanrelid || var->vartype != INT8OID ||
+            (var->varattno != index->rd_index->indkey.values[0] &&
+             var->varattno != index->rd_index->indkey.values[1])) {
+            return false;
+        }
+    }
+    int n = 0;
+    foreach (lc, plan->scan.plan.qual) {
+        if (!IsA(lfirst(lc), OpExpr)) {
+            return false;
+        }
+        OpExpr* op = (OpExpr*)lfirst(lc);
+        if (list_length(op->args) != 2 || !IsA(linitial(op->args), Var)) {
+            return false;
+        }
+        Var* var = (Var*)linitial(op->args);
+        Node* arg = (Node*)lsecond(op->args);
+        if (var->varno != plan->scan.scanrelid || var->varattno <= 0 ||
+            !((op->opfuncid == F_INT8EQ && var->vartype == INT8OID) ||
+              (op->opfuncid == F_INT4EQ && var->vartype == INT4OID) ||
+              (op->opfuncid == F_INT2EQ && var->vartype == INT2OID) ||
+              (op->opfuncid == F_OIDEQ && var->vartype == OIDOID) ||
+              (op->opfuncid == F_BOOLEQ && var->vartype == BOOLOID))) {
+            return false;
+        }
+        int pos = 0;
+        while (pos < index->rd_index->indnatts && index->rd_index->indkey.values[pos] != var->varattno) {
+            ++pos;
+        }
+        if (pos == index->rd_index->indnatts || TupleDescAttr(RelationGetDescr(index), pos)->atttypid != var->vartype) {
+            return false;
+        }
+        UBTreeIdxFilterKey key = {};
+        key.attno = pos + 1;
+        key.typid = var->vartype;
+        int paramId = 0;
+        if (IsA(arg, Param)) {
+            Param* p = (Param*)arg;
+            if (p->paramkind != PARAM_EXTERN || p->paramtype != var->vartype || params == NULL ||
+                p->paramid <= 0 || p->paramid > params->numParams || params->paramFetch != NULL ||
+                params->params[p->paramid - 1].ptype != p->paramtype) {
+                return false;
+            }
+            paramId = p->paramid;
+            key.value = params->params[paramId - 1].value;
+            key.is_null = params->params[paramId - 1].isnull;
+        } else if (IsA(arg, Const) && ((Const*)arg)->consttype == var->vartype) {
+            key.value = ((Const*)arg)->constvalue;
+            key.is_null = ((Const*)arg)->constisnull;
+        } else {
+            return false;
+        }
+        if (dest != NULL) {
+            dest->m_filterTableAttnos[n] = var->varattno;
+            dest->m_filterParamIds[n] = paramId;
+            dest->m_filterKeys[n] = key;
+        }
+        ++n;
+    }
+    if (dest != NULL) {
+        dest->m_filterNum = n;
+    }
+    return true;
+}
+
 template <bool is_dml, bool isonlyindex> FusionType checkFusionIndexScan(Node *node, ParamListInfo params)
 {
     List *tarlist = NULL;
@@ -579,7 +672,12 @@ template <bool is_dml, bool isonlyindex> FusionType checkFusionIndexScan(Node *n
     }
 
     index = index_open(indexOid, AccessShareLock);
-    if (!OID_IS_BTREE(index->rd_rel->relam)) {
+    bool adjDml = false;
+#ifndef ENABLE_MULTIPLE_NODES
+    adjDml = is_dml && !isonlyindex && index->rd_rel->relam == GRAPHADJ_AM_OID &&
+        BuildAdjFusionFilters((IndexScan*)node, index, params, NULL);
+#endif
+    if (!OID_IS_BTREE(index->rd_rel->relam) && !adjDml) {
         index_close(index, NoLock);
         return NOBYPASS_ONLY_SUPPORT_BTREE_INDEX;
     }
@@ -691,7 +789,7 @@ template <bool is_dml, bool isonlyindex> FusionType checkFusionIndexScan(Node *n
     if (qual != NULL) {
         if (isonlyindex) {
             return NOBYPASS_INDEXONLYSCAN_WITH_QUAL;
-        } else if (!qual_covered_by_ubtree) {
+        } else if (!qual_covered_by_ubtree && !adjDml) {
             return NOBYPASS_INDEXSCAN_WITH_QUAL;
         }
     }

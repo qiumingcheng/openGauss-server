@@ -37,6 +37,7 @@
 #include "utils/inval.h"
 #include "utils/snapmgr.h"
 #include "pgstat.h"
+#include "ubtwrite.h"
 
 static TransactionId UBTreeCheckUnique(Relation rel, IndexTuple itup, Relation heapRel, Buffer buf,
     OffsetNumber offset, BTScanInsert itup_key, IndexUniqueCheck checkUnique, bool *is_unique, GPIScanDesc gpiScan);
@@ -498,7 +499,8 @@ bool UBTreeDoInsert(Relation rel, IndexTuple itup, IndexUniqueCheck checkUnique,
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("relation or rd_rel is NULL")));
     }
     /* we need an insertion scan key to do our search, so build one */
-    itupKey = UBTreeMakeScanKey(rel, itup);
+    UBTreeWriteKey keyStorage;
+    itupKey = UBTreeMakeWriteKey(rel, itup, &keyStorage);
     GPIScanDesc gpiScan = NULL;
 
     if (RelationIsGlobalIndex(rel)) {
@@ -560,6 +562,8 @@ bool UBTreeDoInsert(Relation rel, IndexTuple itup, IndexUniqueCheck checkUnique,
      * chances to finding an insertion place in this page.
      */
 top:
+    /* A retry may use a cached leaf after freeing the former descent. */
+    stack = NULL;
     bool fastpath = false;
     offset = InvalidOffsetNumber;
 
@@ -693,7 +697,7 @@ top:
     if (stack) {
         _bt_freestack(stack);
     }
-    pfree(itupKey);
+    UBTreeReleaseWriteKey(itupKey, &keyStorage);
 
     if (gpiScan != NULL) { // means rel switch happened
         if (indexHeapRelOid == heapRel->grandparentId) {  // For subpartitiontable
@@ -1180,8 +1184,18 @@ static void UBTreeInsertOnPage(Relation rel, BTScanInsert itup_key, Buffer buf, 
     itemsz = IndexTupleDSize(*itup);
     itemsz = MAXALIGN(itemsz);
 
+    /* Layout computation walks every key and INCLUDE column. It is needed
+     * only for an actual posting candidate or dedup on a full leaf. */
     UBTreePostingLayout postingLayout;
-    bool postingEligible = P_ISLEAF(lpageop) && UBTreeGetPostingLayout(rel, &postingLayout);
+    bool postingEligible = false;
+    if (P_ISLEAF(lpageop)) {
+        bool needsLayout = PageGetFreeSpace(page) < itemsz;
+        if (!needsLayout && newitemoff <= PageGetMaxOffsetNumber(page)) {
+            ItemId iid = PageGetItemId(page, newitemoff);
+            needsLayout = !ItemIdIsDead(iid) && UBTreeTupleIsPosting((IndexTuple)PageGetItem(page, iid));
+        }
+        postingEligible = needsLayout && UBTreeGetPostingLayout(rel, &postingLayout);
+    }
     Size splitNeed = itemsz;
 
     if (postingEligible) {
@@ -1981,7 +1995,8 @@ bool UBTreeDoDelete(Relation rel, IndexTuple itup, bool isRollbackIndex)
     OffsetNumber offset;
 
     /* we need an insertion scan key to do our search, so build one */
-    itupKey = UBTreeMakeScanKey(rel, itup);
+    UBTreeWriteKey keyStorage;
+    itupKey = UBTreeMakeWriteKey(rel, itup, &keyStorage);
 
     bool try_l1 = true;
     for (;;) {
@@ -2043,7 +2058,7 @@ bool UBTreeDoDelete(Relation rel, IndexTuple itup, bool isRollbackIndex)
     }
 
     /* be tidy */
-    pfree(itupKey);
+    UBTreeReleaseWriteKey(itupKey, &keyStorage);
 
     return found;
 }
@@ -3333,7 +3348,8 @@ Buffer UBTreeGetStackBuf(Relation rel, BTStack stack)
 
 typedef struct UBTreeBatchItem {
     int64 key;
-    uint16 idx;
+    int idx;
+    OffsetNumber probe;
 } UBTreeBatchItem;
 
 /*
@@ -3356,7 +3372,8 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
                      !rel->rd_rel->relisshared &&
                      IndexRelationGetNumberOfKeyAttributes(rel) == 1 &&
                      TupleDescAttr(RelationGetDescr(rel), 0)->atttypid == INT8OID &&
-                     (rel->rd_indoption[0] & INDOPTION_DESC) == 0);
+                     (rel->rd_indoption[0] & INDOPTION_DESC) == 0 &&
+                     index_getprocinfo(rel, 1, (uint16)BTORDER_PROC)->fn_oid == F_BTINT8CMP);
     if (!eligible) {
         for (int i = 0; i < ntups; i++) {
             (void)UBTreeDoInsert(rel, itups[i], UNIQUE_CHECK_NO, heapRel);
@@ -3368,6 +3385,7 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
     UBTreeBatchItem *items = (ntups <= 256) ? stack_items
         : (UBTreeBatchItem *)palloc(sizeof(UBTreeBatchItem) * (Size)ntups);
     int nvalid = 0;
+    bool ordered = true;
     for (int i = 0; i < ntups; i++) {
         if (unlikely(IndexTupleHasNulls(itups[i]))) {
             (void)UBTreeDoInsert(rel, itups[i], UNIQUE_CHECK_NO, heapRel);
@@ -3375,8 +3393,11 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
         }
         int64 kval;
         memcpy(&kval, (char *)itups[i] + MAXALIGN(sizeof(IndexTupleData)), sizeof(kval));
+        if (nvalid && items[nvalid - 1].key > kval)
+            ordered = false;
         items[nvalid].key = kval;
-        items[nvalid].idx = (uint16)i;
+        items[nvalid].idx = i;
+        items[nvalid].probe = InvalidOffsetNumber;
         nvalid++;
     }
     if (nvalid == 0) {
@@ -3386,8 +3407,9 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
         return;
     }
 
-    /* Shell sort by (key, idx) in L1 cache so same-leaf tuples are adjacent. */
-    for (int gap = nvalid >> 1; gap > 0; gap >>= 1) {
+    /* Input order already breaks ties by original row number. Avoid all
+     * sorting passes for ordered loads and repeated adjacency keys. */
+    for (int gap = ordered ? 0 : nvalid >> 1; gap > 0; gap >>= 1) {
         for (int i = gap; i < nvalid; i++) {
             UBTreeBatchItem tmp = items[i];
             int j = i;
@@ -3400,7 +3422,9 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
         }
     }
 
-    BTScanInsert itupKey = UBTreeMakeScanKey(rel, itups[items[0].idx]);
+    UBTreeWriteKey keyStorage;
+    BTScanInsert itupKey = UBTreeMakeWriteKey(rel, itups[items[0].idx], &keyStorage);
+    BlockNumber batchBlocks = InvalidBlockNumber;
     TransactionId curxid = GetCurrentTransactionId();
     bool needs_wal = RelationNeedsWAL(rel);
 
@@ -3412,11 +3436,11 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
         itupKey->scantid = &first_itup->t_tid;
 
         Buffer buf = InvalidBuffer;
-        bool from_l1 = false;
-        if (!UBTreeTrySeekLeafWriteInt8L1(rel, itupKey, &buf, true, first_sz, &from_l1)) {
-            (void)UBTreeDoInsert(rel, first_itup, UNIQUE_CHECK_NO, heapRel);
-            pos++;
-            continue;
+        BTStack stack = NULL;
+        if (!UBTreeTryBatchLeafWrite(rel, itupKey, &buf, first_sz, &batchBlocks)) {
+            /* Keep the exact descent's lock and stack. Do not retry a failed
+             * hint in UBTreeDoInsert, and still coalesce a cold first leaf. */
+            stack = UBTreeSearch(rel, itupKey, &buf, BT_WRITE);
         }
 
         CheckForSerializableConflictIn(rel, NULL, buf);
@@ -3425,13 +3449,11 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
         (void)IndexPagePrepareForXid(rel, page, curxid, needs_wal, buf);
 
         bool has_hikey = !P_RIGHTMOST(opaque);
-        int64 hval = PG_INT64_MAX;
+        int64 hval = PG_INT64_MIN;
         if (has_hikey) {
             IndexTuple hikey = (IndexTuple)PageGetItem(page, PageGetItemId(page, P_HIKEY));
             if (!IndexTupleHasNulls(hikey) && UBTreeTupleGetNAtts(hikey, rel) >= 1) {
                 memcpy(&hval, (char *)hikey + MAXALIGN(sizeof(IndexTupleData)), sizeof(hval));
-            } else {
-                has_hikey = false;
             }
         }
 
@@ -3440,17 +3462,26 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
         Size avail = PageGetFreeSpace(page);
         while (run_end < nvalid) {
             int64 k = items[run_end].key;
-            if (has_hikey && k >= hval) {
+            IndexTuple cur_itup = itups[items[run_end].idx];
+            /* Probes below are taken on the unmodified leaf. Only strictly
+             * increasing complete keys may share a run, so every preceding
+             * insert shifts this item's original offset right by exactly one.
+             * Preserve input order for equal user keys and restart the run
+             * on a repeated or out-of-order heap TID. */
+            if (run_end > pos && items[run_end - 1].key == k &&
+                ItemPointerCompare(&itups[items[run_end - 1].idx]->t_tid, &cur_itup->t_tid) >= 0) {
                 break;
             }
-            IndexTuple cur_itup = itups[items[run_end].idx];
             Size csz = MAXALIGN(IndexTupleDSize(*cur_itup));
             Size need = csz + sizeof(ItemIdData);
-            if (run_bytes + need + 64 > avail) {
+            if (run_bytes + need > avail || csz > UBTMaxItemSize(page)) {
                 break;
             }
             itupKey->scankeys[0].sk_argument = Int64GetDatum(k);
             itupKey->scantid = &cur_itup->t_tid;
+            if (has_hikey && k >= hval && UBTreeCompare(rel, itupKey, page, P_HIKEY, InvalidBuffer) > 0) {
+                break;
+            }
             OffsetNumber probe = UBTreeBinarySearch(rel, itupKey, buf, true);
             OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
             bool interior_posting = false;
@@ -3472,22 +3503,30 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
             if (interior_posting) {
                 break;
             }
+            items[run_end].probe = probe;
             run_bytes += need;
             run_end++;
         }
 
         int nrun = run_end - pos;
         if (nrun == 0) {
-            _bt_relbuf(rel, buf);
-            (void)UBTreeDoInsert(rel, first_itup, UNIQUE_CHECK_NO, heapRel);
+            /* Same non-unique slow path as UBTreeDoInsert with the lock we
+             * already hold. This also enforces the 1/3 page tuple limit. */
+            OffsetNumber off = UBTreeFindInsertLoc(rel, &buf, InvalidOffsetNumber,
+                itupKey, first_itup, false, stack, heapRel);
+            UBTreeInsertOnPage(rel, itupKey, buf, InvalidBuffer, stack, first_itup, off, false);
+            if (stack != NULL) {
+                _bt_freestack(stack);
+            }
             pos++;
             continue;
         }
 
+        if (stack != NULL) {
+            _bt_freestack(stack);
+        }
         if (nrun == 1) {
-            itupKey->scankeys[0].sk_argument = Int64GetDatum(items[pos].key);
-            itupKey->scantid = &first_itup->t_tid;
-            OffsetNumber newoff = UBTreeBinarySearch(rel, itupKey, buf, true);
+            OffsetNumber newoff = items[pos].probe;
 
             START_CRIT_SECTION();
             if (!UBTreePageAddTuple(page, first_sz, first_itup, newoff, true)) {
@@ -3519,9 +3558,12 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
             for (int r = pos; r < run_end; r++) {
                 IndexTuple cur_itup = itups[items[r].idx];
                 Size csz = MAXALIGN(IndexTupleDSize(*cur_itup));
+                OffsetNumber newoff = (OffsetNumber)(items[r].probe + r - pos);
+#ifdef USE_ASSERT_CHECKING
                 itupKey->scankeys[0].sk_argument = Int64GetDatum(items[r].key);
                 itupKey->scantid = &cur_itup->t_tid;
-                OffsetNumber newoff = UBTreeBinarySearch(rel, itupKey, buf, true);
+                Assert(newoff == UBTreeBinarySearch(rel, itupKey, buf, false));
+#endif
                 if (!UBTreePageAddTuple(page, csz, cur_itup, newoff, true)) {
                     ereport(PANIC, (errcode(ERRCODE_INDEX_CORRUPTED),
                         errmsg("UBTreeBatchInsert: failed to add multi item to blk %u of \"%s\"",
@@ -3557,7 +3599,7 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
         pos = run_end;
     }
 
-    pfree(itupKey);
+    UBTreeReleaseWriteKey(itupKey, &keyStorage);
     if (items != stack_items) {
         pfree(items);
     }

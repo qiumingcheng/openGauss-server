@@ -1,6 +1,5 @@
 \set ECHO none
-ERROR:  access method "graph_adj" does not support row store
-ERROR:  GraphRoute(adj) is not supported in openGauss Ustore/UBTree build
+8
 2
 btree
 1|{1,2,4}|{101,103}|{a,c}

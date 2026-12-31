@@ -27,9 +27,10 @@ pgq_reverse_start_possible(PlannerInfo *root, GgcFixedProgram *program)
 	key = first->direction == GGC_OUT ? edge->destination_attnum :
 		edge->source_attnum;
 	foreach_node(IndexOptInfo, index, rel->indexlist)
-		if (!index->hypothetical && OID_IS_BTREE(index->relam) &&
-			index->nkeycolumns >= 1 && index->indexkeys[0] == key &&
-			index->indpred == NIL && index->indexprs == NIL)
+		if (!index->hypothetical && index->indpred == NIL && index->indexprs == NIL &&
+			((route_active != ROUTE_ADJ && OID_IS_BTREE(index->relam) && index->nkeycolumns >= 1 && index->indexkeys[0] == key) ||
+			 (route_active != ROUTE_BTREE && index->relam == GRAPHADJ_AM_OID && index->nkeycolumns == 2 &&
+			  (index->indexkeys[0] == key || index->indexkeys[1] == key))))
 			return true;
 	return false;
 }
@@ -174,7 +175,7 @@ pgq_search_orders(PlannerInfo *root, RelOptInfo *joinrel,
 	}
 	else
 	{
-		if (budget > 1 && route_uses_btree())
+		if (budget > 1 && route_uses_index())
 			reverse_possible = pgq_reverse_start_possible(root, original);
 		starts[orders] = 0; left_first[orders++] = false;
 		starts[orders] = count; left_first[orders++] = true;
@@ -212,10 +213,8 @@ pgq_search_orders(PlannerInfo *root, RelOptInfo *joinrel,
 		}
 	}
 	budget = Min(budget, orders);
-	if (route_active == ROUTE_BTREE)
-	{
+	if (route_forced_index())
 		joinrel->pathlist = NIL;
-			}
 	/* The original candidate budget covers physical enumeration only.
 	 * IDP also charges its search time against that same budget. */
 	if (!use_idp)

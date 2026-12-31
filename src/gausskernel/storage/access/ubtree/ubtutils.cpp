@@ -1130,6 +1130,16 @@ bool UBTreeIsEqual(Relation idxrel, Page page, OffsetNumber offnum, int keysz, S
     Assert(offnum >= P_FIRSTDATAKEY((Opaque) PageGetSpecialPointer(page)));
 
     itup = (IndexTuple)PageGetItem(page, PageGetItemId(page, offnum));
+    /* The first, non-null bigint is stored immediately after the
+     * aligned header for plain and posting tuples. Only use bitwise
+     * equality with the native comparator, never with a custom opclass. */
+    if (keysz == 1 && scankey->sk_attno == 1 && !(scankey->sk_flags & SK_ISNULL) &&
+        scankey->sk_func.fn_oid == F_BTINT8CMP &&
+        TupleDescAttr(itupdesc, 0)->atttypid == INT8OID && !IndexTupleHasNulls(itup)) {
+        int64 value;
+        memcpy(&value, (char *)itup + IndexInfoFindDataOffset(0), sizeof(value));
+        return value == DatumGetInt64(scankey->sk_argument);
+    }
     /*
      * Index tuple shouldn't be truncated.	Despite we technically could
      * compare truncated tuple as well, this function should be only called

@@ -10,6 +10,7 @@
 *.sgml
 *.log
 *.inc
+!/src/gausskernel/storage/access/graphadj/graphadj_provider.inc
 *.rej
 
 objfiles.txt

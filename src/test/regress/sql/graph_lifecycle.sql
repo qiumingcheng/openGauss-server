@@ -23,9 +23,8 @@ INSERT INTO ggc_life_vertex SELECT i FROM generate_series(1,7) i;
 CREATE INDEX ggc_life_out ON ggc_life_edge(src);
 CREATE INDEX ggc_life_out_pcr ON ggc_life_edge(src) WITH (index_type=pcr);
 
--- graph_adj is intentionally not ported to openGauss Ustore/UBTree build;
--- verify both index creation and GraphRoute(adj) are cleanly rejected.
-CREATE INDEX ggc_life_adj_reject ON ggc_life_edge USING graph_adj(src,dst);
+-- Coexistence with both flavors of UBTree and forced adjacency access.
+CREATE INDEX ggc_life_adj ON ggc_life_edge USING graph_adj(src,dst) INCLUDE(id,payload);
 
 CREATE PROPERTY GRAPH ggc_life_graph
  VERTEX TABLES(ggc_life_vertex KEY(id))
@@ -33,10 +32,10 @@ CREATE PROPERTY GRAPH ggc_life_graph
   SOURCE KEY(src) REFERENCES ggc_life_vertex(id)
   DESTINATION KEY(dst) REFERENCES ggc_life_vertex(id));
 
-EXPLAIN /*+ GraphRoute(adj) */
-SELECT * FROM GRAPH_TABLE(ggc_life_graph
+/*+ GraphRoute(adj) */ SELECT count(*) FROM GRAPH_TABLE(ggc_life_graph
  MATCH (a IS ggc_life_vertex)-[x IS ggc_life_edge]->(b IS ggc_life_vertex)
  COLUMNS(a.id AS a, b.id AS b));
+DROP INDEX ggc_life_adj;
 
 CREATE TABLE ggc_life_request(
  anchor bigint NOT NULL,

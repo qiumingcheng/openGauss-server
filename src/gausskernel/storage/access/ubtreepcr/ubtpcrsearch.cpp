@@ -374,6 +374,31 @@ OffsetNumber UBTreePCRBinarySearch(Relation rel, BTScanInsert key, Page page)
         return lo;
     }
 
+    /* PCR write keys require a TID tiebreaker even when the leading
+     * bigint is equal. Keep the existing comparator for ties and NULLs. */
+    if (key->scantid != NULL && !key->nextkey && key->keysz == 1 && P_ISLEAF(opaque) &&
+        key->scankeys[0].sk_func.fn_oid == F_BTINT8CMP &&
+        !(key->scankeys[0].sk_flags & (SK_ISNULL | SK_BT_DESC)) &&
+        TupleDescAttr(RelationGetDescr(rel), 0)->atttypid == INT8OID) {
+        int64 value = DatumGetInt64(key->scankeys[0].sk_argument);
+        while (low < high) {
+            OffsetNumber mid = (uint16)((low + high) >> 1);
+            IndexTuple itup = UBTreePCRGetIndexTuple(page, mid);
+            int64 attr = 0;
+            if (!IndexTupleHasNulls(itup)) {
+                memcpy(&attr, (char *)itup + MAXALIGN(sizeof(IndexTupleData)), sizeof(attr));
+            }
+            bool before = (IndexTupleHasNulls(itup) || value == attr) ?
+                UBTreePCRCompare(rel, key, page, mid) > 0 : value > attr;
+            if (before) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return low;
+    }
+
     cmpval = key->nextkey ? 0 : 1; /* select comparison value */
 
     while (high > low) {

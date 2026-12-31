@@ -689,6 +689,41 @@ static List* listIntersectionIncludeIndex(List *list1, List *list2)
     return result;
 }
 
+/* Each edge has one outgoing and one incoming entry. Both endpoints must
+ * be addressable, including when a query binds just the second key. */
+static void CheckGraphAdjDefinition(Relation rel, const IndexStmt *stmt, const IndexInfo *info,
+    const Oid *types, const Oid *classes)
+{
+    if (!RelationIsUstoreFormat(rel) || rel->rd_rel->relkind != RELKIND_RELATION ||
+        rel->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT || RELATION_IS_PARTITIONED(rel) ||
+        RelationIsPartition(rel) || RELATION_OWN_BUCKET(rel) || stmt->isPartitioned || stmt->crossbucket ||
+        stmt->isGlobal) {
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("graph_adj requires a permanent, non-partitioned, non-bucketed Ustore table")));
+    }
+    if (stmt->concurrent || stmt->whereClause != NULL || info->ii_Expressions != NIL ||
+        info->ii_ExclusionOps != NULL || stmt->isconstraint) {
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("graph_adj does not support concurrent builds, predicates, expressions or constraints")));
+    }
+    if (info->ii_NumIndexKeyAttrs != 2 || info->ii_KeyAttrNumbers[0] == info->ii_KeyAttrNumbers[1]) {
+        ereport(ERROR, (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+            errmsg("graph_adj requires two distinct endpoint columns")));
+    }
+    for (int i = 0; i < info->ii_NumIndexAttrs; ++i) {
+        AttrNumber attno = info->ii_KeyAttrNumbers[i];
+        if (attno <= 0) {
+            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                errmsg("graph_adj only supports ordinary table columns")));
+        }
+        if (i < 2 && (types[i] != INT8OID || classes[i] != GRAPHADJ_INT8_OPS_OID ||
+                      !TupleDescAttr(RelationGetDescr(rel), attno - 1)->attnotnull)) {
+            ereport(ERROR, (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+                errmsg("graph_adj endpoints must be NOT NULL bigint columns using graphadj_int8_ops")));
+        }
+    }
+}
+
 /*
  * DefineIndex
  *		Creates a new index.
@@ -848,7 +883,7 @@ ObjectAddress DefineIndex(Oid relationId, IndexStmt* stmt, Oid indexRelationId, 
             elog(ERROR, "btree index is not supported for ustore, please use ubtree instead");
         }
         if (strcmp(stmt->accessMethod, "ubtree") != 0 && strcmp(stmt->accessMethod, "hnsw") != 0 &&
-            strcmp(stmt->accessMethod, "gv_graph") != 0) {
+            strcmp(stmt->accessMethod, "gv_graph") != 0 && strcmp(stmt->accessMethod, DEFAULT_GRAPH_ADJ_INDEX_TYPE) != 0) {
             elog(ERROR, "%s index is not supported for ustore", (stmt->accessMethod));
         }
         if (strcmp(stmt->accessMethod, "bm25") == 0) {
@@ -1009,10 +1044,11 @@ ObjectAddress DefineIndex(Oid relationId, IndexStmt* stmt, Oid indexRelationId, 
         AddIndexColumnForCbi(stmt);
     }
 
-    if (strcmp(stmt->accessMethod, "ubtree") != 0 && CheckIndexIncludingParams(stmt)) {
+    if (strcmp(stmt->accessMethod, "ubtree") != 0 && strcmp(stmt->accessMethod, DEFAULT_GRAPH_ADJ_INDEX_TYPE) != 0 &&
+        CheckIndexIncludingParams(stmt)) {
         ereport(ERROR,
             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                errmsg("create a index with include columns is only supported in ubtree")));
+                errmsg("INCLUDE columns are only supported by ubtree and graph_adj")));
     }
 
     if ((u_sess->attr.attr_sql.dolphin && listIntersectionIncludeIndex(stmt->indexParams, stmt->indexIncludingParams) != NIL) ||
@@ -1322,11 +1358,22 @@ ObjectAddress DefineIndex(Oid relationId, IndexStmt* stmt, Oid indexRelationId, 
 
     stmt->options = check_d_database_index_options(stmt->options);
 
+    if (accessMethodId == GRAPHADJ_AM_OID) {
+        foreach (cell, stmt->options) {
+            DefElem *option = (DefElem *)lfirst(cell);
+            if (pg_strcasecmp(option->defname, "storage_type") != 0 ||
+                pg_strcasecmp(defGetString(option), TABLE_ACCESS_METHOD_USTORE_LOWER) != 0) {
+                ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                    errmsg("graph_adj does not support index option \"%s\"", option->defname)));
+            }
+        }
+    }
+
     if (RelationIsUstoreFormat(rel)) {
         DefElem* def = makeDefElem("storage_type", (Node*)makeString(TABLE_ACCESS_METHOD_USTORE_LOWER));
         if (stmt->options == NULL) {
 #ifndef ENABLE_LITE_MODE
-            if (u_sess->attr.attr_sql.enable_default_pcr_index) {
+            if (accessMethodId != GRAPHADJ_AM_OID && u_sess->attr.attr_sql.enable_default_pcr_index) {
                 DefElem* def2 = makeDefElem("index_type", (Node*)makeString(UBTREE_INDEX_TYPE_PCR));
                 stmt->options = list_make2(def, def2);
             } else {
@@ -1351,7 +1398,7 @@ ObjectAddress DefineIndex(Oid relationId, IndexStmt* stmt, Oid indexRelationId, 
                 stmt->options = lappend(stmt->options, def);
         }
 #ifndef ENABLE_LITE_MODE
-        if (StdRdOptionsHasStringData(rel->rd_options, index_type)) {
+        if (accessMethodId != GRAPHADJ_AM_OID && StdRdOptionsHasStringData(rel->rd_options, index_type)) {
             DefElem* def = NULL;
             if (RelationIndexIsPCR(rel->rd_options)) {
                 def = makeDefElem("index_type", (Node*)makeString(UBTREE_INDEX_TYPE_PCR));
@@ -1456,6 +1503,10 @@ ObjectAddress DefineIndex(Oid relationId, IndexStmt* stmt, Oid indexRelationId, 
         accessMethodId,
         amcanorder,
         stmt->isconstraint);
+
+    if (accessMethodId == GRAPHADJ_AM_OID) {
+        CheckGraphAdjDefinition(rel, stmt, indexInfo, typeObjectId, classObjectId);
+    }
 
     if (stmt->isPartitioned) {
         if (PointerIsValid(indexInfo->ii_ExclusionOps)) {

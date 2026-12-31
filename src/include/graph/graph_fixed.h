@@ -154,6 +154,11 @@ extern Size GgcFixedBindingPeakBytes(const GgcFixedState *state);
 extern void GgcFixedSetLocalFilters(GgcFixedState *state,
                                     const GgcFixedLocalFilter *filters,
                                     uint32 stage_count);
+/* PGQ-only projection. Current-row values expire with the binding. */
+extern bool GgcFixedSetEdgeProjection(GgcFixedState *state, uint32 stage, Oid relation,
+                                       AttrNumber identity, const Bitmapset *columns);
+extern bool GgcFixedReadEdgeProjection(const GgcFixedState *state, const GgcFixedResult *result,
+                                        uint32 stage, AttrNumber column, Datum *value, bool *isnull);
 extern void GgcFixedSetBindingFilters(GgcFixedState *state,
                                       const GgcFixedBindingFilter *filters,
                                       uint32 stage_count);

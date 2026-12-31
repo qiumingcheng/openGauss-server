@@ -176,6 +176,10 @@ DATA(insert OID = 8304 (  bloom		1 1 f f f f t t f f f f f 0 blinsert blbeginsca
 DESCR("bloom index access method");
 #define BLOOM_AM_OID 8304
 
+DATA(insert OID = 8305 (  graph_adj	1 0 f f f f t f f f f f f 0 graphadjinsert graphadjbeginscan graphadjgettuple - graphadjrescan graphadjendscan - - - graphadjbuild graphadjbuildempty graphadjbulkdelete graphadjvacuumcleanup ubtcanreturn graphadjcostestimate graphadjoptions graphadjhandler graphadjdelete));
+DESCR("graph_adj Ustore bidirectional covering adjacency index access method");
+#define GRAPHADJ_AM_OID 8305
+
 #define OID_IS_BTREE(oid) ((oid) == BTREE_AM_OID || (oid) == UBTREE_AM_OID)
 #define INDEX_TYPE_CAN_PARALLEL(am) ((am) == UBTREE_AM_OID || (am) == BTREE_AM_OID || \
 									 (am) == CBTREE_AM_OID)

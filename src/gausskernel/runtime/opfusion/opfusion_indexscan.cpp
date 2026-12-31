@@ -25,10 +25,15 @@
 
 #include "opfusion/opfusion_indexscan.h"
 
+#include "access/genam.h"
 #include "access/tableam.h"
 #include "access/ubtree.h"
+#include "catalog/pg_am.h"
+#include "miscadmin.h"
 #include "opfusion/opfusion_util.h"
 #include "utils/knl_partcache.h"
+
+extern bool BuildAdjFusionFilters(IndexScan* plan, Relation index, ParamListInfo params, IndexScanFusion* dest);
 
 IndexScanFusion::IndexScanFusion(IndexScan* node, PlannedStmt* planstmt, ParamListInfo params, bool skip_junk)
     : IndexFusion(params, planstmt, skip_junk)
@@ -174,24 +179,40 @@ void IndexScanFusion::Init(long max_rows)
     }
 #endif
     if (m_scandesc) {
+        bool adjDml = m_node->scan.plan.qual != NIL && m_index->rd_rel->relam == GRAPHADJ_AM_OID;
+        if (adjDml) {
+            m_scandesc->xs_want_itup = true;
+        }
         scan_handler_idx_rescan_local(m_scandesc,
             m_keyNum > 0 ? m_scanKeys : NULL, m_keyNum, NULL, 0);
         if (m_node->scan.plan.qual != NIL) {
             if (unlikely(!m_filterInit)) {
-                bool all_cov = false;
-                (void)UBTreeExtractIdxFilterKeys(m_index, m_node->scan.plan.qual, m_params,
-                    m_filterKeys, m_filterParamIds, m_filterTableAttnos, &m_filterNum, &all_cov);
+                if (adjDml) {
+                    if (!BuildAdjFusionFilters(m_node, m_index, m_params, this)) {
+                        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                            errmsg("invalid graph_adj filter in cached DML plan")));
+                    }
+                } else {
+                    bool all_cov = false;
+                    (void)UBTreeExtractIdxFilterKeys(m_index, m_node->scan.plan.qual, m_params,
+                        m_filterKeys, m_filterParamIds, m_filterTableAttnos, &m_filterNum, &all_cov);
+                }
                 m_filterInit = true;
-            } else if (m_params != NULL) {
+            } else if (m_params != NULL || adjDml) {
                 for (int k = 0; k < m_filterNum; k++) {
                     int pid = m_filterParamIds[k];
-                    if (pid > 0 && pid <= m_params->numParams) {
+                    if (adjDml && pid > 0 && (m_params == NULL || pid > m_params->numParams ||
+                        m_params->params[pid - 1].ptype != m_filterKeys[k].typid)) {
+                        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                            errmsg("invalid graph_adj filter parameter %d", pid)));
+                    }
+                    if (pid > 0 && m_params != NULL && pid <= m_params->numParams) {
                         m_filterKeys[k].is_null = m_params->params[pid - 1].isnull;
                         m_filterKeys[k].value = m_params->params[pid - 1].value;
                     }
                 }
             }
-            if (m_filterNum > 0) {
+            if (!adjDml && m_filterNum > 0) {
                 UBTreeSetIndexFilterKeys(m_scandesc, m_filterKeys, m_filterNum);
             }
         }
@@ -205,12 +226,53 @@ void IndexScanFusion::Init(long max_rows)
     }
 }
 
+static inline bool MatchAdjFilter(IndexTuple tuple, TupleDesc desc, const UBTreeIdxFilterKey& key)
+{
+    bool isnull = false;
+    Datum value = index_getattr(tuple, key.attno, desc, &isnull);
+    if (isnull || key.is_null) {
+        return false;
+    }
+    switch (key.typid) {
+        case INT8OID: return DatumGetInt64(value) == DatumGetInt64(key.value);
+        case INT4OID: return DatumGetInt32(value) == DatumGetInt32(key.value);
+        case INT2OID: return DatumGetInt16(value) == DatumGetInt16(key.value);
+        case OIDOID: return DatumGetObjectId(value) == DatumGetObjectId(key.value);
+        case BOOLOID: return DatumGetBool(value) == DatumGetBool(key.value);
+        default: elog(ERROR, "unexpected graph_adj filter type %u", key.typid);
+    }
+    return false;
+}
+
 HeapTuple IndexScanFusion::getTuple()
 {
     if (m_scandesc == NULL) {
         return NULL;
     }
 
+    if (m_filterNum > 0 && m_index->rd_rel->relam == GRAPHADJ_AM_OID) {
+        /* The AM returns the visible index version. Reject non-matches
+         * before reading UHeap, then use the regular MVCC fetch and the
+         * caller's normal tuple locks, updates/deletes and EPQ checks. */
+        while (index_getnext_tid(m_scandesc, *m_direction) != NULL) {
+            CHECK_FOR_INTERRUPTS();
+            if (unlikely(m_scandesc->xs_itup == NULL || m_scandesc->xs_recheck || m_scandesc->xs_recheck_itup)) {
+                ereport(ERROR, (errcode(ERRCODE_INDEX_CORRUPTED),
+                    errmsg("graph_adj DML requires an exact covering tuple")));
+            }
+            int k = 0;
+            while (k < m_filterNum && MatchAdjFilter(m_scandesc->xs_itup, m_scandesc->xs_itupdesc, m_filterKeys[k])) {
+                ++k;
+            }
+            if (k == m_filterNum) {
+                Tuple tuple = IndexFetchTuple(m_scandesc);
+                if (tuple != NULL) {
+                    return (HeapTuple)tuple;
+                }
+            }
+        }
+        return NULL;
+    }
     return scan_handler_idx_getnext(m_scandesc, *m_direction);
 }
 
