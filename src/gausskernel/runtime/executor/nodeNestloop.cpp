@@ -24,6 +24,7 @@
 #include "access/tableam.h"
 #include "executor/exec/execdebug.h"
 #include "executor/node/nodeNestloop.h"
+#include "executor/dstore_px_join.h"
 #include "executor/exec/execStream.h"
 #include "utils/memutils.h"
 #include "executor/node/nodeHashjoin.h"
@@ -85,6 +86,13 @@ static void MaterialAll(PlanState* node)
 static TupleTableSlot* ExecNestLoop(PlanState* state)
 {
     NestLoopState* node = castNode(NestLoopState, state);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    {
+        TupleTableSlot* pxSlot = NULL;
+        if (DstorePxJoinNext(&((DstorePxNestLoopState*)node)->px, &node->js, &pxSlot))
+            return pxSlot;
+    }
+#endif
     TupleTableSlot* outer_tuple_slot = NULL;
     TupleTableSlot* inner_tuple_slot = NULL;
     ListCell* lc = NULL;
@@ -464,7 +472,11 @@ NestLoopState* ExecInitNestLoop(NestLoop* node, EState* estate, int eflags)
     /*
      * create state structure
      */
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    NestLoopState* nlstate = (NestLoopState*)newNode(sizeof(DstorePxNestLoopState), T_NestLoopState);
+#else
     NestLoopState* nlstate = makeNode(NestLoopState);
+#endif
     nlstate->js.ps.plan = (Plan*)node;
     nlstate->js.ps.state = estate;
     nlstate->nl_MaterialAll = node->materialAll;
@@ -602,6 +614,9 @@ NestLoopState* ExecInitNestLoop(NestLoop* node, EState* estate, int eflags)
  */
 void ExecEndNestLoop(NestLoopState* node)
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    DstorePxJoinEnd(&((DstorePxNestLoopState*)node)->px);
+#endif
     NL1_printf("ExecEndNestLoop: %s\n", "ending node processing");
     /*
      * Free the exprcontext
@@ -628,6 +643,12 @@ void ExecEndNestLoop(NestLoopState* node)
  */
 void ExecReScanNestLoop(NestLoopState* node)
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (((DstorePxNestLoopState*)node)->px.active) {
+        DstorePxJoinRewind(&((DstorePxNestLoopState*)node)->px, &node->js);
+        return;
+    }
+#endif
     PlanState* outer_plan = outerPlanState(node);
     PlanState* inner_plan = innerPlanState(node);
     PlanState ps = node->js.ps;

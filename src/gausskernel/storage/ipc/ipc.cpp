@@ -413,6 +413,9 @@ void proc_exit_prepare(int code)
 
 void sess_exit(int code)
 {
+    /* Stop attempting client writes while tearing down the session and socket. */
+    t_thrd.postgres_cxt.whereToSendOutput = DestNone;
+
     (void)pgstat_report_waitstatus(STATE_WAIT_UNDEFINED);
 
     (void)gs_signal_block_sigusr2();

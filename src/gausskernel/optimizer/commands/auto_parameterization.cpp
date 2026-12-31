@@ -25,6 +25,9 @@
 
 #include "postgres.h"
 #include "knl/knl_variable.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_cache.h"
+#endif
 #include "securec.h"
 #include "nodes/nodes.h"
 #include "nodes/nodeFuncs.h"
@@ -1314,6 +1317,9 @@ static bool executeParamQuery(CachedPlanSource* psrc, ParamListInfo paramListInf
     plan_list = cplan->stmt_list;
 
     PortalDefineQuery(portal, NULL, psrc->query_string, psrc->commandTag, plan_list, cplan);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    DstorePxCache::Attach(portal, psrc);
+#endif
     portal->nextval_default_expr_type = psrc->nextval_default_expr_type;
     CopyPlanForGPCIfNecessary(psrc, portal);
 

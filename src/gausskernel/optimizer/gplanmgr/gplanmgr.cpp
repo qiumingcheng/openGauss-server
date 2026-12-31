@@ -23,6 +23,9 @@
  */
 
 #include "optimizer/gplanmgr.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_cache.h"
+#endif
 #include "nodes/nodeFuncs.h"
 #include "pgxc/execRemote.h"
 #include "instruments/instr_unique_sql.h"
@@ -1417,6 +1420,10 @@ PMGR_ReleasePlanManager(CachedPlanSource *plansource)
     }
 
     DropStmtRoot(plansource->planManager->psrc_key);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (plansource->dstorePxSource)
+        DstorePxCache::Forget(plansource->dstorePxSource);
+#endif
     ReleaseGenericPlan(plansource);
 
     /* clear all candiate plans. */

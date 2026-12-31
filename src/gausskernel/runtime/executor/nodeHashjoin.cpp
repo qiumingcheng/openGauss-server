@@ -23,6 +23,7 @@
 #include "executor/hashjoin.h"
 #include "executor/node/nodeHash.h"
 #include "executor/node/nodeHashjoin.h"
+#include "executor/dstore_px_join.h"
 #include "miscadmin.h"
 #include "parser/parsetree.h"
 #include "utils/anls_opt.h"
@@ -146,6 +147,13 @@ static void ExecHashJoinRestoreVectorInput(HashJoinState* node)
 static TupleTableSlot* ExecHashJoin(PlanState* state)
 {
     HashJoinState* node = castNode(HashJoinState, state);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    {
+        TupleTableSlot* pxSlot = NULL;
+        if (DstorePxJoinNext(&((DstorePxHashJoinState*)node)->px, &node->js, &pxSlot))
+            return pxSlot;
+    }
+#endif
     PlanState* outerNode = NULL;
     HashState* hashNode = NULL;
     List* joinqual = NIL;
@@ -661,7 +669,11 @@ HashJoinState* ExecInitHashJoin(HashJoin* node, EState* estate, int eflags)
     /*
      * create state structure
      */
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    hjstate = (HashJoinState*)newNode(sizeof(DstorePxHashJoinState), T_HashJoinState);
+#else
     hjstate = makeNode(HashJoinState);
+#endif
     hjstate->js.ps.plan = (Plan*)node;
     hjstate->js.ps.state = estate;
     hjstate->hj_streamBothSides = node->streamBothSides;
@@ -857,6 +869,9 @@ HashJoinState* ExecInitHashJoin(HashJoin* node, EState* estate, int eflags)
  */
 void ExecEndHashJoin(HashJoinState* node)
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    DstorePxJoinEnd(&((DstorePxHashJoinState*)node)->px);
+#endif
     /*
      * Free hash table
      */
@@ -1201,6 +1216,12 @@ static TupleTableSlot* ExecHashJoinGetSavedTuple(
 
 void ExecReScanHashJoin(HashJoinState* node)
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (((DstorePxHashJoinState*)node)->px.active) {
+        DstorePxJoinRewind(&((DstorePxHashJoinState*)node)->px, &node->js);
+        return;
+    }
+#endif
     /* Already reset, just rescan righttree and lefttree */
     if (node->js.ps.recursive_reset && node->js.ps.state->es_recursive_next_iteration) {
         if (node->js.ps.righttree->chgParam == NULL)

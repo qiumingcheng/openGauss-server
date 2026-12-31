@@ -61,6 +61,7 @@
 #include "gssignal/gs_signal.h"
 #include "pgxc/pgxc.h"
 #include "libcomm/libcomm.h"
+#include "libcomm/dstore_px_comm.h"
 #include "libcomm_common.h"
 #include "../lib_hcom4db/libhcom.h"
 
@@ -1305,6 +1306,12 @@ static void CommReceiverFlowerAcceptNewConn(const struct sock_id* tFdId, int ltk
         return;
     }
 
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (!PxCommAllowPeer(&ctrlClient)) {
+        mc_tcp_close(ctk);
+        return;
+    }
+#endif
     sockaddr_in* pSin = (sockaddr_in*)&ctrlClient;
     char* ipstr = inet_ntoa(pSin->sin_addr);
     LIBCOMM_ELOG(LOG, "(r|flow ctrl)\tDetect incoming connection, socket[%d] from [%s].", ctk, ipstr);
@@ -1766,6 +1773,12 @@ static int CommReceiverAcceptNewConnect(const struct sock_id *fdId, int selfid)
         return 0;
     }
 
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (!PxCommAllowPeer(&ctrlClient)) {
+        mc_tcp_close(clientSocket);
+        return 0;
+    }
+#endif
     sockaddr_in* pSin = (sockaddr_in*)&ctrlClient;
     char* ipstr = inet_ntoa(pSin->sin_addr);
     LIBCOMM_ELOG(

@@ -42,6 +42,7 @@
 #include "../libcomm_core/mc_poller.h"
 #include "../libcomm_utils/libcomm_thread.h"
 #include "../libcomm_common.h"
+#include "libcomm/dstore_px_comm.h"
 #include "libcomm_lqueue.h"
 #include "libcomm_queue.h"
 #include "libcomm_lock_free_queue.h"
@@ -335,6 +336,11 @@ void gs_r_close_logic_connection(struct c_mailbox* cmailbox, int close_reason, F
     // wake up the consumer who is waiting for the data at gs_wait_poll,
     gs_poll_signal(cmailbox->semaphore);
 
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (PxCommSlot() >= 0) {
+        PxCommStreamClosed(cmailbox->stream_key, cmailbox->idx, cmailbox->streamid, cmailbox->local_version);
+    }
+#endif
     // At last, reset mailbox and clean hash table
     gs_r_reset_cmailbox(cmailbox, close_reason);
 
@@ -578,7 +584,15 @@ void gs_receivers_flow_handle_ready_request(FCMSG_T* fcmsgr)
         connInfo.nodeName[cpylen] = '\0';
 
         time_callback_start = time(NULL);
-        bool wakeup_if = (*g_instance.comm_cxt.gs_wakeup_consumer)(fcmsgr->stream_key, connInfo);
+        bool wakeup_if;
+#ifdef OG_DSTORE_MULTIWRITE_V3
+        if (fcmsgr->type == CTRL_CONN_REQUEST && g_instance.comm_cxt.gs_wakeup_consumer == PxCommDispatch) {
+            wakeup_if = PxCommDispatchRequest(fcmsgr->stream_key, connInfo, fcmsgr->extra_info);
+        } else
+#endif
+        {
+            wakeup_if = (*g_instance.comm_cxt.gs_wakeup_consumer)(fcmsgr->stream_key, connInfo);
+        }
         time_callback_end = time(NULL);
 
         deal_time = ABS_SUB(time_callback_end, time_callback_start);

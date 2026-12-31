@@ -135,6 +135,9 @@ static PlannedStmt* _copyPlannedStmt(const PlannedStmt* from)
     COPY_SCALAR_FIELD(transientPlan);
     COPY_SCALAR_FIELD(dependsOnRole);
     COPY_SCALAR_FIELD(is_flt_frame);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    COPY_SCALAR_FIELD(dstorePxEligible);
+#endif
     COPY_NODE_FIELD(planTree);
     COPY_NODE_FIELD(rtable);
     COPY_NODE_FIELD(resultRelations);
@@ -5311,6 +5314,9 @@ static Query* _copyQuery(const Query* from)
     COPY_SCALAR_FIELD(hasRowSecurity);
     COPY_SCALAR_FIELD(hasSynonyms);
     COPY_SCALAR_FIELD(hasIgnore);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    COPY_SCALAR_FIELD(dstorePxEligible);
+#endif
     COPY_NODE_FIELD(cteList);
     COPY_NODE_FIELD(rtable);
     COPY_NODE_FIELD(jointree);

@@ -47,6 +47,9 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_cache.h"
+#endif
 #include "knl/knl_variable.h"
 
 #include <limits.h>
@@ -686,6 +689,10 @@ void DropCachedPlan(CachedPlanSource* plansource)
  */
 void ReleaseGenericPlan(CachedPlanSource* plansource)
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (plansource->dstorePxSource && plansource->gplan)
+        DstorePxCache::Forget(plansource->dstorePxSource, plansource->gplan->generation);
+#endif
     if (ENABLE_CACHEDPLAN_MGR) {
         ReleaseCustomPlan(plansource);
     }
@@ -1296,6 +1303,11 @@ bool CheckCachedPlan(CachedPlanSource* plansource, CachedPlan *plan)
         if (plan == plansource->gplan) {
             ReleaseGenericPlan(plansource);
         } else {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+            // A sibling candidate may still be valid for this plan source.
+            if (plan->is_candidate && plan->generation > 0)
+                DstorePxCache::Forget(plansource->dstorePxSource, plan->generation);
+#endif
             ReleaseCachedPlan(plan, false);
         }
     } else {
@@ -1603,6 +1615,14 @@ CachedPlan* BuildCachedPlan(CachedPlanSource* plansource, List* qlist, ParamList
 
     /* assign generation number to new plan */
     plan->generation = ++(plansource->generation);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    /* A shared source becomes read-only on publication. Assign its ID
+     * while still private, only for a potentially reusable candidate. */
+    if (!isBuildingCustomPlan && !plansource->is_oneshot && !plansource->dstorePxSource &&
+        !plansource->gpc.status.InShareTable() && list_length(plist) == 1 &&
+        IsA(linitial(plist), PlannedStmt) && ((PlannedStmt*)linitial(plist))->dstorePxEligible == 1)
+        plansource->dstorePxSource = DstorePxCache::NewSource();
+#endif
 
     MemoryContextSwitchTo(oldcxt);
 
@@ -3457,6 +3477,10 @@ void ResetPlanCache(void)
  */
     void DropCachedPlanInternal(CachedPlanSource* plansource)
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (plansource->dstorePxSource)
+        DstorePxCache::Forget(plansource->dstorePxSource);
+#endif
 #ifdef ENABLE_MOT
     /* MOT: clean any JIT context */
     if (plansource->mot_jit_context != NULL) {

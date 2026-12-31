@@ -13,6 +13,10 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_exec.h"
+#include "executor/dstore_px_join.h"
+#endif
 #include "../../../../integration/dstore/row_protocol.h"
 #include "executor/node/nodeAnnIndexscan.h"
 #include "access/datavec/diskann.h"
@@ -939,6 +943,115 @@ static void ExecFQSQueryinDn(ExplainState* es, const char* queryString)
     }
 }
 
+#ifdef OG_DSTORE_MULTIWRITE_V3
+/* Report the same eligibility, binding and cost decision as ExecAgg.
+ * Plain EXPLAIN never contacts a remote participant or acquires a read
+ * grant. A candidate can still fail runtime registration or admission. */
+static void ExplainDstorePx(ExplainState* es, QueryDesc* desc)
+{
+    PlannedStmt* stmt = desc->plannedstmt;
+    if (!stmt || stmt->commandType != CMD_SELECT || es->plan)
+        return;
+    if (stmt->dstorePxEligible == 2) {
+        const char* extVal = GetConfigOption("dstore_px_ext_mode", true, false);
+        if (extVal != NULL && strcmp(extVal, "on") == 0) {
+            DstorePxJoinExplain(es, desc);
+            return;
+        }
+    }
+    const DstorePxChoice choice = DstorePxChoose(stmt);
+    if (choice.mode == DSTORE_PX_OFF)
+        return;
+    if (!choice.requested) {
+        ExplainPropertyText("DStore PX", choice.reason, es);
+        return;
+    }
+    PlanState* node = desc->planstate;
+    if (node && IsA(node, LimitState))
+        node = outerPlanState(node);
+    if (node && IsA(node, SortState))
+        node = outerPlanState(node);
+    if (!node || !IsA(node, AggState))
+        return;
+    Relation rel = DstorePxScanRelation((AggState*)node);
+    if (!rel) {
+        ExplainPropertyText("DStore PX", "LOCAL (scan shape)", es);
+        return;
+    }
+    DstorePxPlan plan = {};
+    DstorePxResult admission = DstorePxBuildPlan(stmt, desc->params, rel, &plan);
+    if (admission != DstorePxResult::OK) {
+        const char* reason = "LOCAL (physical plan checks)";
+        if (admission == DstorePxResult::SOURCE)
+            reason = "LOCAL (source)";
+        else if (admission == DstorePxResult::CAPABILITY)
+            reason = "LOCAL (capability)";
+        else if (admission == DstorePxResult::EXPR)
+            reason = "LOCAL (expression)";
+        else if (admission == DstorePxResult::AGG)
+            reason = "LOCAL (aggregate)";
+        ExplainPropertyText("DStore PX", reason, es);
+        return;
+    }
+    ExplainPropertyText("DStore PX Candidate", choice.reason, es);
+    ExplainPropertyInteger("DStore PX Requested DOP Per Node", choice.requested, es);
+    if (es->costs && choice.pxCost > 0) {
+        ExplainPropertyFloat("DStore PX Local Cost", choice.localCost, 2, es);
+        ExplainPropertyFloat("DStore PX Estimated Cost", choice.pxCost, 2, es);
+    }
+    if (!choice.dop)
+        return;
+    ExplainPropertyText("F0", plan.groupAttr ? "QC Finalize GroupAggregate and project" :
+        "QC Finalize Aggregate and project", es);
+    ExplainPropertyText("E0", choice.mode == DSTORE_PX_SMP ?
+        "Merge local partial states" : "Gather partial states to QC", es);
+    ExplainPropertyText("F1", plan.countStar ? (plan.sumAttr ?
+        "DStore Range Scan -> Partial COUNT(*), SUM(int4)" : "DStore Range Scan -> Partial COUNT(*)") :
+        "DStore Range Scan -> Partial SUM(int4)", es);
+    if (plan.groupAttr)
+        ExplainPropertyInteger("F1 Group Attribute", plan.groupAttr, es);
+    if (plan.sumAttr)
+        ExplainPropertyInteger("F1 Sum Attribute", plan.sumAttr, es);
+    if (plan.opCount)
+        ExplainPropertyInteger("F1 Filter Instructions", plan.opCount, es);
+    if (es->analyze) {
+        const DstorePxAggState* state = (DstorePxAggState*)node;
+        const char* path = state->drained ? "Local (participant draining or unavailable)" : "No PX execution";
+        if (state->rows)
+            path = state->localOnly ? "Local SMP" : "Cross-instance";
+        ExplainPropertyText("DStore PX Execution", path, es);
+        if (state->rows) {
+            ExplainPropertyInteger("DStore PX Merged States", state->count, es);
+            ExplainPropertyLong("DStore PX Local Rows", state->localRows, es);
+            ExplainPropertyLong("DStore PX Remote Rows", state->remoteRows, es);
+            ExplainPropertyLong("DStore PX Read Generation", state->generation, es);
+            ExplainPropertyLong("DStore PX Data Batches", state->batches, es);
+            ExplainPropertyLong("DStore PX Data Bytes", state->dataBytes, es);
+            if (!state->localOnly) {
+                ExplainPropertyInteger("DStore PX Window Bytes", state->windowBytes, es);
+                ExplainPropertyInteger("DStore PX Frame Limit", state->frameBytes, es);
+            }
+            ExplainPropertyInteger("DStore PX Plan Bytes", state->planBytes, es);
+            ExplainPropertyText("DStore PX Template Hit", state->hit ? "yes" : "no", es);
+            if (state->shuffled) {
+                char eosBuf[48];
+                int rc = snprintf_s(eosBuf, sizeof(eosBuf), sizeof(eosBuf) - 1, "%u/%u",
+                    state->xchgEosDone, state->xchgEosTotal);
+                securec_check_ss(rc, "", "");
+                ExplainPropertyText("DStore PX Exchange", "Group (Hash-Redistribute)", es);
+                ExplainPropertyInteger("DStore PX Exchange Targets", state->xchgTargets, es);
+                ExplainPropertyLong("DStore PX Exchange Sent Batches", state->xchgSentBatches, es);
+                ExplainPropertyLong("DStore PX Exchange Sent Bytes", state->xchgSentBytes, es);
+                ExplainPropertyLong("DStore PX Exchange Recv Batches", state->xchgRecvBatches, es);
+                ExplainPropertyLong("DStore PX Exchange Recv Bytes", state->xchgRecvBytes, es);
+                ExplainPropertyLong("DStore PX Exchange Max Target Rows", state->xchgMaxTargetRows, es);
+                ExplainPropertyText("DStore PX Exchange EOS Matrix", eosBuf, es);
+            }
+        }
+    }
+}
+#endif
+
 /*
  * ExplainOnePlan -
  *		given a planned query, execute it if needed, and then print
@@ -1169,6 +1282,9 @@ void ExplainOnePlan(
 
     /* Create textual dump of plan tree */
     ExplainPrintPlan(es, queryDesc);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    ExplainDstorePx(es, queryDesc);
+#endif
 
     /* Print post-plan-tree explanation info, if there is any. */
     if (es->post_str != NULL) {

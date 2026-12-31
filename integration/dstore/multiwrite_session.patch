@@ -1,0 +1,224 @@
+--- a/dstore_row.inc
++++ b/dstore_row.inc
+@@ -3,5 +3,5 @@
+  * The SQL relation's relfilenode is a generation ID, not a data file.
+  */
+-#include "../../../../../integration/dstore/row_protocol.h"
++#include "row_protocol.h"
+ #include <sys/socket.h>
+ #include <sys/un.h>
+@@ -28,7 +28,7 @@
+  * A restart also discards every live SQL snapshot. */
+ static TransactionId latestRowCommit = InvalidTransactionId;
+-static THR_LOCAL RowState state = {-1, 0, false, false, false, 0, NULL, false, InvalidCommandId};
+-
+-static void resetRow()
++#include "multiwrite_session.inc"
++
++static void resetRow(RowState& state)
+ {
+     if (state.fd >= 0)
+@@ -43,5 +43,5 @@
+ }
+
+-static bool rowIO(void *ptr, Size n, bool output)
++static bool rowIO(RowState& state, void *ptr, Size n, bool output)
+ {
+     char *p = (char *)ptr;
+@@ -60,26 +60,34 @@
+ }
+
++static bool rowIO(void *ptr, Size n, bool output)
++{
++    RowState* state = findRowState();
++    return state && rowIO(*state, ptr, n, output);
++}
++
+ static void rowCheck(bool ok)
+ {
+     if (!ok) {
+-        state.failed = true;
++        if (RowState* state = findRowState())
++            state->failed = true;
+         ereport(ERROR, (errcode(ERRCODE_IO_ERROR), errmsg("lost DStore row transaction")));
+     }
+ }
+
+-static bool rowControl(RowOp op, int level = 0, uint64 xid = 0)
++static bool rowControl(RowState& state, RowOp op, int level = 0, uint64 xid = 0)
+ {
+     RowCommand q = {xid, op, 0, 0, 0, 0, (uint32)level};
+     RowReply r;
+-    return !state.failed && rowIO(&q, sizeof(q), true) && rowIO(&r, sizeof(r), false) &&
++    return !state.failed && rowIO(state, &q, sizeof(q), true) && rowIO(state, &r, sizeof(r), false) &&
+            r.code == 0 && r.bytes == 0;
+ }
+
+-static void rowFinish(XactEvent event, void *)
+-{
++static void rowFinish(XactEvent event, void *arg)
++{
++    RowState& state = *static_cast<RowState*>(arg);
+     if (event == XACT_EVENT_ABORT) {
+         if (state.fd >= 0)
+-            (void)rowControl(ABORT_TX);
+-        resetRow();
++            (void)rowControl(state, ABORT_TX);
++        resetRow(state);
+     } else if (event == XACT_EVENT_PRE_PREPARE && state.fd >= 0) {
+         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("DStore row transactions cannot be prepared")));
+@@ -91,24 +99,32 @@
+ void stageRows()
+ {
+-    if (!state.registered)
++    RowState* current = findRowState();
++    if (!current || !current->registered)
+         return;
++    RowState& state = *current;
+     rowCheck(!state.failed);
+-    if (state.fd < 0)
++    if (state.fd < 0) {
++        resetRow(state);
+         return;
++    }
+     if (!state.dirty) {
+-        rowCheck(rowControl(COMMIT_TX));
+-        resetRow();
++        rowCheck(rowControl(state, COMMIT_TX));
++        resetRow(state);
+         return;
+     }
+     ForceSyncCommit();
+-    rowCheck(rowControl(STAGE, 0, GetTopTransactionId()));
++    rowCheck(rowControl(state, STAGE, 0, GetTopTransactionId()));
+ }
+
+ void finishRows()
+ {
++    RowState* current = findRowState();
++    if (!current || !current->registered)
++        return;
++    RowState& state = *current;
+     if (state.fd >= 0) {
+         __atomic_store_n(&latestRowCommit, GetTopTransactionIdIfAny(), __ATOMIC_RELEASE);
+-        bool ok = rowControl(COMMIT_TX);
+-        resetRow();
++        bool ok = rowControl(state, COMMIT_TX);
++        resetRow(state);
+         if (!ok)
+             ereport(WARNING, (errmsg("DStore commit acknowledgment lost, recovery required on next access")));
+@@ -116,6 +132,7 @@
+ }
+
+-static void rowSubFinish(SubXactEvent event, SubTransactionId, SubTransactionId, void *)
+-{
++static void rowSubFinish(SubXactEvent event, SubTransactionId, SubTransactionId, void *arg)
++{
++    RowState& state = *static_cast<RowState*>(arg);
+     if (event == SUBXACT_EVENT_ABORT_SUB) {
+         state.fresh = false;
+@@ -126,5 +143,5 @@
+         return;
+     if (event == SUBXACT_EVENT_COMMIT_SUB || event == SUBXACT_EVENT_ABORT_SUB) {
+-        if (!rowControl(event == SUBXACT_EVENT_ABORT_SUB ? ROLLBACK_TO : RELEASE_SAVE, state.depth))
++        if (!rowControl(state, event == SUBXACT_EVENT_ABORT_SUB ? ROLLBACK_TO : RELEASE_SAVE, state.depth))
+             state.failed = true;
+         --state.depth;
+@@ -132,15 +149,11 @@
+ }
+
+-static void rowConnect()
+-{
++static RowState& rowConnect()
++{
++    RowState& state = useRowState();
+     rowCheck(!state.failed);
+     if (state.fd < 0) {
+-        if (ENABLE_THREAD_POOL || RecoveryInProgress() || IsolationIsSerializable())
++        if (RecoveryInProgress() || IsolationIsSerializable())
+             ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("unsupported DStore row session")));
+-        if (!state.registered) {
+-            RegisterXactCallback(rowFinish, NULL);
+-            RegisterSubXactCallback(rowSubFinish, NULL);
+-            state.registered = true;
+-        }
+         sockaddr_un addr = {};
+         addr.sun_family = AF_UNIX;
+@@ -166,5 +179,5 @@
+                 ereport(ERROR, (errcode(ERRCODE_OBJECT_IN_USE), errmsg("DStore commit is still in progress")));
+             }
+-            rowCheck(rowControl(TransactionIdDidCommit(prior) ? RECOVER_COMMIT : RECOVER_ABORT, 0, prior));
++            rowCheck(rowControl(state, TransactionIdDidCommit(prior) ? RECOVER_COMMIT : RECOVER_ABORT, 0, prior));
+         }
+         state.depth = 1;
+@@ -172,5 +185,5 @@
+     while (state.depth < GetCurrentTransactionNestLevel()) {
+         ++state.depth;
+-        rowCheck(rowControl(SAVE, state.depth));
++        rowCheck(rowControl(state, SAVE, state.depth));
+     }
+
+@@ -194,4 +207,5 @@
+         state.boundCid = cid;
+     }
++    return state;
+ }
+
+@@ -215,5 +229,8 @@
+ void rowFresh(bool fresh)
+ {
+-    state.fresh = fresh;
++    if (fresh)
++        useRowState().fresh = true;
++    else if (RowState* state = findRowState())
++        state->fresh = false;
+ }
+
+@@ -223,5 +240,5 @@
+         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                         errmsg("DStore row requires an inline tuple of at most %u bytes", MAX_ROW)));
+-    rowConnect();
++    RowState& state = rowConnect();
+     RowCommand q = {item ? rowGetTid(item) : 0, op, rel->rd_node.dbNode, rel->rd_node.relNode,
+                     GetCurrentCommandId(true), tuple ? tuple->t_len : 0, param};
+@@ -291,4 +308,5 @@
+ static TM_Result rowModify(Relation rel, RowOp op, ItemPointer item, HeapTuple tup, TM_FailureData *failure = NULL, bool noWait = false)
+ {
++    RowState& state = useRowState();
+     bool epq = item && rowGetTid(item) == state.epqTid;
+     HeapTupleData prior = {};
+@@ -341,4 +359,5 @@
+ static void rowRemember(HeapTuple t)
+ {
++    RowState& state = useRowState();
+     MemoryContext save = MemoryContextSwitchTo(u_sess->top_transaction_mem_cxt);
+     state.epqTid = rowGetTid(&t->t_self);
+--- a/dstore_index.inc
++++ b/dstore_index.inc
+@@ -15,5 +15,5 @@
+ static void indexCommand(Relation index, RowOp op, ItemPointer tid, int64 value, uint32 flags)
+ {
+-    rowConnect();
++    RowState& state = rowConnect();
+     if (state.fresh)
+         flags |= 0x80000000U;
+@@ -63,5 +63,5 @@
+     HeapTuple tup;
+     while ((tup = heap_getnext(scan, ForwardScanDirection)) != NULL) {
+-        state.dirty = true;
++        useRowState().dirty = true;
+         keyChange(index, heap, tup, INDEX_ADD);
+         result->heap_tuples++;
+@@ -124,5 +124,12 @@
+         if (scan->numberOfKeys) {
+             ScanKey k = scan->keyData;
++            // A strict comparison against a NULL bind cannot match a row.
++            // IS NULL and IS NOT NULL have distinct search flags.
++            if (k->sk_attno == 1 && k->sk_flags == SK_ISNULL && k->sk_func.fn_strict &&
++                k->sk_strategy >= BTLessStrategyNumber && k->sk_strategy <= BTGreaterStrategyNumber) {
++                data->started = true;
++                return false;
++            }
+             if (k->sk_attno != 1 || k->sk_flags || k->sk_strategy < 1 || k->sk_strategy > 5)
+                 ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("unsupported DStore index condition")));
+             Oid type = k->sk_subtype ? k->sk_subtype : index->rd_opcintype[0];

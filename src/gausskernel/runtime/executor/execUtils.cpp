@@ -2165,12 +2165,14 @@ List* ExecInsertIndexTuples(TupleTableSlot* slot, ItemPointer tupleid, EState* e
     heapRelation = resultRelInfo->ri_RelationDesc;
     containGPI = resultRelInfo->ri_ContainGPI;
 
+#ifndef OG_DSTORE_MULTIWRITE_V3
     /* DStore row tables (ROW_SPACE = 16238) maintain all B-tree indexes atomically
      * inside OgDstore::rowModify(), so btinsert_internal is a no-op; skip FormIndexDatum
      * and index_insert dispatch overhead on every INSERT/UPDATE. */
     if (heapRelation->rd_node.spcNode == 16238 && conflict == NULL && !containGPI && !RELATION_IS_PARTITIONED(heapRelation)) {
         return NIL;
     }
+#endif
 
     /*
      * We will use the EState's per-tuple context for evaluating predicates

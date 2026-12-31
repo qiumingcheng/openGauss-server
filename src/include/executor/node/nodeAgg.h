@@ -477,6 +477,7 @@ typedef struct AggHashEntryData {
 
 extern AggState* ExecInitAgg(Agg* node, EState* estate, int eflags);
 extern void ExecEndAgg(AggState* node);
+extern TupleTableSlot* ExecProjectAggregates(AggState* aggstate, bool requireSingle = false);
 extern void ExecReScanAgg(AggState* node);
 extern Datum GetAggInitVal(Datum textInitVal, Oid transtype);
 extern Size hash_agg_entry_size(int numAggs);

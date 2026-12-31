@@ -56,6 +56,7 @@
 #include "rewrite/rewriteManip.h"
 #include "storage/buf/bufmgr.h"
 #include "utils/lsyscache.h"
+#include "../../../../integration/dstore/row_protocol.h"
 #include "utils/selfuncs.h"
 #include "pgxc/pgxc.h"
 #ifdef ENABLE_HTAP
@@ -1373,8 +1374,10 @@ static void set_plain_rel_pathlist(PlannerInfo* root, RelOptInfo* rel, RangeTblE
                 break;
             }
             case REL_ROW_ORIENTED: {
+                Oid rel_spc = (rel->reltablespace != InvalidOid) ? rel->reltablespace
+                                                                 : u_sess->proc_cxt.MyDatabaseTableSpace;
                 add_path(root, rel, create_seqscan_path(root, rel, required_outer));
-                if (can_parallel || enable_parallel_seqscan) /* try add parallel path */
+                if ((can_parallel || enable_parallel_seqscan) && rel_spc != OgDstore::ROW_SPACE) /* try add parallel path */
                     add_path(root, rel, create_seqscan_path(root, rel, required_outer, u_sess->opt_cxt.query_dop));
 #ifdef ENABLE_HTAP
                 try_add_imcstorescan_path(root, rel, rte, u_sess->opt_cxt.query_dop, can_parallel);

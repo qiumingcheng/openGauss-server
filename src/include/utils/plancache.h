@@ -346,6 +346,9 @@ typedef struct PMGRAction{
  */
 typedef struct CachedPlanSource {
     int magic;                   /* should equal CACHEDPLANSOURCE_MAGIC */
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    uint32 dstorePxSource; /* non-reusable owner number, allocated only for generic PX plans */
+#endif
     Node* raw_parse_tree;        /* output of raw_parser() */
     const char* query_string;    /* source text of query */
     const char* commandTag;      /* command tag (a constant!), or NULL */

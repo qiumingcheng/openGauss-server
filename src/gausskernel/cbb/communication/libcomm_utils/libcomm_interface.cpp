@@ -42,6 +42,7 @@
 #include "../libcomm_core/mc_poller.h"
 #include "../libcomm_utils/libcomm_thread.h"
 #include "../libcomm_common.h"
+#include "libcomm/dstore_px_comm.h"
 #include "libcomm_lqueue.h"
 #include "libcomm_queue.h"
 #include "libcomm_lock_free_queue.h"
@@ -759,6 +760,11 @@ static int gs_internal_connect(libcommaddrinfo* libcomm_addrinfo)
     // and cmailbox will save as cmailbox->remote_version.
     fcmsgs.version = version;
     fcmsgs.stream_key = libcomm_addrinfo->streamKey;
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (fcmsgs.type == CTRL_CONN_REQUEST && PxCommSlot() >= 0) {
+        fcmsgs.extra_info = PxCommRequestInfo(fcmsgs.stream_key);
+    }
+#endif
     fcmsgs.query_id = IS_SPQ_COORDINATOR ? libcomm_addrinfo->streamKey.queryId : DEBUG_QUERY_ID;
     cpylen = comm_get_cpylen(libcomm_addrinfo->selfnodename, NAMEDATALEN);
     ss_rc = memset_s(fcmsgs.nodename, NAMEDATALEN, 0x0, NAMEDATALEN);
@@ -981,6 +987,11 @@ retry:
             gs_update_connection_state(addr, CONNSTATEFAIL, true, node_idx);
             return false;
         }
+#ifdef OG_DSTORE_MULTIWRITE_V3
+        if (PxCommSlot() >= 0) {
+            PxCommRecordConnection(type == CTRL_CHANNEL);
+        }
+#endif
         return true;
     } else {
         COMM_DEBUG_LOG("(s|connect)\tFailed checking connection state:port[%s:%d], node name[%s] error[%s].",
@@ -1736,11 +1747,11 @@ clean_return:
 // Consumer thread (at executor) use gs_wait_poll for waiting for data,
 // just like waiting data from network using system function poll()
 //
-int gs_wait_poll(gsocket* gs_sock_array,  // array of producers node index
+static int GsWaitPoll(gsocket* gs_sock_array,  // array of producers node index
     int nproducer,                        // number of producers
     int* producer,                        // producers number triggers poll
     int timeout,                          // time out in seconds, -1 for block mode
-    bool close_expected)                  // is logic connection closed by remote is an expected result
+    bool close_expected, uint32 sliceMs)
 {
     if ((gs_sock_array == NULL) || (producer == NULL) || (nproducer <= 0)) {
         LIBCOMM_ELOG(WARNING,
@@ -1802,7 +1813,20 @@ int gs_wait_poll(gsocket* gs_sock_array,  // array of producers node index
 
         time_record.wait_data_start = COMM_STAT_TIME();
         COMM_TIMER_LOG("(r|wait poll)\tWait poll start.");
-        pool_re = gs_poll(time_out);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+        if (sliceMs > 0) {
+            pool_re = t_thrd.comm_cxt.libcomm_semaphore->timed_wait_impl(0, sliceMs);
+            if (pool_re == ETIMEDOUT) {
+                /* Return through normal semaphore cleanup. The PX caller
+                 * owns the absolute deadline and decides whether to retry. */
+                ret = 0;
+                goto return_result;
+            }
+        } else
+#endif
+        {
+            pool_re = gs_poll(time_out);
+        }
         COMM_TIMER_LOG("(r|wait poll)\tWait poll end.");
         time_record.wait_data_end = COMM_STAT_TIME();
 
@@ -1850,5 +1874,17 @@ return_result:
     t_thrd.comm_cxt.g_consumer_process_duration = COMM_STAT_TIME();
 
     return ret;
-}  // gs_wait_poll
+}
+
+int gs_wait_poll(gsocket* sockets, int count, int* ready, int timeout, bool closeExpected)
+{
+    return GsWaitPoll(sockets, count, ready, timeout, closeExpected, 0);
+}
+
+#ifdef OG_DSTORE_MULTIWRITE_V3
+int PxCommWaitPoll(gsocket* sockets, int count, int* ready, uint32 millis, bool closeExpected)
+{
+    return GsWaitPoll(sockets, count, ready, 1, closeExpected, millis);
+}
+#endif
 

@@ -161,7 +161,11 @@ static bool DoesMultiXactIdConflict(MultiXactId multi, LockTupleMode lockmode);
  *		initscan - scan code common to heap_beginscan and heap_rescan
  * ----------------
  */
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "../../../../../integration/dstore/multiwrite_adapter.inc"
+#else
 #include "dstore_row.inc"
+#endif
 
 static inline void InitScanBlocks(HeapScanDesc scan, RangeScanInRedis rangeScanInRedis)
 {
@@ -2002,7 +2006,12 @@ TableScanDesc heap_beginscan_internal(Relation relation, Snapshot snapshot, int 
         if (parallel_scan || (flags & (SO_TYPE_BITMAPSCAN | SO_TYPE_SAMPLESCAN)))
             ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("unsupported DStore row scan mode")));
         scan = (HeapScanDesc)palloc0(sizeof(HeapScanDescData) + sizeof(OgDstore::RowScan));
+#ifdef OG_DSTORE_MULTIWRITE_V3
+        OgDstore::rowScan((TableScanDesc)scan)->memory =
+            AllocSetContextCreate(CurrentMemoryContext, "DStore rows", ALLOCSET_DEFAULT_SIZES);
+#else
         OgDstore::rowScan((TableScanDesc)scan)->cxt = CurrentMemoryContext;
+#endif
     } else {
         if (relation->rd_id >= FirstNormalObjectId)
             OgDstore::noteLocalRead();
@@ -6552,13 +6561,23 @@ TM_Result heap_lock_tuple(Relation relation, HeapTuple tuple, Buffer* buffer,
     if (OgDstore::rowTable(relation)) {
         *buffer = InvalidBuffer;
         tuple->t_data = NULL;
+#ifdef OG_DSTORE_MULTIWRITE_V3
+        /* The V3 lock reply only carries a TID. The tuple follows in a separate FETCH. */
+        TM_Result status = OgDstore::rowModify(relation, OgDstore::LOCK_ROW, &tuple->t_self, NULL,
+                                               tmfd, waitPolicy != LockWaitBlock);
+#else
         TM_Result status = OgDstore::rowModify(relation, OgDstore::LOCK_ROW, &tuple->t_self, tuple,
                                                  tmfd, waitPolicy != LockWaitBlock);
+#endif
         if (status != TM_Ok)
             return status;
         if (tuple->t_data == NULL && !OgDstore::rowFetch(relation, tuple))
             return TM_Deleted;
+#ifdef OG_DSTORE_MULTIWRITE_V3
+        if (OgDstore::rowIsFresh())
+#else
         if (OgDstore::state.fresh)
+#endif
             OgDstore::rowRemember(tuple);
         return TM_Ok;
     }
@@ -10569,7 +10588,15 @@ void heap_init_parallel_seqscan(TableScanDesc sscan, int32 dop, ScanDirection di
 {
     HeapScanDesc scan = (HeapScanDesc) sscan;
 
-    if (!scan || scan->rs_base.rs_nblocks == 0) {
+    if (!scan) {
+        return;
+    }
+
+    if (dop > 1 && scan->rs_base.rs_rd && OgDstore::rowTable(scan->rs_base.rs_rd)) {
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("unsupported DStore row scan mode")));
+    }
+
+    if (scan->rs_base.rs_nblocks == 0) {
         return;
     }
 

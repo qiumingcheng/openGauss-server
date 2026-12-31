@@ -70,7 +70,11 @@ typedef struct f_smgr {
     void (*smgr_move_buckets)(const RelFileNodeBackend &dest, const RelFileNodeBackend &src, List *bList);
 } f_smgr;
 #endif
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include <multiwrite/src/gausskernel/storage/smgr/dstore.inc>
+#else
 #include "dstore.inc"
+#endif
 
 static const f_smgr smgrsw[] = {
     /* magnetic disk */

@@ -149,34 +149,7 @@ int binary_semaphore::timed_wait(int timeout) {
         return 0;
     }
 
-    LIBCOMM_PTHREAD_MUTEX_LOCK(&mutex);
-    if (b_flag) {
-        atomic_set(&b_flag, 0);
-        LIBCOMM_PTHREAD_MUTEX_UNLOCK(&mutex);
-        ret = 0;
-        return ret;
-    }
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += timeout;
-    ts.tv_nsec = 0;
-    atomic_add(&waiting_count, 1);
-
-    ret = pthread_cond_timedwait(&cond, &mutex, &ts);
-
-    atomic_sub(&waiting_count, 1);
-    if (b_flag) {
-        /* reset b_flag is no one is waitting */
-        if (waiting_count == 0)
-            atomic_set(&b_flag, 0);
-        ret = 0;
-    }
-
-    if (b_destroy)
-        ret = -1;
-    LIBCOMM_PTHREAD_MUTEX_UNLOCK(&mutex);
-
-    return ret;
+    return timed_wait_impl(timeout, 0);
 }
 
 int hash_entry::_init() {

@@ -148,6 +148,9 @@
 #include "utils/memprot.h"
 #include "utils/sortsupport_gs.h"
 #include "workload/workload.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_exec.h"
+#endif
 
 static TupleTableSlot* ExecAgg(PlanState* state);
 static void initialize_aggregates(
@@ -163,7 +166,6 @@ static void finalize_aggregate(AggState* aggstate, AggStatePerAgg peraggstate, A
     Datum* resultVal, bool* resultIsNull);
 static void prepare_projection_slot(AggState* aggstate, TupleTableSlot* slot, int currentSet);
 static void finalize_aggregates(AggState* aggstate, AggStatePerAgg peragg, AggStatePerGroup pergroup, int currentSet);
-static TupleTableSlot* project_aggregates(AggState* aggstate);
 
 static Bitmapset* find_unaggregated_cols(AggState* aggstate);
 static bool find_unaggregated_cols_walker(Node* node, Bitmapset** colnos);
@@ -1284,11 +1286,10 @@ static void finalize_aggregates(AggState* aggstate, AggStatePerAgg peragg, AggSt
 }
 
 /*
- * Project the result of a group (whose aggs have already been calculated by
- * finalize_aggregates). Returns the result slot, or NULL if no row is
- * projected (suppressed by qual or by an empty SRF).
+ * Project a finalized group. HAVING may suppress the group. Callers without
+ * SRF continuation support require a single result after HAVING passes.
  */
-static TupleTableSlot* project_aggregates(AggState* aggstate)
+TupleTableSlot* ExecProjectAggregates(AggState* aggstate, bool requireSingle)
 {
     ExprContext* econtext = aggstate->ss.ps.ps_ExprContext;
 
@@ -1304,6 +1305,8 @@ static TupleTableSlot* project_aggregates(AggState* aggstate)
         TupleTableSlot* result = NULL;
 
         result = ExecProject(aggstate->ss.ps.ps_ProjInfo, &isDone);
+        if (requireSingle && (isDone != ExprSingleResult || result == NULL))
+            ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("expected one result per aggregate group")));
 
         if (isDone != ExprEndResult) {
             aggstate->ss.ps.ps_vec_TupFromTlist = (isDone == ExprMultipleResult);
@@ -1689,6 +1692,10 @@ static TupleTableSlot* ExecAgg(PlanState* state)
 {
     AggState* node = castNode(AggState, state);
     TupleTableSlot* slot = NULL;
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (DstorePxNext((DstorePxAggState*)node, &slot))
+        return slot;
+#endif
     /*
      * just for cooperation analysis. do nothing if is_dummy is true.
      * is_dummy is true that means Agg node is deparsed to remote sql in ForeignScan node.
@@ -2031,7 +2038,7 @@ static TupleTableSlot* agg_retrieve_direct(AggState* aggstate)
          * If there's no row to project right now, we must continue rather
          * than returning a null since there might be more groups.
          */
-        result = project_aggregates(aggstate);
+        result = ExecProjectAggregates(aggstate);
         if (result != NULL)
             return result;
     }
@@ -2181,7 +2188,7 @@ static TupleTableSlot *agg_sort_group_retrieve_direct(AggState *aggstate)
          * If there's no row to project right now, we must continue rather
          * than returning a null since there might be more groups.
          */
-        result = project_aggregates(aggstate);
+        result = ExecProjectAggregates(aggstate);
         if (result != NULL)
             return result;
     }
@@ -2352,7 +2359,7 @@ static TupleTableSlot* agg_retrieve_hash_table(AggState* aggstate)
          * Check the qual (HAVING clause); if the group does not match, ignore
          * it and loop back to try to process another group.
          */
-        result = project_aggregates(aggstate);
+        result = ExecProjectAggregates(aggstate);
         if (result != NULL) {
             return result;
         }
@@ -2392,7 +2399,11 @@ AggState* ExecInitAgg(Agg* node, EState* estate, int eflags)
     /*
      * create state structure
      */
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    aggstate = (AggState*)newNode(sizeof(DstorePxAggState), T_AggState);
+#else
     aggstate = makeNode(AggState);
+#endif
     aggstate->ss.ps.plan = (Plan*)node;
     aggstate->ss.ps.state = estate;
 
@@ -2811,6 +2822,16 @@ void ExecEndAgg(AggState* node)
 
 void ExecReScanAgg(AggState* node)
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    DstorePxAggState* px = (DstorePxAggState*)node;
+    if (px->rows) {
+        if (!px->Rewind())
+            ereport(ERROR, (errmsg("DStore PX aggregate cannot change parameters on rescan")));
+        ereport(DEBUG1, (errmsg("DStore %s rewind exec=%lu G=%lu groups=%u",
+            px->localOnly ? "SMP" : "PX", px->execution, px->generation, px->count)));
+        return;
+    }
+#endif
     ExprContext* econtext = node->ss.ps.ps_ExprContext;
     PlanState* outerPlan = outerPlanState(node);
     AggWriteFileControl* TempFilePara = (AggWriteFileControl*)node->aggTempFileControl;

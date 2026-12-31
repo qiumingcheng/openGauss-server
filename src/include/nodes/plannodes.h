@@ -84,6 +84,10 @@ typedef struct PlannedStmt {
 
     bool is_flt_frame; /* Indicates whether it is a flattened expr frame */
 
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    uint8 dstorePxEligible; /* query-origin checks, not runtime admission */
+#endif
+
     Plan* planTree; /* tree of Plan nodes */
 
     List* rtable; /* list of RangeTblEntry nodes */

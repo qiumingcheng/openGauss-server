@@ -42,7 +42,7 @@ ifneq "$(MAKECMDGOALS)" "clean"
     endif
   endif
 endif
-OBJS = libcomm.o libcomm_common.o
+OBJS = libcomm.o libcomm_common.o dstore_px_comm.o
 
 include $(top_srcdir)/src/gausskernel/common.mk
 

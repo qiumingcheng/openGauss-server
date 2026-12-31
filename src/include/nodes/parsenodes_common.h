@@ -2156,6 +2156,10 @@ typedef struct Query {
     bool hasSynonyms;     /* has synonym mapping in rtable */
     bool hasIgnore;       /* has keyword ignore in query string */
 
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    uint8 dstorePxEligible; /* original and rewritten Query both passed */
+#endif
+
     List* cteList; /* WITH list (of CommonTableExpr's) */
 
     List* rtable;       /* list of range table entries */

@@ -97,6 +97,7 @@
 #include "executor/exec/execdebug.h"
 #include "executor/exec/execStream.h"
 #include "executor/node/nodeMergejoin.h"
+#include "executor/dstore_px_join.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "executor/node/nodeHashjoin.h"
@@ -553,6 +554,13 @@ static void ExecMergeTupleDump(MergeJoinState* merge_state)
 static TupleTableSlot* ExecMergeJoin(PlanState* state)
 {
     MergeJoinState* node = castNode(MergeJoinState, state);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    {
+        TupleTableSlot* pxSlot = NULL;
+        if (DstorePxJoinNext(&((DstorePxMergeJoinState*)node)->px, &node->js, &pxSlot))
+            return pxSlot;
+    }
+#endif
     bool qual_result = false;
     int compare_result;
     TupleTableSlot* inner_tuple_slot = NULL;
@@ -1403,7 +1411,11 @@ MergeJoinState* ExecInitMergeJoin(MergeJoin* node, EState* estate, int eflags)
     /*
      * create state structure
      */
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    MergeJoinState* merge_state = (MergeJoinState*)newNode(sizeof(DstorePxMergeJoinState), T_MergeJoinState);
+#else
     MergeJoinState* merge_state = makeNode(MergeJoinState);
+#endif
     merge_state->js.ps.plan = (Plan*)node;
     merge_state->js.ps.state = estate;
     merge_state->js.ps.ExecProcNode = ExecMergeJoin;
@@ -1572,6 +1584,9 @@ MergeJoinState* ExecInitMergeJoin(MergeJoin* node, EState* estate, int eflags)
  */
 void ExecEndMergeJoin(MergeJoinState* node)
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    DstorePxJoinEnd(&((DstorePxMergeJoinState*)node)->px);
+#endif
     MJ1_printf("ExecEndMergeJoin: %s\n", "ending node processing");
     /*
      * Free the exprcontext
@@ -1596,6 +1611,12 @@ void ExecEndMergeJoin(MergeJoinState* node)
 
 void ExecReScanMergeJoin(MergeJoinState* node)
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (((DstorePxMergeJoinState*)node)->px.active) {
+        DstorePxJoinRewind(&((DstorePxMergeJoinState*)node)->px, &node->js);
+        return;
+    }
+#endif
     (void)ExecClearTuple(node->mj_MarkedTupleSlot);
 
     node->mj_JoinState = EXEC_MJ_INITIALIZE_OUTER;

@@ -14,6 +14,10 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_plan.h"
+#include "executor/dstore_px_join.h"
+#endif
 #include "access/og_lake.h"
 #include "access/lake_view.h"
 #include "knl/knl_variable.h"
@@ -112,6 +116,11 @@ THR_LOCAL spq_planner_hook_type spq_planner_hook = NULL;
 #endif
 /* Hook for plugins to get control in planner() */
 THR_LOCAL planner_hook_type planner_hook = NULL;
+#ifdef OG_DSTORE_MULTIWRITE_V3
+/* Built-in tracing calls standard_planner directly only if no predecessor
+ * is registered. Reject other hooks and arbitrary chains behind tracing. */
+extern PlannedStmt* instr_trace_planner(Query*, int, ParamListInfo);
+#endif
 
 #ifndef MIN
 #define MIN(A, B) ((B) < (A) ? (B) : (A))
@@ -415,6 +424,17 @@ static Node* preprocess_const_params_worker(PlannerInfo* root, Node* expr, int k
 PlannedStmt* planner(Query* parse, int cursorOptions, ParamListInfo boundParams)
 {
     LakeCheckQueryPermissions(parse); /* Original ACL, or trusted SPI scope, before any planner hook. */
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    /* standard_planner may mutate the Query. Cache the decision, never
+     * session privileges, parameter values or a storage read view. */
+    const bool standardPath = !planner_hook ||
+        (planner_hook == instr_trace_planner && !t_thrd.statement_cxt.instr_trace_prev_planner_hook);
+    const bool pxCommonOk = standardPath && !u_sess->hook_cxt.pluginPlannerHook &&
+        !t_thrd.streaming_cxt.streaming_planner_hook && !ndp_pushdown_hook;
+    const uint8 pxEligible = (parse->dstorePxEligible == 1 && pxCommonOk &&
+        DstorePxCheckQuery(parse) == DstorePxResult::OK) ? 1 :
+        ((parse->dstorePxEligible == 2 && pxCommonOk && DstorePxJoinCheckQuery(parse)) ? 2 : 0);
+#endif
     PlannedStmt* result = NULL;
     instr_time starttime;
     double totaltime = 0;
@@ -450,6 +470,9 @@ PlannedStmt* planner(Query* parse, int cursorOptions, ParamListInfo boundParams)
 
     totaltime += elapsed_time(&starttime);
     result->plannertime = totaltime;
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    result->dstorePxEligible = pxEligible;
+#endif
     if (u_sess->attr.attr_common.max_datanode_for_plan > 0 && IS_PGXC_COORDINATOR && !IsConnFromCoord()) {
         GetRemoteQuery(result, NULL);
     }

@@ -20,6 +20,9 @@
  */
 #include "postgres.h"
 #include "knl/knl_variable.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_cache.h"
+#endif
 #include "catalog/pg_user_status.h"
 
 #include <dlfcn.h>
@@ -5460,6 +5463,9 @@ void exec_bind_message(BindMessage* pqBindMessage, PreparedStatement *pstmt, Cac
      * above GetCachedPlan call and here.
      */
     PortalDefineQuery(portal, saved_stmt_name, query_string, psrc->commandTag, cplan->stmt_list, cplan);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    DstorePxCache::Attach(portal, psrc);
+#endif
 
     portal->nextval_default_expr_type = psrc->nextval_default_expr_type;
 

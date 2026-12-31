@@ -239,6 +239,10 @@ typedef struct PortalData {
     bool atStart;
     bool atEnd;
     bool posOverflow;
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    uint8 dstorePxKind; /* classification of the original, portal-owned plan */
+    uint32 dstorePxSource;
+#endif
     long portalPos;
     long commitPortalPos;
     bool hasStreamForPlpgsql; /* true if plpgsql's portal has stream may cause hang in for-loop */

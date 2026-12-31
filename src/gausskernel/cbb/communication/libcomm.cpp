@@ -60,6 +60,7 @@
 #include "gssignal/gs_signal.h"
 #include "pgxc/pgxc.h"
 #include "libcomm_common.h"
+#include "libcomm/dstore_px_comm.h"
 
 #ifdef ENABLE_UT
 #define static
@@ -2671,6 +2672,20 @@ void gs_log_comm_status()
     LIBCOMM_ELOG(LOG, "[LOG STATUS]Comm Layer Status: Do nothing now, please ignore it.");
 }
 
+/* Called under the mailbox lock. pg_cancel_backend signals SQL first,
+ * then sweeps the ordinary streams. PX needs to finish FAILURE/CANCEL/
+ * CLOSED before retiring its own mailboxes. PxCommClose owns both lanes
+ * on ERROR and BackendExit owns the registered handles on FATAL. */
+static inline bool gs_sweep_stream(const TcpStreamKey& key)
+{
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (PxCommOwnsStream(key)) {
+        return false;
+    }
+#endif
+    return key.planNodeId != 0;
+}
+
 int gs_close_all_stream_by_debug_id(uint64 query_id)
 {
     int idx, sid;
@@ -2693,7 +2708,7 @@ int gs_close_all_stream_by_debug_id(uint64 query_id)
             if (cmailbox->query_id == query_id && cmailbox->stream_key.planNodeId != 0) {
                 LIBCOMM_PTHREAD_MUTEX_LOCK(&cmailbox->sinfo_lock);
 
-                if (cmailbox->query_id == query_id && cmailbox->stream_key.planNodeId != 0 &&
+                if (cmailbox->query_id == query_id && gs_sweep_stream(cmailbox->stream_key) &&
                     cmailbox->state != MAIL_CLOSED) {
                     cmailbox_count++;
                     gs_r_close_logic_connection(cmailbox, ECOMMTCPAPPCLOSE, &fcmsgs);
@@ -2709,7 +2724,7 @@ int gs_close_all_stream_by_debug_id(uint64 query_id)
             if (pmailbox->query_id == query_id && pmailbox->stream_key.planNodeId != 0) {
                 LIBCOMM_PTHREAD_MUTEX_LOCK(&pmailbox->sinfo_lock);
 
-                if (pmailbox->query_id == query_id && pmailbox->stream_key.planNodeId != 0 &&
+                if (pmailbox->query_id == query_id && gs_sweep_stream(pmailbox->stream_key) &&
                     pmailbox->state != MAIL_CLOSED) {
                     pmailbox_count++;
                     gs_s_close_logic_connection(pmailbox, ECOMMTCPAPPCLOSE, &fcmsgs);

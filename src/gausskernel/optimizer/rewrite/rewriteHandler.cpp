@@ -13,6 +13,10 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_plan.h"
+#include "executor/dstore_px_join.h"
+#endif
 #include "access/og_lake.h"
 #include "access/lake_view.h"
 #include "knl/knl_variable.h"
@@ -5287,6 +5291,14 @@ List* QueryRewrite(Query* parsetree)
      *
      * Apply all non-SELECT rules possibly getting 0 or many queries
      */
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    /* Inspect before expansion or folding. Never recover authorization
+     * from the resulting plan shape alone. */
+    const bool pxOriginal = parsetree->hasAggs && parsetree->querySource == QSRC_ORIGINAL &&
+        DstorePxCheckQuery(parsetree) == DstorePxResult::OK;
+    const bool pxJoinOriginal = !pxOriginal && parsetree->querySource == QSRC_ORIGINAL &&
+        DstorePxJoinCheckQuery(parsetree);
+#endif
     querylist = RewriteQuery(parsetree, NIL);
 
     /*
@@ -5356,6 +5368,20 @@ List* QueryRewrite(Query* parsetree)
         }
     }
 
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    foreach (l, results) {
+        Query* rewritten = (Query*)lfirst(l);
+        if (pxOriginal && list_length(results) == 1 &&
+            rewritten->querySource == QSRC_ORIGINAL && DstorePxCheckQuery(rewritten) == DstorePxResult::OK) {
+            rewritten->dstorePxEligible = 1;
+        } else if (pxJoinOriginal && list_length(results) == 1 &&
+            rewritten->querySource == QSRC_ORIGINAL && DstorePxJoinCheckQuery(rewritten)) {
+            rewritten->dstorePxEligible = 2;
+        } else {
+            rewritten->dstorePxEligible = 0;
+        }
+    }
+#endif
     return results;
 }
 

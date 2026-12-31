@@ -17,6 +17,9 @@
  * --------------------------------------------------------------------
  */
 #include "postgres.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_plan.h"
+#endif
 #include "knl/knl_variable.h"
 
 #include <float.h>
@@ -303,6 +306,37 @@ static const struct config_enum_entry codegen_strategy_option[] = {
     {"pure", CODEGEN_PURE, false},
     {NULL, 0, false}
 };
+
+#ifdef OG_DSTORE_MULTIWRITE_V3
+/* Keep values in the session's GUC lifetime context. Thread-local pointers
+ * cannot follow a session migrating between thread-pool workers. */
+static const struct config_enum_entry dstore_px_modes[] = {
+    {"off", DSTORE_PX_OFF, false},
+    {"auto", DSTORE_PX_AUTO, false},
+    {"force", DSTORE_PX_FORCE, false},
+    {"smp", DSTORE_PX_SMP, false},
+    {NULL, 0, false}
+};
+
+static const struct config_enum_entry dstore_px_ext_modes[] = {
+    {"off", 0, false},
+    {"on", 1, false},
+    {NULL, 0, false}
+};
+
+static const struct config_enum_entry dstore_px_join_policies[] = {
+    {"auto", 0, false},
+    {"repartition", 1, false},
+    {"broadcast", 2, false},
+    {NULL, 0, false}
+};
+
+/* Each GUC supplies its own minimum and maximum. */
+static bool check_dstore_px_power_of_two(int* value, void**, GucSource)
+{
+    return *value > 0 && (*value & (*value - 1)) == 0;
+}
+#endif
 
 static const struct config_enum_entry plan_cache_mode_options[] = {
     {"auto", PLAN_CACHE_MODE_AUTO, false},
@@ -2744,6 +2778,50 @@ static void InitSqlConfigureNamesInt()
             NULL,
             NULL,
             NULL},
+#ifdef OG_DSTORE_MULTIWRITE_V3
+        {{"dstore_px_dop",
+            PGC_USERSET,
+            NODE_ALL,
+            QUERY_TUNING,
+            gettext_noop("Sets the requested DStore PX lanes per participant."),
+            gettext_noop("Allowed values are 1, 2, 4 and 8.")},
+            (int*)MemoryContextAllocZero(SESS_GET_MEM_CXT_GROUP(MEMORY_CONTEXT_CBB), sizeof(int)),
+            1, 1, 8, check_dstore_px_power_of_two, NULL, NULL},
+        {{"dstore_px_window_kb",
+            PGC_USERSET,
+            NODE_ALL,
+            QUERY_TUNING,
+            gettext_noop("Sets the DStore PX receive window in KiB."),
+            gettext_noop("Allowed values are 64, 128, 256, 512 and 1024 KiB."),
+            GUC_UNIT_KB},
+            (int*)MemoryContextAllocZero(SESS_GET_MEM_CXT_GROUP(MEMORY_CONTEXT_CBB), sizeof(int)),
+            256, 64, 1024, check_dstore_px_power_of_two, NULL, NULL},
+        {{"dstore_px_frame_kb",
+            PGC_USERSET,
+            NODE_ALL,
+            QUERY_TUNING,
+            gettext_noop("Sets the maximum DStore PX data frame size in KiB."),
+            gettext_noop("Allowed values are 4, 8, 16, 32 and 64 KiB."),
+            GUC_UNIT_KB},
+            (int*)MemoryContextAllocZero(SESS_GET_MEM_CXT_GROUP(MEMORY_CONTEXT_CBB), sizeof(int)),
+            64, 4, 64, check_dstore_px_power_of_two, NULL, NULL},
+        {{"dstore_px_broadcast_max_rows",
+            PGC_USERSET,
+            NODE_ALL,
+            QUERY_TUNING,
+            gettext_noop("Sets the maximum build rows for DStore PX broadcast inner join."),
+            NULL},
+            (int*)MemoryContextAllocZero(SESS_GET_MEM_CXT_GROUP(MEMORY_CONTEXT_CBB), sizeof(int)),
+            4096, 0, 1048576, NULL, NULL, NULL},
+        {{"dstore_px_shuffle_min_groups",
+            PGC_USERSET,
+            NODE_ALL,
+            QUERY_TUNING,
+            gettext_noop("Sets the minimum estimated groups to activate DStore PX hash-shuffle aggregation."),
+            gettext_noop("Zero activates hash-shuffle for all eligible grouped queries when dstore_px_ext_mode=on.")},
+            (int*)MemoryContextAllocZero(SESS_GET_MEM_CXT_GROUP(MEMORY_CONTEXT_CBB), sizeof(int)),
+            0, 0, 1048576, NULL, NULL, NULL},
+#endif
         {{"query_dop",
             PGC_USERSET,
             NODE_ALL,
@@ -3178,6 +3256,16 @@ static void InitSqlConfigureNamesInt()
 static void InitSqlConfigureNamesReal()
 {
     struct config_real localConfigureNamesReal[] = {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+        {{"dstore_px_setup_cost",
+            PGC_SUSET,
+            NODE_ALL,
+            QUERY_TUNING_COST,
+            gettext_noop("Calibrated DStore PX coordination cost in planner cost units."),
+            gettext_noop("Zero means uncalibrated. Auto mode then keeps the local plan.")},
+            (double*)MemoryContextAllocZero(SESS_GET_MEM_CXT_GROUP(MEMORY_CONTEXT_CBB), sizeof(double)),
+            0.0, 0.0, DBL_MAX, NULL, NULL, NULL},
+#endif
         {{"seq_page_cost",
             PGC_USERSET,
             NODE_ALL,
@@ -3851,6 +3939,32 @@ static void InitSqlConfigureNamesEnum()
             NULL,
             NULL,
             NULL},
+#ifdef OG_DSTORE_MULTIWRITE_V3
+        {{"dstore_px_mode",
+            PGC_USERSET,
+            NODE_ALL,
+            QUERY_TUNING_METHOD,
+            gettext_noop("Controls DStore V3 cross-instance aggregate execution."),
+            gettext_noop("Force bypasses the cost comparison only. All safety checks still apply.")},
+            (int*)MemoryContextAllocZero(SESS_GET_MEM_CXT_GROUP(MEMORY_CONTEXT_CBB), sizeof(int)),
+            DSTORE_PX_OFF, dstore_px_modes, NULL, NULL, NULL},
+        {{"dstore_px_ext_mode",
+            PGC_USERSET,
+            NODE_ALL,
+            QUERY_TUNING_METHOD,
+            gettext_noop("Controls opt-in DStore PX extended redistribution and join execution."),
+            gettext_noop("Default off preserves frozen v1 behavior.")},
+            (int*)MemoryContextAllocZero(SESS_GET_MEM_CXT_GROUP(MEMORY_CONTEXT_CBB), sizeof(int)),
+            0, dstore_px_ext_modes, NULL, NULL, NULL},
+        {{"dstore_px_join_policy",
+            PGC_USERSET,
+            NODE_ALL,
+            QUERY_TUNING_METHOD,
+            gettext_noop("Selects distribution policy for DStore PX inner joins."),
+            gettext_noop("Allowed values are auto, repartition and broadcast.")},
+            (int*)MemoryContextAllocZero(SESS_GET_MEM_CXT_GROUP(MEMORY_CONTEXT_CBB), sizeof(int)),
+            0, dstore_px_join_policies, NULL, NULL, NULL},
+#endif
         {{"plan_cache_mode",
             PGC_USERSET,
             NODE_ALL,

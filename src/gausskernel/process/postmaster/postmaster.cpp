@@ -217,6 +217,7 @@
 #include "gs_thread.h"
 #include "gssignal/gs_signal.h"
 #include "libcomm/libcomm.h"
+#include "libcomm/dstore_px_comm.h"
 #include "libpq/pqformat.h"
 #include "postmaster/startup.h"
 #include "storage/spin.h"
@@ -3153,6 +3154,14 @@ int PostmasterMain(int argc, char* argv[])
         g_instance.imcstore_cxt.loadedSPQPlugin = true;
 #endif
     }
+#if defined(OG_DSTORE_MULTIWRITE_V3) && !defined(ENABLE_MULTIPLE_NODES)
+    else if (!dummyStandbyMode && !isRestoreMode && !ENABLE_DSS && PxCommConfigure()) {
+        /* Only the explicitly configured standalone DStore development pair. */
+        if (init_stream_comm() != STATUS_OK) {
+            ereport(FATAL, (errmsg("could not initialize DStore PX libcomm")));
+        }
+    }
+#endif
     if (g_instance.attr.attr_security.enable_tde) {
         /* init cloud KMS message instance */
         TDE::CKMSMessage::get_instance().init();
@@ -4396,6 +4405,12 @@ static int ServerLoop(void)
         }
 #endif
 
+#if defined(OG_DSTORE_MULTIWRITE_V3) && !defined(ENABLE_MULTIPLE_NODES)
+        if (pmState == PM_RUN && g_instance.status == NoShutdown && g_instance.demotion == NoDemote &&
+            PxCommSlot() >= 0) {
+            PxCommStartWorker();
+        }
+#endif
         if (threadPoolActivated && (pmState == PM_RUN || pmState == PM_HOT_STANDBY))
             g_threadPoolControler->AddWorkerIfNecessary();
 
@@ -14131,7 +14146,20 @@ static int init_stream_comm()
     oldctx = MemoryContextSwitchTo(g_instance.comm_cxt.comm_global_mem_cxt);
 
     /* Need a modifiable copy of local_bind_address */
-    rawstring = pstrdup(tcp_link_addr);
+    const char* bindAddress = tcp_link_addr;
+    const char* localName = g_instance.attr.attr_common.PGXCNodeName;
+    wakeup_hook_type dispatch = &StreamConsumer::wakeUpConsumerCallBack;
+    int nodeCapacity = u_sess->attr.attr_network.comm_max_datanode + g_instance.attr.attr_network.MaxCoords;
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (PxCommSlot() >= 0) {
+        bindAddress = PxCommLocalHost();
+        localName = PxCommNodeName();
+        dispatch = &PxCommDispatch;
+        /* libcomm indexes a prefixed remote name starting at one. */
+        nodeCapacity = 1 + g_instance.attr.attr_network.comm_link_num;
+    }
+#endif
+    rawstring = pstrdup(bindAddress);
 
     /* Parse string into list of identifiers */
     if (!SplitIdentifierString(rawstring, ',', &elemlist)) {
@@ -14161,11 +14189,11 @@ static int init_stream_comm()
 
     gs_init_hash_table();
     gs_set_hs_shm_data(t_thrd.postmaster_cxt.HaShmData);
-    gs_connect_regist_callback(&StreamConsumer::wakeUpConsumerCallBack);
+    gs_connect_regist_callback(dispatch);
 
     error = gs_set_basic_info(local_ip,
-        g_instance.attr.attr_common.PGXCNodeName,
-        u_sess->attr.attr_network.comm_max_datanode + g_instance.attr.attr_network.MaxCoords,
+        localName,
+        nodeCapacity,
         t_thrd.libpq_cxt.libpq_cold->sock_path);
 
     if (error != 0) {

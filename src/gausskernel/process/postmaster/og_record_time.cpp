@@ -357,6 +357,9 @@ void OgRecordOperator::exit(const RecordType& record_type)
 // this only called after exit() to report new record again.
 void OgRecordOperator::report_duplicate(NetInfoType net_type, ssize_t str_len)
 {
+    if (!report_record || !report_enable()) {
+        return;
+    }
     RecordType old = base_record.record_type;
     base_record.record_type = RecordType(net_type, str_len);
     og_record_report_duplicate(base_record);
@@ -391,6 +394,7 @@ bool OgRecordOperator::report_enable() const
 void OgRecordOperator::init(bool auto_record, const RecordType& record_type)
 {
     this->auto_record = auto_record;
+    this->report_record = false;
     if (this->auto_record) {
         enter(record_type);
     } else {

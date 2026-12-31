@@ -16,6 +16,9 @@
  */
 #include "postgres.h" 
 #include "knl/knl_variable.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_cache.h"
+#endif
 #include "access/printtup.h"
 #include "access/xact.h"
 #include "catalog/pg_type.h"
@@ -492,6 +495,9 @@ void ExecuteQuery(ExecuteStmt* stmt, IntoClause* intoClause, const char* querySt
     * above GetCachedPlan call and here.
     */
     PortalDefineQuery(portal, NULL, query_string, entry->plansource->commandTag, plan_list, cplan);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    DstorePxCache::Attach(portal, psrc);
+#endif
     portal->nextval_default_expr_type = psrc->nextval_default_expr_type;
 
     /* incase change shared plan in execute stage */
@@ -2481,6 +2487,9 @@ bool quickPlanner(List* querytree_list, Node* parsetree, const char*queryString,
         * above GetCachedPlan call and here.
         */
         PortalDefineQuery(portal, NULL, query_string, entry->plansource->commandTag, plan_list, cplan);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+        DstorePxCache::Attach(portal, psrc);
+#endif
         portal->nextval_default_expr_type = psrc->nextval_default_expr_type;
 
         /* incase change shared plan in execute stage */
