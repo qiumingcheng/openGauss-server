@@ -393,6 +393,72 @@ static inline Buffer ga_extend_page(Relation rel)
     return buf;
 }
 
+/* RM_GENERIC_ID fragments use the layout of writeFragment()
+ * in generic_xlog.cpp. The affected ranges are known up front. */
+static void ga_delta(Relation rel, Buffer b, const void *a, Size len,
+                     const void *extra = NULL, Size size = 0, const void *last = NULL, Size bytes = 0)
+{
+    MarkBufferDirty(b);
+    if (!RelationNeedsWAL(rel))
+        return;
+    Page page = BufferGetPage(b);
+    OffsetNumber first[] = {(OffsetNumber)((const char *)a - page), (OffsetNumber)len};
+    Assert(first[0] + len <= BLCKSZ);
+    OffsetNumber second[2], third[2];
+    XLogBeginInsert();
+    XLogRegisterBuffer(0, b, REGBUF_STANDARD);
+    XLogRegisterBufData(0, (char *)first, sizeof(first));
+    XLogRegisterBufData(0, (char *)a, len);
+    if (size) {
+        second[0] = (OffsetNumber)((const char *)extra - page);
+        second[1] = (OffsetNumber)size;
+        Assert(second[0] + size <= BLCKSZ);
+        XLogRegisterBufData(0, (char *)second, sizeof(second));
+        XLogRegisterBufData(0, (char *)extra, size);
+    }
+    if (bytes) {
+        third[0] = (OffsetNumber)((const char *)last - page);
+        third[1] = (OffsetNumber)bytes;
+        Assert(third[0] + bytes <= BLCKSZ);
+        XLogRegisterBufData(0, (char *)third, sizeof(third));
+        XLogRegisterBufData(0, (char *)last, bytes);
+    }
+    XLogRecPtr lsn = XLogInsert(RM_GENERIC_ID, XLOG_GENERIC_LOG);
+    PageSetLSN(page, lsn);
+}
+
+/* A new slot or slab allocation changes an existing page and its stripe.
+ * Log both in one generic record, in stripe -> data lock order. New pages
+ * and directory splits still require full images. The row is initialized
+ * in full up to "bytes"; any reserved tail is outside the live stream. */
+static void ga_alloc_delta(Relation rel, Buffer stripe, Buffer data, const void *row, Size bytes)
+{
+    MarkBufferDirty(stripe);
+    MarkBufferDirty(data);
+    if (!RelationNeedsWAL(rel))
+        return;
+    Page header = BufferGetPage(stripe);
+    Page page = BufferGetPage(data);
+    OffsetNumber fragments[4][2];
+    auto field = [&](int n, int id, Page base, const void *address, Size length) {
+        fragments[n][0] = (OffsetNumber)((const char *)address - base);
+        fragments[n][1] = (OffsetNumber)length;
+        Assert(fragments[n][0] + length <= BLCKSZ);
+        XLogRegisterBufData(id, (char *)fragments[n], sizeof(fragments[n]));
+        XLogRegisterBufData(id, (char *)address, length);
+    };
+    XLogBeginInsert();
+    XLogRegisterBuffer(0, stripe, REGBUF_STANDARD);
+    field(0, 0, header, ga_stripe_ptr(header), sizeof(GraphAdjStripeData));
+    XLogRegisterBuffer(1, data, REGBUF_STANDARD);
+    field(1, 1, page, &((PageHeader)page)->pd_lower, sizeof(((PageHeader)page)->pd_lower));
+    field(2, 1, page, row, bytes);
+    field(3, 1, page, &ga_page_opaque(page)->count, sizeof(ga_page_opaque(page)->count));
+    XLogRecPtr lsn = XLogInsert(RM_GENERIC_ID, XLOG_GENERIC_LOG);
+    PageSetLSN(header, lsn);
+    PageSetLSN(page, lsn);
+}
+
 /* Allocate a new immutable vertex slot from stripe s. Lock order: STRIPE -> SLOT. */
 static void ga_alloc_vertex_slot(Relation rel, int64 key,
                                   BlockNumber *out_slot_blk, uint16 *out_slot_off)
@@ -441,9 +507,7 @@ static void ga_alloc_vertex_slot(Relation rel, int64 key,
         sd->cur_slot_count++;
         ga_page_opaque(vpage)->count = sd->cur_slot_count;
         ((PageHeader)vpage)->pd_lower = (uint16)(voff + sizeof(GaVertexSlot));
-        MarkBufferDirty(vbuf);
-        MarkBufferDirty(sbuf);
-        ga_log_full_image2(rel, vbuf, sbuf);
+        ga_alloc_delta(rel, sbuf, vbuf, slot, sizeof(*slot));
         END_CRIT_SECTION();
     }
 
@@ -635,8 +699,9 @@ static void ga_dir_find_or_create_slot(Relation rel, int64 key,
         ents[pos].val = new_sid;
         lop->count++;
         ((PageHeader)lpage)->pd_lower = (uint16)(GA_DATA_START + lop->count * sizeof(GraphAdjDirEntry));
-        MarkBufferDirty(lbuf);
-        ga_log_full_image(rel, lbuf);
+        /* The prefix before pos is unchanged, even after a middle insert. */
+        ga_delta(rel, lbuf, &((PageHeader)lpage)->pd_lower, sizeof(uint16),
+                 &ents[pos], sizeof(*ents) * (lop->count - pos), &lop->count, sizeof(lop->count));
         END_CRIT_SECTION();
         UnlockReleaseBuffer(lbuf);
     } else {
@@ -932,40 +997,6 @@ static inline Size ga_record_size(GaEdge *e, Size left)
     return len;
 }
 
-/* RM_GENERIC_ID fragments use the layout of writeFragment()
- * in generic_xlog.cpp. The affected ranges are known up front. */
-static void ga_delta(Relation rel, Buffer b, const void *a, Size len,
-                     const void *extra = NULL, Size size = 0, const void *last = NULL, Size bytes = 0)
-{
-    MarkBufferDirty(b);
-    if (!RelationNeedsWAL(rel))
-        return;
-    Page page = BufferGetPage(b);
-    OffsetNumber first[] = {(OffsetNumber)((const char *)a - page), (OffsetNumber)len};
-    Assert(first[0] + len <= BLCKSZ);
-    OffsetNumber second[2], third[2];
-    XLogBeginInsert();
-    XLogRegisterBuffer(0, b, REGBUF_STANDARD);
-    XLogRegisterBufData(0, (char *)first, sizeof(first));
-    XLogRegisterBufData(0, (char *)a, len);
-    if (size) {
-        second[0] = (OffsetNumber)((const char *)extra - page);
-        second[1] = (OffsetNumber)size;
-        Assert(second[0] + size <= BLCKSZ);
-        XLogRegisterBufData(0, (char *)second, sizeof(second));
-        XLogRegisterBufData(0, (char *)extra, size);
-    }
-    if (bytes) {
-        third[0] = (OffsetNumber)((const char *)last - page);
-        third[1] = (OffsetNumber)bytes;
-        Assert(third[0] + bytes <= BLCKSZ);
-        XLogRegisterBufData(0, (char *)third, sizeof(third));
-        XLogRegisterBufData(0, (char *)last, bytes);
-    }
-    XLogRecPtr lsn = XLogInsert(RM_GENERIC_ID, XLOG_GENERIC_LOG);
-    PageSetLSN(page, lsn);
-}
-
 /* If both mutable tails are known, coalesce the two independent page
  * fragments into one WAL record. Acquire only slab locks, always in block
  * order. No directory, slot or allocator locks are taken here. A cache miss,
@@ -1173,14 +1204,17 @@ static void ga_append(Relation rel, int64 key, BlockNumber blk, uint16 off, int 
             ((PageHeader)p)->pd_lower = (uint16)(pos + sizeof(*run) + cap);
             ga_delta(rel, b, &((PageHeader)p)->pd_lower, sizeof(uint16), &run->cap, sizeof(run->cap));
         }
-    } else {
-        ga_delta(rel, b, &((PageHeader)p)->pd_lower, sizeof(uint16),
-                 run, sizeof(*run) + len, &ga_page_opaque(p)->count, sizeof(uint16));
     }
     if (sd) {
         sd->cur_slab_blk = target;
         sd->cur_slab_free_off = ((PageHeader)p)->pd_lower;
-        ga_delta(rel, alloc, sd, sizeof(*sd));
+        if (pos == GA_DATA_START)
+            ga_delta(rel, alloc, sd, sizeof(*sd));
+        else
+            ga_alloc_delta(rel, alloc, b, run, sizeof(*run) + len);
+    } else {
+        /* A full-sized run receives a newly extended, imaged page. */
+        Assert(pos == GA_DATA_START);
     }
     END_CRIT_SECTION();
     UnlockReleaseBuffer(b);
@@ -1206,7 +1240,8 @@ static void ga_append(Relation rel, int64 key, BlockNumber blk, uint16 off, int 
     slot->head_blk[dir] = target;
     slot->head_off[dir] = pos;
     slot->chunk_cnt[dir]++;
-    ga_delta(rel, v, slot, offsetof(GaVertexSlot, data));
+    ga_delta(rel, v, &slot->head_blk[dir],
+             (char *)(&slot->chunk_cnt[dir] + 1) - (char *)&slot->head_blk[dir]);
     END_CRIT_SECTION();
     UnlockReleaseBuffer(v);
     ga_remember_run(rel, key, dir, target, pos);
@@ -1249,12 +1284,15 @@ static bool ga_mark(Relation rel, Buffer b, char *data, uint16 used, ItemPointer
         START_CRIT_SECTION();
         e->xmax = rollback ? FrozenTransactionId : xid;
         e->cmax = cid;
+        /* Keep xmax..cmax in one contiguous fragment. Neither the
+         * opposite slot nor xmin changes on delete. */
+        const Size versionBytes = sizeof(*e) - offsetof(GaEdge, xmax);
         if (run && !run->packed && run->stride) {
             /* The summary and xmax change must replay atomically. */
             run->stride = 0;
-            ga_delta(rel, b, e, sizeof(*e), &run->stride, sizeof(run->stride));
+            ga_delta(rel, b, &e->xmax, versionBytes, &run->stride, sizeof(run->stride));
         } else {
-            ga_delta(rel, b, e, sizeof(*e));
+            ga_delta(rel, b, &e->xmax, versionBytes);
         }
         END_CRIT_SECTION();
         return true;
