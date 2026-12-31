@@ -892,6 +892,12 @@ extern bool UBTreeGraphBatchExpand(IndexScanDesc scan, const int64 *keys, uint32
     UBTreeBatchEmitFunc emit, void *ctx,
     uint64 *index_only_cnt, uint64 *heap_fetch_cnt,
     UBTreeBatchSliceFunc emit_slice = NULL);
+extern bool UBTreeGraphBatchProbe(IndexScanDesc scan, const int64 *keys, uint32 nkeys,
+    int16 val1_off, bool val1_int8, int16 val2_off, bool val2_int8,
+    bool check_id_notnull, int16 id_attno,
+    UBTreeBatchEmitFunc emit, void *ctx,
+    uint64 *index_only_cnt, uint64 *heap_fetch_cnt,
+    UBTreeBatchSliceFunc emit_slice, const bool *matched);
 extern bool UBTreeGraphBatchExists(IndexScanDesc scan, const int64 *keys, uint32 nkeys,
     bool *found_out, uint64 *index_only_cnt, uint64 *heap_fetch_cnt);
 extern bool UBTreeGraphScanAllInt8Keys(IndexScanDesc scan, uint32 max_keys,

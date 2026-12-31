@@ -1575,7 +1575,11 @@ bool GraphAdjBatchExists(Relation index, Snapshot snapshot, uint64 generation, i
             if (!found[i] && s->head_blk[dir] != InvalidBlockNumber)
                 pending[count++] = {i, s->head_blk[dir], s->chunk_cnt[dir], s->head_off[dir]};
             ++i;
-        } while (i < nkeys && i - start < lengthof(pending) && slots[i] && ga_slot_blk(slots[i]) == blk);
+            /* An isolated vertex has no slot. Keep the current slot
+             * page pinned across small gaps in the vertex domain. */
+            while (i < nkeys && i - start < lengthof(pending) && !slots[i])
+                found[i++] = false;
+        } while (i < nkeys && i - start < lengthof(pending) && ga_slot_blk(slots[i]) == blk);
         UnlockReleaseBuffer(v);
 
         /* Neighboring vertices often share a slab. Reuse its shared

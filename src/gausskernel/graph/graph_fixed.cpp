@@ -4904,14 +4904,83 @@ typedef struct GgcVertexPage
 
 typedef struct GgcVertexMask
 {
-	uint16		slots[2 * GGC_MASK_PAGES];
+	uint64		slots[2 * GGC_MASK_PAGES];
 	uint32		used;
+	uint32		fold_shift;
 	GgcVertexPage pages[GGC_MASK_PAGES];
 } GgcVertexMask;
+
+/* A snapshot-local mask is immutable in shape after its vertex scan.
+ * Try a small family of XOR folds on its actual page tags. Accept a fold
+ * only when every occupied tag has its own bucket. Keep all 52 tag bits in
+ * the high part of each mapping: an edge to an absent page can hash to any
+ * bucket and must never alias an existing vertex. The ordinary open-address
+ * table remains intact if no exact mapping is found. */
+static inline uint32
+mask_fold(uint64 tag, uint32 shift)
+{
+	return (uint32) (tag ^ (tag >> shift)) & (2 * GGC_MASK_PAGES - 1);
+}
+
+static void
+finish_vertex_mask(GgcVertexMask *mask)
+{
+	if (!mask->used)
+		return;
+	uint64 differences = 0;
+	for (uint32 i = 1; i < mask->used; ++i)
+		differences |= mask->pages[i].tag ^ mask->pages[0].tag;
+
+	/* Align the most significant varying bit with the top bucket bit.
+	 * Contiguous tags need only the low bits. Bound construction cost even
+	 * for arbitrary negative IDs and pathological key distributions. */
+	int bits = differences ? 64 - __builtin_clzll(differences) : 0;
+	int width = __builtin_ctz((unsigned) lengthof(mask->slots));
+	for (int attempt = 0; attempt < 4; ++attempt)
+	{
+		int shift = bits <= width ? 52 : bits - width + attempt;
+		bool taken[lengthof(mask->slots)] = {false};
+		uint32 i = 0;
+		for (; i < mask->used; ++i)
+		{
+			uint32 bucket = mask_fold(mask->pages[i].tag, shift);
+			if (taken[bucket])
+				break;
+			taken[bucket] = true;
+		}
+		if (i < mask->used)
+			continue;
+		/* Empty entries carry the first page's tag and index. That tag
+		 * hashes to its own occupied bucket, never to an empty one. */
+		for (uint32 j = 0; j < lengthof(mask->slots); ++j)
+			mask->slots[j] = mask->pages[0].tag << 12;
+		for (uint32 j = 0; j < mask->used; ++j)
+		{
+			uint64 tag = mask->pages[j].tag;
+			mask->slots[mask_fold(tag, shift)] = (tag << 12) | j;
+		}
+		mask->fold_shift = shift;
+		return;
+	}
+}
+
+static inline uint64 *
+folded_mask_word(GgcVertexMask *mask, uint64 key)
+{
+	uint64 mapping = mask->slots[mask_fold(key >> 12, mask->fold_shift)];
+	if (unlikely((mapping ^ key) >> 12))
+		return NULL;
+	return &mask->pages[mapping & 4095].bits[(key >> 6) & 63];
+}
 
 static inline uint64 *
 vertex_mask_word(GgcVertexMask *mask, uint64 key, bool create)
 {
+	if (mask->fold_shift)
+	{
+		Assert(!create);
+		return folded_mask_word(mask, key);
+	}
 	uint64		tag = key >> 12;
 	uint32		slot = factor_bucket(tag) & (lengthof(mask->slots) - 1);
 	uint32		word = (key >> 6) & 63;
@@ -5077,7 +5146,17 @@ ubt_endpoint_emit_slice(uint32 ki, const char *entries, uint16 nitems, uint16 en
 		}
 		GgcFixedState *state = c->state;
 		GgcFactorLayer *output = c->output;
-		const uint16 *slots = mask->slots;
+		if (mask->fold_shift)
+		{
+			for (uint16 j = 0; j < nitems; ++j, entries += entry_size)
+			{
+				int64 opp;
+				memcpy(&opp, entries + v1_off, sizeof(opp));
+				admit_masked_key(state, output, mask, opp);
+			}
+			return;
+		}
+		const uint64 *slots = mask->slots;
 		GgcVertexPage *pages = mask->pages;
 		const uint32 smask = lengthof(mask->slots) - 1;
 		uint64		last_tag = UINT64CONST(0xFFFFFFFFFFFFFFFF);
@@ -5245,6 +5324,7 @@ build_vertex_mask(GgcFixedState *state, uint32 depth, uint32 parents, bool *fail
 				return NULL;
 			}
 			state->vertex_mask_scans++;
+			finish_vertex_mask(mask);
 			return mask;
 		}
 		/* Never carry bits from a declined scan across a fallback. */
@@ -5366,6 +5446,7 @@ build_vertex_mask(GgcFixedState *state, uint32 depth, uint32 parents, bool *fail
 		return NULL;
 	}
 	state->vertex_mask_scans++;
+	finish_vertex_mask(mask);
 	return mask;
 }
 
@@ -5378,13 +5459,18 @@ order_masked_parents(GgcFixedState *state, GgcFactorLayer *input,
 {
 	GgcFactorNode **nodes;
 	uint32		count = 0;
+	bool sorted = true;
 
 	if ((!input->nbuckets && !input->bitmap_order) || input->nodes > GGC_MASK_SCAN_LIMIT ||
 		state->factor_peak > state->factor_capacity / 2)
 		return;
 	for (GgcFactorNode *n = input->head; n != stop; n = n->next)
-		count++;
-	if (count < 1024)
+	{
+		++count;
+		if (n->next != stop && n->endpoint > n->next->endpoint)
+			sorted = false;
+	}
+	if (count < 1024 || sorted)
 		return;
 	nodes = (GgcFactorNode **) factor_alloc(state, count * sizeof(*nodes), false);
 	count = 0;
@@ -5557,9 +5643,14 @@ ubt_pull_frontier(GgcFixedState *state, const GgcOwnedFixedStage *stage,
 				if (def->indkey.values[j] != stage->plan.edge_identity_attnum)
 					continue;
 				IndexScanDesc scan = index_beginscan(edge, index, state->startup_snapshot, 1, 0);
-				done = UBTreeGraphBatchExpand(scan, keys, nkeys, sizeof(int64), true,
+				/* Never elide a required NULL identity check. */
+				const bool *matched = stage->plan.edge_identity_attnum > 0 &&
+					TupleDescAttr(RelationGetDescr(edge), stage->plan.edge_identity_attnum - 1)->attnotnull &&
+					source > 0 && TupleDescAttr(RelationGetDescr(edge), source - 1)->attnotnull ?
+					probe->found : NULL;
+				done = UBTreeGraphBatchProbe(scan, keys, nkeys, sizeof(int64), true,
 					-1, false, true, (int16) (j + 1), ubt_pull_emit, probe,
-					examined, NULL, ubt_pull_slice);
+					examined, NULL, ubt_pull_slice, matched);
 				index_endscan(scan);
 				break;
 			}
@@ -5613,7 +5704,20 @@ pull_dense_frontier(GgcFixedState *state, uint32 depth, GgcFactorLayer *input,
 	 * previous identical stage favours pull for near-saturated frontiers.
 	 * UBTree scans all matching leaves, so be more conservative there. */
 	const GgcFixedStageInstrumentation *prior = &state->stage_instrumentation[depth - 1];
-	if (count > (adj ? parents * 3 : parents + parents / 3) ||
+	/* A dense adjacency pull stops at the first matching incoming edge.
+	 * Allow more probes when the last hop observed a large fan-out.
+	 * This is only a direction choice, after all semantic guards. */
+	uint64 probe_limit = parents + parents / 3;
+	uint64 fanout = prior->input_bindings ?
+		prior->batch.candidates_received / prior->input_bindings : 0;
+	/* UBTree can also short-circuit the remainder of an incoming posting.
+	 * Keep its sparse forward sweep below two expected pages of probes. */
+	if (adj || fanout >= 64)
+	{
+		uint64 ratio = Min((uint64) 6, Max((uint64) (adj ? 3 : 2), fanout / 32));
+		probe_limit = (uint64) parents * ratio;
+	}
+	if (count > probe_limit ||
 		(count > parents && prior->batch.candidates_received < prior->input_bindings * 6) ||
 		(count && !prior->input_bindings))
 		return false;
@@ -5734,6 +5838,186 @@ pull_dense_frontier(GgcFixedState *state, uint32 depth, GgcFactorLayer *input,
 	pfree(keys);
 	pfree(probe.sources);
 	return done;
+}
+
+/* Dense push only needs one bit per target until the entire layer is
+ * complete. Repeated edges can unconditionally clear that bit. Defer all
+ * output allocation and linked-list work until AM page locks are gone.
+ * A missing/invisible key cannot create a bit, including dangling edges. */
+static inline void
+mark_frontier_key(GgcVertexMask *mask, uint64 key)
+{
+	uint64 *word = vertex_mask_word(mask, key, false);
+	if (word)
+		*word &= ~(UINT64CONST(1) << (key & 63));
+}
+
+static bool
+adj_mark_frontier(int64 key, void *arg)
+{
+	mark_frontier_key((GgcVertexMask *) arg, (uint64) key);
+	/* Do not terminate the adjacency scan at the first match. */
+	return false;
+}
+
+static void
+ubt_mark_frontier(uint32 ki, int64 key, int64 unused, ItemPointer tid, void *arg)
+{
+	(void) ki;
+	(void) unused;
+	(void) tid;
+	mark_frontier_key((GgcVertexMask *) arg, (uint64) key);
+}
+
+static void
+ubt_mark_slice(uint32 ki, const char *entries, uint16 nitems, uint16 entry_size,
+			   int16 key_offset, int16 unused, void *arg)
+{
+	GgcVertexMask *mask = (GgcVertexMask *) arg;
+
+	(void) ki;
+	(void) unused;
+	if (mask->fold_shift)
+	{
+		for (uint16 i = 0; i < nitems; ++i, entries += entry_size)
+		{
+			uint64 key;
+			memcpy(&key, entries + key_offset, sizeof(key));
+			uint64 *word = folded_mask_word(mask, key);
+			if (likely(word != NULL))
+				*word &= ~(UINT64CONST(1) << (key & 63));
+		}
+		return;
+	}
+	for (uint16 i = 0; i < nitems; ++i, entries += entry_size)
+	{
+		uint64 key;
+		memcpy(&key, entries + key_offset, sizeof(key));
+		mark_frontier_key(mask, key);
+	}
+}
+
+static void
+materialize_frontier_bits(GgcFixedState *state, GgcFactorLayer *output,
+						  const GgcVertexMask *visible, const GgcVertexMask *remaining)
+{
+	Assert(visible->used == remaining->used);
+	for (uint32 i = 0; i < visible->used; ++i)
+	{
+		CHECK_FOR_INTERRUPTS();
+		const GgcVertexPage *page = &visible->pages[i];
+		Assert(page->tag == remaining->pages[i].tag);
+		for (uint32 j = 0; j < lengthof(page->bits); ++j)
+		{
+			uint64 bits = page->bits[j] & ~remaining->pages[i].bits[j];
+			for (; bits; bits &= bits - 1)
+				factor_node_masked_append(state, output, (int64) ((page->tag << 12) |
+					((uint64) j << 6) | (uint64) __builtin_ctzll(bits)));
+		}
+	}
+}
+
+/* An immutable template and its fresh copy have identical page order.
+ * The caller excludes cumulative, ordered and path-multiplicity execution.
+ * Keep the sparse path for small batches and tight memory/work budgets. */
+static bool
+push_frontier_bits(GgcFixedState *state, uint32 depth, GgcFactorLayer *input,
+				   GgcFactorLayer *output, GgcVertexMask *visible, GgcVertexMask *mask)
+{
+	GgcOwnedFixedStage *stage = &state->stages[depth];
+	uint32 count = input->nodes;
+	bool adj = state->compact_adj;
+
+	if (count < 1024 || !state->endpoint_pipeline || !state->edge_index_only ||
+		!state->edge_probe_batch || state->options.batch_budget.preserve_order ||
+		state->options.batch_options.first_row ||
+		state->options.max_expanded_edges != PG_UINT64_MAX ||
+		state->options.max_path_bindings != PG_UINT64_MAX ||
+		stage->plan.payload_attnum != InvalidAttrNumber ||
+		state->factor_peak > state->factor_capacity / 2 ||
+		(Size) count * 32 > state->factor_capacity / 4 ||
+		!execution_scope_matches(state) || state->startup_snapshot->regd_count == 0 ||
+		state->startup_snapshot->curcid != state->startup_command_id ||
+		IsolationIsSerializable() ||
+		(adj ? !stage->adj_meet_cover :
+		 (!btree_value_provider(stage->provider) || !stage->array_index_eligible ||
+		  !stage->cover_index[0] || !stage->cover_index[1] ||
+		  stage->cover_offset[0] < 0 || !stage->cover_int8[0])))
+		return false;
+	Assert(!output->nodes && visible != mask);
+	revalidate_selected_stage(state, stage, depth);
+	int64 *keys = (int64 *) factor_alloc(state, (Size) count * sizeof(int64), false);
+	uint32 pos = 0;
+	bool sorted = true;
+	for (GgcFactorNode *n = input->head; n; n = n->next)
+	{
+		if (pos && n->endpoint < keys[pos - 1])
+			sorted = false;
+		keys[pos++] = n->endpoint;
+	}
+	Assert(pos == count);
+	if (!sorted)
+		graph_radix_sort_int64(keys, count);
+
+	bool done;
+	uint64 examined = 0;
+	uint32 resolved = 0;
+	if (adj)
+	{
+		Relation index = index_open(stage->index_relid, NoLock);
+		AttrNumber source = stage->plan.direction == GGC_OUT ?
+			stage->plan.source_attnum : stage->plan.destination_attnum;
+		int dir = index->rd_index->indkey.values[0] == source ? 0 : 1;
+		bool *found = (bool *) factor_alloc(state, (Size) count * sizeof(bool), false);
+		uint64 *slots = (uint64 *) factor_alloc(state, (Size) count * sizeof(uint64), false);
+
+		/* Resolve the sorted keys together. Do not carry a slot reference
+		 * past a reordered frontier without its matching endpoint. */
+		done = GraphAdjBatchExists(index, state->startup_snapshot, stage->build_generation,
+			dir, keys, count, NULL, found, slots, adj_mark_frontier, mask, &examined);
+		index_close(index, NoLock);
+		if (done)
+			for (uint32 i = 0; i < count; ++i)
+				resolved += (slots[i] != 0);
+		pfree(slots);
+		pfree(found);
+	}
+	else
+	{
+		GgcMeetCoverScan *mc = meet_cover_prepare_scan(state, depth);
+		done = RelationIsUstoreFormat(mc->edge_rel) && RelationIsUBTree(mc->index_rel) &&
+			UBTreeGraphBatchExpand(mc->scan, keys, count, stage->cover_offset[0], true,
+				-1, false, true, stage->cover_index[1], ubt_mark_frontier, mask,
+				&examined, NULL, ubt_mark_slice);
+	}
+	pfree(keys);
+	if (!done)
+	{
+		/* A future AM may decline after issuing partial callbacks. */
+		Size bytes = offsetof(GgcVertexMask, pages) + (Size) visible->used * sizeof(GgcVertexPage);
+		memcpy(mask, visible, bytes);
+		return false;
+	}
+	factor_charge(state, examined);
+	materialize_frontier_bits(state, output, visible, mask);
+	GgcFixedStageInstrumentation *si = &state->stage_instrumentation[depth];
+	si->executions++;
+	si->input_bindings += count;
+	si->batch.parent_bindings += count;
+	si->batch.endpoint_requests += count;
+	si->batch.endpoint_batches++;
+	si->edge_array_batches++;
+	si->edge_index_only += examined;
+	si->batch.candidates_received += examined;
+	si->batch.restored_bindings += output->nodes;
+	if (adj)
+	{
+		si->batch.provider_directory_lookups += count;
+		si->batch.provider_slot_dereferences += resolved;
+		si->batch.provider_physical_candidates += examined;
+	}
+	state->batched_edges += examined;
+	return true;
 }
 
 /* Exact two-sided change propagation for unordered, repeated DISTINCT WALK.
@@ -5928,18 +6212,7 @@ expand_frontier_changes(GgcFixedState *state, uint32 depth, GgcFactorLayer *inpu
 		factor_charge(state, examined);
 		/* Do not assume a cached ADJ handle survives a change of parent.
 		 * A zero slot is resolved by the AM on the next ordinary expansion. */
-		for (uint32 i = 0; i < visible->used; ++i)
-		{
-			CHECK_FOR_INTERRUPTS();
-			GgcVertexPage *page = &visible->pages[i];
-			for (uint32 j = 0; j < lengthof(page->bits); ++j)
-			{
-				uint64 bits = page->bits[j] & ~delta.remaining->pages[i].bits[j];
-				for (; bits; bits &= bits - 1)
-					factor_node_masked_append(state, output, (int64) ((page->tag << 12) |
-						((uint64) j << 6) | (uint64) __builtin_ctzll(bits)));
-			}
-		}
+		materialize_frontier_bits(state, output, visible, delta.remaining);
 		memcpy(visible, delta.remaining, bytes);
 		GgcFixedStageInstrumentation *si = &state->stage_instrumentation[depth];
 		si->executions++;
@@ -6199,6 +6472,9 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 						mask_template = (GgcVertexMask *) factor_alloc(state, used_sz, false);
 						memcpy(mask_template, mask, used_sz);
 						mask_template_owner = vowner;
+						/* The fresh mask and its unmodified template are
+						 * identical regardless of which one was copied. */
+						template_copy = true;
 					}
 				}
 			}
@@ -6218,6 +6494,8 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 					current_remaining, mask);
 			if (!hop_fast_done && repeated && mask)
 				hop_fast_done = pull_dense_frontier(state, depth, input, output, stop, mask);
+			if (!hop_fast_done && template_copy && !accum && !stop)
+				hop_fast_done = push_frontier_bits(state, depth, input, output, mask_template, mask);
 			if (!hop_fast_done)
 			{
 				const GgcOwnedFixedStage *st = &state->stages[depth];

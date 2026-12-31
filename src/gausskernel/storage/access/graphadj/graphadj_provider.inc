@@ -278,42 +278,51 @@ template<bool borrowed>
 static inline uint32 ga_unpack_endpoints(GaCursor *c, const char *data, Snapshot snapshot,
                                          int64 *keys, uint64 *slots, uint32 capacity)
 {
+    /* Keep the resume offset in a register across the run. Output array
+     * writes must not force reloads of the cursor on every decoded edge. */
     uint32 n = 0;
+    uint16 pos = c->pos;
+    const uint16 stride = c->stride;
+    const uint16 used = c->used;
     if (c->packed) {
-        while (n < capacity && c->pos < c->prefix) {
-            const GaBaseEdge *e = (const GaBaseEdge *)(data + c->pos);
+        const uint16 prefix = c->prefix;
+        while (n < capacity && pos < prefix) {
+            const GaBaseEdge *e = (const GaBaseEdge *)(data + pos);
             if (unlikely(TransactionIdIsValid(e->xmax))) {
                 if (borrowed)
-                    return n;
+                    break;
                 if (!ga_base_visible(e, snapshot)) {
-                    c->pos += c->stride;
+                    pos += stride;
                     continue;
                 }
             }
-            c->pos += c->stride;
+            pos += stride;
             keys[n] = e->other;
             slots[n++] = ga_base_slot(e);
         }
-    } else if (c->stride) {
-        uint32 count = Min((uint32)((c->used - c->pos) / c->stride), capacity);
-        const char *row = data + c->pos;
-        for (; n < count; ++n, row += c->stride) {
-            memcpy(keys + n, row + c->keyOff, sizeof(int64));
+    } else if (stride) {
+        const uint32 count = Min((uint32)((used - pos) / stride), capacity);
+        const uint16 keyOff = c->keyOff;
+        const char *row = data + pos;
+        for (; n < count; ++n, row += stride) {
+            memcpy(keys + n, row + keyOff, sizeof(int64));
             slots[n] = ((const GaEdge *)row)->opposite;
         }
-        c->pos += count * c->stride;
+        c->pos = pos + count * stride;
         return n;
     }
     if (!borrowed) {
-        while (n < capacity && c->pos < c->used) {
-            GaEdge *e = (GaEdge *)((char *)c->data + c->pos);
-            c->pos += ga_record_size(e, c->used - c->pos);
+        const int col = 1 - c->dir;
+        while (n < capacity && pos < used) {
+            GaEdge *e = (GaEdge *)((char *)c->data + pos);
+            pos += ga_record_size(e, used - pos);
             if ((e->xmin != FrozenTransactionId || TransactionIdIsValid(e->xmax)) && !ga_visible(e, snapshot))
                 continue;
-            keys[n] = ga_key((IndexTuple)(e + 1), 1 - c->dir);
+            keys[n] = ga_key((IndexTuple)(e + 1), col);
             slots[n++] = e->opposite;
         }
     }
+    c->pos = pos;
     return n;
 }
 

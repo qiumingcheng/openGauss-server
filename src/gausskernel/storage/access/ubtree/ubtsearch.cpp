@@ -3440,12 +3440,12 @@ static inline OffsetNumber ubt_leaf_gallop_int8(Page page, OffsetNumber start, O
     return lo;
 }
 
-bool UBTreeGraphBatchExpand(IndexScanDesc scan, const int64 *keys, uint32 nkeys,
+bool UBTreeGraphBatchProbe(IndexScanDesc scan, const int64 *keys, uint32 nkeys,
     int16 val1_off, bool val1_int8, int16 val2_off, bool val2_int8,
     bool check_id_notnull, int16 id_attno,
     UBTreeBatchEmitFunc emit, void *ctx,
     uint64 *index_only_cnt, uint64 *heap_fetch_cnt,
-    UBTreeBatchSliceFunc emit_slice)
+    UBTreeBatchSliceFunc emit_slice, const bool *matched)
 {
     if (scan == NULL || scan->opaque == NULL || scan->indexRelation == NULL ||
         keys == NULL || nkeys == 0 || emit == NULL) {
@@ -3743,10 +3743,16 @@ bool UBTreeGraphBatchExpand(IndexScanDesc scan, const int64 *keys, uint32 nkeys,
                             }
                         }
                         off = OffsetNumberNext(off);
+                        /* A semi-join already satisfied this key. The next
+                         * key starts at the current lower bound, so its
+                         * normal seek skips duplicates and prior postings. */
+                        if (matched && matched[ki] && !is_ssi)
+                            break;
                     }
 
                     /* If target may continue onto btpo_next (off > maxoff && target >= hikey_val), keep ki! */
-                    if (off > maxoff && has_hikey && (!hikey_valid || target >= hikey_val)) {
+                    if (off > maxoff && has_hikey && (!hikey_valid || target >= hikey_val) &&
+                        (!matched || !matched[ki] || is_ssi)) {
                         break;
                     }
                     ki++;
@@ -3813,6 +3819,17 @@ bool UBTreeGraphBatchExpand(IndexScanDesc scan, const int64 *keys, uint32 nkeys,
         (void)heap_fetch_cnt;
     }
     return true;
+}
+
+bool UBTreeGraphBatchExpand(IndexScanDesc scan, const int64 *keys, uint32 nkeys,
+    int16 val1_off, bool val1_int8, int16 val2_off, bool val2_int8,
+    bool check_id_notnull, int16 id_attno,
+    UBTreeBatchEmitFunc emit, void *ctx,
+    uint64 *index_only_cnt, uint64 *heap_fetch_cnt,
+    UBTreeBatchSliceFunc emit_slice)
+{
+    return UBTreeGraphBatchProbe(scan, keys, nkeys, val1_off, val1_int8, val2_off, val2_int8,
+        check_id_notnull, id_attno, emit, ctx, index_only_cnt, heap_fetch_cnt, emit_slice, NULL);
 }
 
 bool UBTreeGraphBatchExists(IndexScanDesc scan, const int64 *keys, uint32 nkeys,
