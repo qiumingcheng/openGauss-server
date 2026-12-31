@@ -54,5 +54,5 @@ static inline void UBTreeReleaseWriteKey(BTScanInsert key, UBTreeWriteKey *stora
 
 /* A relation-size lower bound is valid only inside one locked batch. */
 extern bool UBTreeTryBatchLeafWrite(Relation rel, BTScanInsert key, Buffer *bufP,
-    Size itemsz, BlockNumber *batchBlocks);
+    Size itemsz, BlockNumber *batchBlocks, BTGraphL1Cache *batchDir);
 #endif

@@ -3235,24 +3235,28 @@ static Buffer ubt_seek_leaf_int8_l1(Relation rel, BTScanInsert key, BTGraphL1Cac
  * UBTreeSearch(..., BT_WRITE, false), including posting unpack and retry.
  */
 static inline bool ubt_try_leaf_write(Relation rel, BTScanInsert itup_key, Buffer *bufP,
-    bool for_insert, Size itemsz, BlockNumber *batchBlocks)
+    bool for_insert, Size itemsz, BlockNumber *batchBlocks, BTGraphL1Cache *batchDir = NULL)
 {
-    if (rel == NULL || rel->rd_index == NULL || itup_key == NULL ||
+    /* UBTreeBatchInsert checked the relation and key once for the entire
+     * sorted batch. A nested operation may have reassigned an LRU slot. */
+    if (!batchDir && (rel == NULL || rel->rd_index == NULL || itup_key == NULL ||
         !RelationIsUBTree(rel) || UBTreeIndexIsPCRType(rel) ||
         RelationIsGlobalIndex(rel) || !itup_key->heapkeyspace || itup_key->keysz < 1 ||
         RelationGetNamespace(rel) == PG_CATALOG_NAMESPACE ||
         RelationGetNamespace(rel) == PG_TOAST_NAMESPACE ||
-        rel->rd_rel->relisshared) {
+        rel->rd_rel->relisshared)) {
         return false;
     }
-    if ((itup_key->scankeys[0].sk_flags & SK_ISNULL) != 0 ||
+    if (!batchDir && ((itup_key->scankeys[0].sk_flags & SK_ISNULL) != 0 ||
         itup_key->scankeys[0].sk_func.fn_oid != F_BTINT8CMP ||
         (rel->rd_indoption[0] & INDOPTION_DESC) != 0 ||
-        TupleDescAttr(RelationGetDescr(rel), 0)->atttypid != INT8OID) {
+        TupleDescAttr(RelationGetDescr(rel), 0)->atttypid != INT8OID)) {
         return false;
     }
 
-    BTGraphL1Cache *dir = (BTGraphL1Cache *)GgcSessionUbtL1CacheGet(&rel->rd_node);
+    BTGraphL1Cache *dir = batchDir;
+    if (!dir || !RelFileNodeEquals(dir->rnode, rel->rd_node))
+        dir = (BTGraphL1Cache *)GgcSessionUbtL1CacheGet(&rel->rd_node);
     if (dir == NULL || dir->npages == 0) {
         return false;
     }
@@ -3358,9 +3362,9 @@ bool UBTreeTrySeekLeafWriteInt8L1(Relation rel, BTScanInsert key, Buffer *bufP,
 }
 
 bool UBTreeTryBatchLeafWrite(Relation rel, BTScanInsert key, Buffer *bufP,
-    Size itemsz, BlockNumber *batchBlocks)
+    Size itemsz, BlockNumber *batchBlocks, BTGraphL1Cache *batchDir)
 {
-    return ubt_try_leaf_write(rel, key, bufP, true, itemsz, batchBlocks);
+    return ubt_try_leaf_write(rel, key, bufP, true, itemsz, batchBlocks, batchDir);
 }
 
 static inline bool ubt_batch_tuple_visible(IndexScanDesc scan, Page page, UBTPageOpaqueInternal opaque,

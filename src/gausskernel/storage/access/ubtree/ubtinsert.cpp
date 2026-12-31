@@ -3353,6 +3353,44 @@ typedef struct UBTreeBatchItem {
 } UBTreeBatchItem;
 
 /*
+ * Stable LSD sort of signed int8 keys. Input order is already the tie
+ * breaker, so repeated keys need no TID or ordinal comparison. A batch
+ * often varies in only a few bytes (for example tenant-local keys).
+ * Skip invariant bytes, including a constant sign byte.
+ */
+static void UBTreeRadixBatch(UBTreeBatchItem *items, int n, uint64 varying)
+{
+    UBTreeBatchItem *scratch = (UBTreeBatchItem *)palloc((Size)n * sizeof(*items));
+    UBTreeBatchItem *src = items;
+    UBTreeBatchItem *dst = scratch;
+    for (unsigned shift = 0; shift < 64; shift += 8) {
+        if (((varying >> shift) & 255U) == 0)
+            continue;
+        unsigned sign = (shift == 56) ? 128U : 0;
+        unsigned count[256] = {};
+        for (int i = 0; i < n; ++i)
+            ++count[(((uint64)src[i].key >> shift) & 255U) ^ sign];
+        unsigned pos = 0;
+        for (unsigned b = 0; b < 256; ++b) {
+            unsigned size = count[b];
+            count[b] = pos;
+            pos += size;
+        }
+        for (int i = 0; i < n; ++i) {
+            unsigned b = (((uint64)src[i].key >> shift) & 255U) ^ sign;
+            dst[count[b]++] = src[i];
+        }
+        UBTreeBatchItem *tmp = src;
+        src = dst;
+        dst = tmp;
+    }
+    if (src != items)
+        memcpy(items, src, (Size)n * sizeof(*items));
+    pfree(scratch);
+}
+
+
+/*
  * General-purpose sorted leaf-coalesced batch insert for non-unique RCR
  * INT8-leading UBTrees. Uses validated L1 direct leaf seek to eliminate root
  * & internal page lock contention, and coalesces multiple tuples landing on
@@ -3386,6 +3424,7 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
         : (UBTreeBatchItem *)palloc(sizeof(UBTreeBatchItem) * (Size)ntups);
     int nvalid = 0;
     bool ordered = true;
+    uint64 varying = 0;
     for (int i = 0; i < ntups; i++) {
         if (unlikely(IndexTupleHasNulls(itups[i]))) {
             (void)UBTreeDoInsert(rel, itups[i], UNIQUE_CHECK_NO, heapRel);
@@ -3393,8 +3432,11 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
         }
         int64 kval;
         memcpy(&kval, (char *)itups[i] + MAXALIGN(sizeof(IndexTupleData)), sizeof(kval));
-        if (nvalid && items[nvalid - 1].key > kval)
-            ordered = false;
+        if (nvalid) {
+            varying |= (uint64)items[nvalid - 1].key ^ (uint64)kval;
+            if (items[nvalid - 1].key > kval)
+                ordered = false;
+        }
         items[nvalid].key = kval;
         items[nvalid].idx = i;
         items[nvalid].probe = InvalidOffsetNumber;
@@ -3409,6 +3451,10 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
 
     /* Input order already breaks ties by original row number. Avoid all
      * sorting passes for ordered loads and repeated adjacency keys. */
+    if (!ordered && nvalid >= 96) {
+        UBTreeRadixBatch(items, nvalid, varying);
+        ordered = true;
+    }
     for (int gap = ordered ? 0 : nvalid >> 1; gap > 0; gap >>= 1) {
         for (int i = gap; i < nvalid; i++) {
             UBTreeBatchItem tmp = items[i];
@@ -3425,6 +3471,7 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
     UBTreeWriteKey keyStorage;
     BTScanInsert itupKey = UBTreeMakeWriteKey(rel, itups[items[0].idx], &keyStorage);
     BlockNumber batchBlocks = InvalidBlockNumber;
+    BTGraphL1Cache *batchDir = (BTGraphL1Cache *)GgcSessionUbtL1CacheGet(&rel->rd_node);
     TransactionId curxid = GetCurrentTransactionId();
     bool needs_wal = RelationNeedsWAL(rel);
 
@@ -3437,7 +3484,7 @@ void UBTreeBatchInsert(Relation rel, Relation heapRel, IndexTuple *itups, int nt
 
         Buffer buf = InvalidBuffer;
         BTStack stack = NULL;
-        if (!UBTreeTryBatchLeafWrite(rel, itupKey, &buf, first_sz, &batchBlocks)) {
+        if (!UBTreeTryBatchLeafWrite(rel, itupKey, &buf, first_sz, &batchBlocks, batchDir)) {
             /* Keep the exact descent's lock and stack. Do not retry a failed
              * hint in UBTreeDoInsert, and still coalesce a cold first leaf. */
             stack = UBTreeSearch(rel, itupKey, &buf, BT_WRITE);
