@@ -17,6 +17,7 @@
 #ifdef OG_DSTORE_MULTIWRITE_V3
 #include "executor/dstore_px_plan.h"
 #include "executor/dstore_px_join.h"
+#include "executor/dstore_px_stream.h"
 #endif
 #include "access/og_lake.h"
 #include "access/lake_view.h"
@@ -434,6 +435,12 @@ PlannedStmt* planner(Query* parse, int cursorOptions, ParamListInfo boundParams)
     const uint8 pxEligible = (parse->dstorePxEligible == 1 && pxCommonOk &&
         DstorePxCheckQuery(parse) == DstorePxResult::OK) ? 1 :
         ((parse->dstorePxEligible == 2 && pxCommonOk && DstorePxJoinCheckQuery(parse)) ? 2 : 0);
+    const int pxStreamMode = (pxCommonOk && u_sess->stream_cxt.global_obj == NULL && !IsInitdb)
+        ? DstorePxStreamGetMode() : 0;
+    const int pxStreamDop = (pxStreamMode > 0) ? DstorePxStreamGetDop() : 0;
+    const bool tryPxStream = (pxStreamMode > 0 && pxStreamDop >= 2 &&
+        DstorePxStreamQueryPrecheck(parse));
+    Query* pxStreamBackup = tryPxStream ? (Query*)copyObject(parse) : NULL;
 #endif
     PlannedStmt* result = NULL;
     instr_time starttime;
@@ -447,6 +454,97 @@ PlannedStmt* planner(Query* parse, int cursorOptions, ParamListInfo boundParams)
 
     INSTR_TIME_SET_CURRENT(starttime);
 
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    bool pxStreamChosen = false;
+    if (tryPxStream) {
+        const int savedQueryDop = u_sess->opt_cxt.query_dop;
+        const int savedQueryDopTmp = u_sess->attr.attr_sql.query_dop_tmp;
+        const bool savedSmpEnabled = u_sess->opt_cxt.smp_enabled;
+        const bool savedEnableStream = u_sess->attr.attr_sql.enable_stream_operator;
+        const bool savedForceSmp = u_sess->attr.attr_sql.enable_force_smp;
+        const bool savedEnableIdx = u_sess->attr.attr_sql.enable_indexscan;
+        const bool savedEnableIdxOnly = u_sess->attr.attr_sql.enable_indexonlyscan;
+        const bool savedEnableBitmap = u_sess->attr.attr_sql.enable_bitmapscan;
+        const bool savedEnableVec = u_sess->attr.attr_sql.enable_vector_engine;
+        const int savedMinCost = u_sess->attr.attr_sql.cost_param;
+        const double savedSmpThreadCost = u_sess->opt_cxt.smp_thread_cost;
+        const bool savedDopCost = u_sess->attr.attr_sql.enable_seqscan_dopcost;
+        MemoryContext savedCxt = CurrentMemoryContext;
+        PlannedStmt* candidate = NULL;
+
+        PG_TRY();
+        {
+            u_sess->opt_cxt.query_dop = pxStreamDop;
+            u_sess->attr.attr_sql.query_dop_tmp = pxStreamDop;
+            u_sess->opt_cxt.smp_enabled = true;
+            u_sess->attr.attr_sql.enable_stream_operator = true;
+            u_sess->attr.attr_sql.enable_vector_engine = false;
+            u_sess->attr.attr_sql.enable_seqscan_dopcost = true;
+            if (pxStreamMode == 2) {
+                /* force mode: ensure even small/unanalyzed tables generate parallel SeqScan + Streaming */
+                u_sess->opt_cxt.smp_thread_cost = 0.0;
+                u_sess->attr.attr_sql.enable_force_smp = true;
+                u_sess->attr.attr_sql.enable_indexscan = false;
+                u_sess->attr.attr_sql.enable_indexonlyscan = false;
+                u_sess->attr.attr_sql.enable_bitmapscan = false;
+            }
+            DstorePxStreamSetPlanning(true, pxStreamMode == 2);
+#ifdef PGXC
+            if ((IS_PGXC_COORDINATOR || IS_SINGLE_NODE) && !IsConnFromCoord()) {
+                candidate = pgxc_planner(parse, cursorOptions, boundParams);
+            } else
+#endif
+            {
+                candidate = (planner_hook != NULL) ?
+                    (*planner_hook)(parse, cursorOptions, boundParams) :
+                    standard_planner(parse, cursorOptions, boundParams);
+            }
+        }
+        PG_CATCH();
+        {
+            DstorePxStreamSetPlanning(false, false);
+            u_sess->opt_cxt.query_dop = savedQueryDop;
+            u_sess->attr.attr_sql.query_dop_tmp = savedQueryDopTmp;
+            u_sess->opt_cxt.smp_enabled = savedSmpEnabled;
+            u_sess->attr.attr_sql.enable_stream_operator = savedEnableStream;
+            u_sess->attr.attr_sql.enable_force_smp = savedForceSmp;
+            u_sess->attr.attr_sql.enable_indexscan = savedEnableIdx;
+            u_sess->attr.attr_sql.enable_indexonlyscan = savedEnableIdxOnly;
+            u_sess->attr.attr_sql.enable_bitmapscan = savedEnableBitmap;
+            u_sess->attr.attr_sql.enable_vector_engine = savedEnableVec;
+            u_sess->attr.attr_sql.cost_param = savedMinCost;
+            u_sess->opt_cxt.smp_thread_cost = savedSmpThreadCost;
+            u_sess->attr.attr_sql.enable_seqscan_dopcost = savedDopCost;
+            MemoryContextSwitchTo(savedCxt);
+            PG_RE_THROW();
+        }
+        PG_END_TRY();
+
+        DstorePxStreamSetPlanning(false, false);
+        u_sess->opt_cxt.query_dop = savedQueryDop;
+        u_sess->attr.attr_sql.query_dop_tmp = savedQueryDopTmp;
+        u_sess->opt_cxt.smp_enabled = savedSmpEnabled;
+        u_sess->attr.attr_sql.enable_stream_operator = savedEnableStream;
+        u_sess->attr.attr_sql.enable_force_smp = savedForceSmp;
+        u_sess->attr.attr_sql.enable_indexscan = savedEnableIdx;
+        u_sess->attr.attr_sql.enable_indexonlyscan = savedEnableIdxOnly;
+        u_sess->attr.attr_sql.enable_bitmapscan = savedEnableBitmap;
+        u_sess->attr.attr_sql.enable_vector_engine = savedEnableVec;
+        u_sess->attr.attr_sql.cost_param = savedMinCost;
+        u_sess->opt_cxt.smp_thread_cost = savedSmpThreadCost;
+        u_sess->attr.attr_sql.enable_seqscan_dopcost = savedDopCost;
+
+        if (candidate != NULL && DstorePxStreamValidatePlan(candidate, pxStreamDop)) {
+            result = candidate;
+            pxStreamChosen = true;
+        } else {
+            /* Fail-closed fallback: re-plan cleanly on the untouched Query copy. */
+            parse = pxStreamBackup;
+        }
+    }
+    if (!pxStreamChosen)
+#endif
+    {
 #ifdef PGXC
     /*
      * streaming engine hook for agg rewrite.
@@ -467,11 +565,12 @@ PlannedStmt* planner(Query* parse, int cursorOptions, ParamListInfo boundParams)
 #endif
         result = (planner_hook != NULL)?
 		(*planner_hook)(parse, cursorOptions, boundParams) : standard_planner(parse, cursorOptions, boundParams);
+    }
 
     totaltime += elapsed_time(&starttime);
     result->plannertime = totaltime;
 #ifdef OG_DSTORE_MULTIWRITE_V3
-    result->dstorePxEligible = pxEligible;
+    result->dstorePxEligible = pxStreamChosen ? 3 : pxEligible;
 #endif
     if (u_sess->attr.attr_common.max_datanode_for_plan > 0 && IS_PGXC_COORDINATOR && !IsConnFromCoord()) {
         GetRemoteQuery(result, NULL);

@@ -1312,11 +1312,14 @@ static bool ReceiveFrame(PxComm* conn, uint8* opcode, void* buf, uint32 capacity
                 continue;
             }
             if (frame->header[2] != wire::TRIAL_VERSION) {
-                /* During abort control drain, discard any in-flight 0x83 credit
+                /* During abort control drain, discard any in-flight 0x83 control
                  * frame queued ahead of terminal CANCEL or CLOSED(1). */
                 if (state->extExchange && controlOnly && state->aborting &&
                     frame->header[2] == extwire::EXT_VERSION &&
-                    frame->header[3] == extwire::EXT_XCHG_CREDIT) {
+                    (frame->header[3] == extwire::EXT_XCHG_CREDIT ||
+                     frame->header[3] == extwire::EXT_STREAM_READY ||
+                     frame->header[3] == extwire::EXT_STREAM_STOP ||
+                     frame->header[3] == extwire::EXT_STREAM_ERROR)) {
                     pfree_ext(frame->body);
                     ++frame->seq;
                     frame->used = 0;

@@ -331,6 +331,13 @@ static const struct config_enum_entry dstore_px_join_policies[] = {
     {NULL, 0, false}
 };
 
+static const struct config_enum_entry dstore_px_stream_modes[] = {
+    {"off", 0, false},
+    {"auto", 1, false},
+    {"force", 2, false},
+    {NULL, 0, false}
+};
+
 /* Each GUC supplies its own minimum and maximum. */
 static bool check_dstore_px_power_of_two(int* value, void**, GucSource)
 {
@@ -3964,6 +3971,14 @@ static void InitSqlConfigureNamesEnum()
             gettext_noop("Allowed values are auto, repartition and broadcast.")},
             (int*)MemoryContextAllocZero(SESS_GET_MEM_CXT_GROUP(MEMORY_CONTEXT_CBB), sizeof(int)),
             0, dstore_px_join_policies, NULL, NULL, NULL},
+        {{"dstore_px_stream_mode",
+            PGC_USERSET,
+            NODE_ALL,
+            QUERY_TUNING_METHOD,
+            gettext_noop("Controls GaussDB-style distributed Streaming plan execution over DStore PX."),
+            gettext_noop("Default off preserves frozen v1/PX-10/PX-11 behavior. Allowed values: off, auto, force.")},
+            (int*)MemoryContextAllocZero(SESS_GET_MEM_CXT_GROUP(MEMORY_CONTEXT_CBB), sizeof(int)),
+            0, dstore_px_stream_modes, NULL, NULL, NULL},
 #endif
         {{"plan_cache_mode",
             PGC_USERSET,

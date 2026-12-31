@@ -37,6 +37,9 @@
 #include "distributelayer/streamTransportComm.h"
 #include "executor/exec/execStream.h"
 #include "executor/executor.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_stream.h"
+#endif
 #include "executor/node/nodeRecursiveunion.h"
 #include "executor/tuptable.h"
 #include "gssignal/gs_signal.h"
@@ -234,7 +237,9 @@ void StreamProducer::init(TupleDesc desc, StreamTxnContext txnCxt, ParamListInfo
 
     m_databaseName = get_database_name(u_sess->proc_cxt.MyDatabaseId);
     /*  Use the login username but not the current username in stream for inner connection. */
-    m_userName = u_sess->proc_cxt.MyProcPort->user_name;
+    m_userName = (u_sess->proc_cxt.MyProcPort != NULL && u_sess->proc_cxt.MyProcPort->user_name != NULL)
+        ? u_sess->proc_cxt.MyProcPort->user_name
+        : GetUserNameFromId(GetUserId());
     m_wlmParams = u_sess->wlm_cxt->wlm_params;
     m_explain_thread_id = u_sess->instr_cxt.gs_query_id->procId;
     m_explain_track = u_sess->exec_cxt.need_track_resource;
@@ -1025,6 +1030,12 @@ void StreamProducer::netStatusSave(int nthChannel)
  */
 void StreamProducer::localBroadCastStream(TupleTableSlot* tuple)
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (DstorePxStreamIsGroupActive(m_nodeGroup)) {
+        (void)DstorePxStreamSendBroadcast(m_nodeGroup, m_key.planNodeId, m_key.smpIdentifier, tuple);
+        return;
+    }
+#endif
     for (int i = 0; i < m_connNum; i++) {
         sendByMemory(tuple, NULL, i);
     }
@@ -1054,6 +1065,12 @@ void StreamProducer::localRedistributeStream(TupleTableSlot* tuple)
     Assert(m_sharedContext != NULL);
 
     (this->*m_channelCalFun)(tuple);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (DstorePxStreamIsGroupActive(m_nodeGroup)) {
+        (void)DstorePxStreamSendRedistribute(m_nodeGroup, m_key.planNodeId, m_key.smpIdentifier, tuple);
+        return;
+    }
+#endif
 
     sendByMemory(tuple, NULL, m_locator[0]);
 }
@@ -1083,6 +1100,13 @@ void StreamProducer::localRedistributeStream(VectorBatch* batch)
  */
 void StreamProducer::localRoundRobinStream(TupleTableSlot* tuple)
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (DstorePxStreamIsGroupActive(m_nodeGroup)) {
+        (void)DstorePxStreamSendRoundRobin(
+            m_nodeGroup, m_key.planNodeId, m_key.smpIdentifier, tuple, m_parallel_desc.consumerDop == 1);
+        return;
+    }
+#endif
     sendByMemory(tuple, NULL, m_roundRobinIdx);
 
     /* Update roundrobin index. */
@@ -1252,6 +1276,9 @@ void StreamProducer::redistribute_ctid_tuple_channel(TupleTableSlot* tuple)
         hashValue = u_sess->stream_cxt.smp_id * BUCKETDATALEN;
     }
 
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    DstorePxStreamSetLastHash(hashValue);
+#endif
     m_locator[0] =
         ChannelLocalizer<LOCAL_DISTRIBUTE>(hashValue, m_parallel_desc.consumerDop,
         list_length(m_consumerNodes->nodeList));
@@ -1319,6 +1346,9 @@ void StreamProducer::redistributeTupleChannel(TupleTableSlot* tuple)
         }
     }
 
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    DstorePxStreamSetLastHash(hashValue);
+#endif
     m_locator[0] = ChannelLocalizer<distrType>(
         hashValue, m_parallel_desc.consumerDop, list_length(m_consumerNodes->nodeList));
 }
@@ -1363,6 +1393,9 @@ void StreamProducer::redistributeTupleChannelWithExpr(TupleTableSlot* tuple)
 
     MemoryContextSwitchTo(oldContext);
 
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    DstorePxStreamSetLastHash(hashValue);
+#endif
     m_locator[0] = ChannelLocalizer<distrType>(
         hashValue, m_parallel_desc.consumerDop, list_length(m_consumerNodes->nodeList));
 }
@@ -1730,6 +1763,13 @@ void StreamProducer::reportError()
 
     m_nodeGroup->saveProducerEdata();
 
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (DstorePxStreamIsGroupActive(m_nodeGroup)) {
+        DstorePxStreamNotifyLocalError(m_nodeGroup);
+        return;
+    }
+#endif
+
     /* For dummy stream, we create producer only for initing child stream thread. */
     if (STREAM_IS_LOCAL_NODE(m_parallel_desc.distriType) && !m_isDummy) {
         for (int i = 0; i < m_connNum; i++) {
@@ -1961,6 +2001,12 @@ void StreamProducer::sendByMemory(TupleTableSlot* tuple, VectorBatch* batchSrc, 
  */
 void StreamProducer::finalizeLocalStream()
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (DstorePxStreamIsGroupActive(m_nodeGroup)) {
+        (void)DstorePxStreamFinalizeProducer(m_nodeGroup, m_key.planNodeId, m_key.smpIdentifier);
+        return;
+    }
+#endif
     if (NULL == m_sharedContext)
         return;
     gs_memory_send_finish(m_sharedContext, m_connNum);

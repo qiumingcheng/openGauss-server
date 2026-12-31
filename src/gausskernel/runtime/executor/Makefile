@@ -51,7 +51,7 @@ OBJS = execAmi.o execCurrent.o execGrouping.o execJunk.o execMain.o \
        nodeExtensible.o route.o nodeTrainModel.o db4ai_common.o spiDbesql.o \
        nodeProjectSet.o nodeSortGroup.o nodeAssertOp.o nodeSequence.o nodeSplitUpdate.o \
        nodeShareInputScan.o nodeSpqSeqscan.o nodeSpqIndexscan.o nodeSpqIndexonlyscan.o nodeSpqBitmapHeapscan.o \
-       nodeTableFuncscan.o dstore_px_exec.o dstore_px_plan.o dstore_px_cache.o dstore_px_local.o dstore_px_exchange.o dstore_px_join.o
+       nodeTableFuncscan.o dstore_px_exec.o dstore_px_plan.o dstore_px_cache.o dstore_px_local.o dstore_px_exchange.o dstore_px_join.o dstore_px_stream.o
 
 override CPPFLAGS += -D__STDC_FORMAT_MACROS
 

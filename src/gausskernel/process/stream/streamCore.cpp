@@ -24,6 +24,9 @@
 
 #include "postgres.h"
 #include "access/og_lake.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_stream.h"
+#endif
 #include "knl/knl_variable.h"
 #ifdef PGXC
 #include "commands/trigger.h"
@@ -997,6 +1000,9 @@ void StreamNodeGroup::saveProducerEdata()
     m_producerEdata = CopyErrorData();
 
     (void)gs_compare_and_swap_32(&m_edataWriteProtect, EDATA_WRITE_START, EDATA_WRITE_FINISH);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    DstorePxStreamNotifyLocalError(this);
+#endif
 }
 
 /*
@@ -1199,12 +1205,16 @@ void StreamNodeGroup::deInit(StreamObjStatus status)
             saveQuit = true;
         streamLock1.unLock();
 
-        pg_usleep(1000);
+        if (!saveQuit)
+            pg_usleep(200);
     } while (saveQuit == false);
 
     /* No worker can still dereference shared lake descriptors after the
      * preceding join. Release main-thread read views before context deletion. */
     LakeReleaseStreamBindings(this);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    DstorePxStreamRelease(this, (int)status);
+#endif
     /* release the socket in case not release. */
     foreach (cell, m_streamProducerList) {
         producer = (StreamProducer*)lfirst(cell);

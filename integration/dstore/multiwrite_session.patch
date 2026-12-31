@@ -1,33 +1,39 @@
 --- a/dstore_row.inc
 +++ b/dstore_row.inc
-@@ -3,5 +3,5 @@
+@@ -2,7 +2,7 @@
+  * This entry is also used by callers that bypass tableam (native lake, COPY).
   * The SQL relation's relfilenode is a generation ID, not a data file.
   */
 -#include "../../../../../integration/dstore/row_protocol.h"
 +#include "row_protocol.h"
  #include <sys/socket.h>
  #include <sys/un.h>
-@@ -28,7 +28,7 @@
+ 
+@@ -27,9 +27,9 @@
+  * worker's decision mutex. Publish the SQL decision before releasing it.
   * A restart also discards every live SQL snapshot. */
  static TransactionId latestRowCommit = InvalidTransactionId;
 -static THR_LOCAL RowState state = {-1, 0, false, false, false, 0, NULL, false, InvalidCommandId};
--
--static void resetRow()
 +#include "multiwrite_session.inc"
-+
+ 
+-static void resetRow()
 +static void resetRow(RowState& state)
  {
      if (state.fd >= 0)
-@@ -43,5 +43,5 @@
+         close(state.fd);
+@@ -42,7 +42,7 @@
+     state.dirty = state.failed = false;
  }
-
+ 
 -static bool rowIO(void *ptr, Size n, bool output)
 +static bool rowIO(RowState& state, void *ptr, Size n, bool output)
  {
      char *p = (char *)ptr;
-@@ -60,26 +60,34 @@
+     while (n > 0) {
+@@ -59,28 +59,36 @@
+     return true;
  }
-
+ 
 +static bool rowIO(void *ptr, Size n, bool output)
 +{
 +    RowState* state = findRowState();
@@ -43,7 +49,7 @@
          ereport(ERROR, (errcode(ERRCODE_IO_ERROR), errmsg("lost DStore row transaction")));
      }
  }
-
+ 
 -static bool rowControl(RowOp op, int level = 0, uint64 xid = 0)
 +static bool rowControl(RowState& state, RowOp op, int level = 0, uint64 xid = 0)
  {
@@ -53,11 +59,10 @@
 +    return !state.failed && rowIO(state, &q, sizeof(q), true) && rowIO(state, &r, sizeof(r), false) &&
             r.code == 0 && r.bytes == 0;
  }
-
+ 
 -static void rowFinish(XactEvent event, void *)
--{
 +static void rowFinish(XactEvent event, void *arg)
-+{
+ {
 +    RowState& state = *static_cast<RowState*>(arg);
      if (event == XACT_EVENT_ABORT) {
          if (state.fd >= 0)
@@ -67,7 +72,9 @@
 +        resetRow(state);
      } else if (event == XACT_EVENT_PRE_PREPARE && state.fd >= 0) {
          ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("DStore row transactions cannot be prepared")));
-@@ -91,24 +99,32 @@
+     }
+@@ -90,33 +98,42 @@
+  * after all callbacks. The openGauss commit record is the durable decision. */
  void stageRows()
  {
 -    if (!state.registered)
@@ -92,7 +99,7 @@
 -    rowCheck(rowControl(STAGE, 0, GetTopTransactionId()));
 +    rowCheck(rowControl(state, STAGE, 0, GetTopTransactionId()));
  }
-
+ 
  void finishRows()
  {
 +    RowState* current = findRowState();
@@ -107,30 +114,30 @@
 +        resetRow(state);
          if (!ok)
              ereport(WARNING, (errmsg("DStore commit acknowledgment lost, recovery required on next access")));
-@@ -116,6 +132,7 @@
+     }
  }
-
+ 
 -static void rowSubFinish(SubXactEvent event, SubTransactionId, SubTransactionId, void *)
--{
 +static void rowSubFinish(SubXactEvent event, SubTransactionId, SubTransactionId, void *arg)
-+{
+ {
 +    RowState& state = *static_cast<RowState*>(arg);
      if (event == SUBXACT_EVENT_ABORT_SUB) {
          state.fresh = false;
-@@ -126,5 +143,5 @@
+         state.epqTid = 0;
+@@ -125,23 +142,19 @@
+     if (state.fd < 0 || state.failed || state.depth < 2 || state.depth != GetCurrentTransactionNestLevel())
          return;
      if (event == SUBXACT_EVENT_COMMIT_SUB || event == SUBXACT_EVENT_ABORT_SUB) {
 -        if (!rowControl(event == SUBXACT_EVENT_ABORT_SUB ? ROLLBACK_TO : RELEASE_SAVE, state.depth))
 +        if (!rowControl(state, event == SUBXACT_EVENT_ABORT_SUB ? ROLLBACK_TO : RELEASE_SAVE, state.depth))
              state.failed = true;
          --state.depth;
-@@ -132,15 +149,11 @@
+     }
  }
-
+ 
 -static void rowConnect()
--{
 +static RowState& rowConnect()
-+{
+ {
 +    RowState& state = useRowState();
      rowCheck(!state.failed);
      if (state.fd < 0) {
@@ -144,27 +151,33 @@
 -        }
          sockaddr_un addr = {};
          addr.sun_family = AF_UNIX;
-@@ -166,5 +179,5 @@
+         int rc = snprintf_s(addr.sun_path, sizeof(addr.sun_path), sizeof(addr.sun_path)-1,
+@@ -165,13 +178,13 @@
+                 state.failed = true;
                  ereport(ERROR, (errcode(ERRCODE_OBJECT_IN_USE), errmsg("DStore commit is still in progress")));
              }
 -            rowCheck(rowControl(TransactionIdDidCommit(prior) ? RECOVER_COMMIT : RECOVER_ABORT, 0, prior));
 +            rowCheck(rowControl(state, TransactionIdDidCommit(prior) ? RECOVER_COMMIT : RECOVER_ABORT, 0, prior));
          }
          state.depth = 1;
-@@ -172,5 +185,5 @@
+     }
      while (state.depth < GetCurrentTransactionNestLevel()) {
          ++state.depth;
 -        rowCheck(rowControl(SAVE, state.depth));
 +        rowCheck(rowControl(state, SAVE, state.depth));
      }
-
-@@ -194,4 +207,5 @@
+ 
+     // Pin the engine snapshot before checking the SQL snapshot. If a mixed
+@@ -193,6 +206,7 @@
+         }
          state.boundCid = cid;
      }
 +    return state;
  }
-
-@@ -215,5 +229,8 @@
+ 
+ static void rowSetTid(ItemPointer item, uint64 raw)
+@@ -214,7 +228,10 @@
+ 
  void rowFresh(bool fresh)
  {
 -    state.fresh = fresh;
@@ -173,43 +186,298 @@
 +    else if (RowState* state = findRowState())
 +        state->fresh = false;
  }
-
-@@ -223,5 +240,5 @@
+ 
+ static void rowRequest(Relation rel, RowOp op, ItemPointer item, HeapTuple tuple, uint32 param = 0)
+@@ -222,7 +239,7 @@
+     if (tuple && (tuple->t_len > MAX_ROW || HeapTupleHasExternal(tuple)))
          ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                          errmsg("DStore row requires an inline tuple of at most %u bytes", MAX_ROW)));
 -    rowConnect();
 +    RowState& state = rowConnect();
      RowCommand q = {item ? rowGetTid(item) : 0, op, rel->rd_node.dbNode, rel->rd_node.relNode,
                      GetCurrentCommandId(true), tuple ? tuple->t_len : 0, param};
-@@ -291,4 +308,5 @@
+     // Carry the SQL writer identity alongside the DStore MVCC version.
+@@ -290,6 +307,7 @@
+ 
  static TM_Result rowModify(Relation rel, RowOp op, ItemPointer item, HeapTuple tup, TM_FailureData *failure = NULL, bool noWait = false)
  {
 +    RowState& state = useRowState();
      bool epq = item && rowGetTid(item) == state.epqTid;
      HeapTupleData prior = {};
-@@ -341,4 +359,5 @@
+     HeapTuple old = NULL;
+@@ -340,6 +358,7 @@
+ 
  static void rowRemember(HeapTuple t)
  {
 +    RowState& state = useRowState();
      MemoryContext save = MemoryContextSwitchTo(u_sess->top_transaction_mem_cxt);
      state.epqTid = rowGetTid(&t->t_self);
+     if (state.epqTuple)
+@@ -357,11 +376,28 @@
+     return t;
+ }
+ 
++struct RowScanBuf {
++    char data[65536];
++    Size pos;
++    Size len;
++};
++
+ struct RowScan {
+     MemoryContext memory;
+     List *tuples;
+     ListCell *next;
+     bool started;
++    int pxPlanNodeId;
++    bool pxRewind;
++    bool pxActive;
++    bool pxCached;
++    bool pxEof;
++    int pxFd;
++    uint64 pxUpperRows;
++    uint64 pxScanned;
++    RowScanBuf *pxBuf;
++    HeapTuple pxTuple;
++    uint32 pxTupleCap;
+ };
+ 
+ static RowScan *rowScan(TableScanDesc desc)
+@@ -369,17 +405,212 @@
+     return (RowScan *)((HeapScanDesc)desc + 1);
+ }
+ 
++static bool rowBufRead(RowState& state, RowScanBuf* buf, void* ptr, Size n)
++{
++    char* p = (char*)ptr;
++    while (n > 0) {
++        Size avail = buf->len - buf->pos;
++        if (avail == 0) {
++            ssize_t done = recv(state.fd, buf->data, sizeof(buf->data), 0);
++            if (done < 0 && errno == EINTR)
++                continue;
++            if (done <= 0) {
++                state.failed = true;
++                return false;
++            }
++            buf->pos = 0;
++            buf->len = (Size)done;
++            avail = buf->len;
++        }
++        Size take = n < avail ? n : avail;
++        errno_t rc = memcpy_s(p, n, buf->data + buf->pos, take);
++        securec_check(rc, "", "");
++        buf->pos += take;
++        p += take;
++        n -= take;
++    }
++    return true;
++}
++
++static HeapTuple rowReceiveScan(RowState& state, RowScanBuf* buf, Relation rel)
++{
++    RowReply r;
++    rowCheck(rowBufRead(state, buf, &r, sizeof(r)) && !r.code && r.bytes <= MAX_ROW);
++    if (!r.bytes) {
++        rowCheck(buf->pos == buf->len);
++        return NULL;
++    }
++    rowCheck(r.bytes >= SizeofHeapTupleHeader);
++    HeapTuple t = (HeapTuple)palloc0(HEAPTUPLESIZE + r.bytes);
++    t->t_data = (HeapTupleHeader)((char*)t + HEAPTUPLESIZE);
++    t->t_len = r.bytes;
++    t->tupTableType = HEAP_TUPLE;
++    rowCheck(rowBufRead(state, buf, t->t_data, r.bytes) && t->t_data->t_hoff <= r.bytes &&
++             HeapTupleHeaderGetNatts(t->t_data, RelationGetDescr(rel)) <= (uint32)RelationGetDescr(rel)->natts);
++    t->t_tableOid = RelationGetRelid(rel);
++    t->t_bucketId = RelationGetBktid(rel);
++    rowSetTid(&t->t_self, r.tid);
++    t->t_data->t_ctid = t->t_self;
++    t->t_data->t_infomask &= ~HEAP_XACT_MASK;
++    t->t_data->t_infomask |= HEAP_XMIN_COMMITTED | HEAP_XMAX_INVALID;
++    TransactionId writer = FrozenTransactionId;
++    if (HeapTupleHeaderGetRawCommandId(t->t_data) == ROW_MAGIC) {
++        errno_t rc = memcpy_s(&writer, sizeof(writer), t->t_data, sizeof(writer));
++        securec_check(rc, "", "");
++        t->t_xid_base = writer - FirstNormalTransactionId;
++    }
++    HeapTupleSetXmin(t, writer);
++    HeapTupleSetXmax(t, InvalidTransactionId);
++    HeapTupleHeaderSetCmin(t->t_data, 0);
++    return t;
++}
++
++static bool rowPxBufRead(int fd, RowScanBuf* buf, void* ptr, Size n)
++{
++    char* p = (char*)ptr;
++    while (n > 0) {
++        Size avail = buf->len - buf->pos;
++        if (avail == 0) {
++            CHECK_FOR_INTERRUPTS();
++            ssize_t done = recv(fd, buf->data, sizeof(buf->data), 0);
++            if (done < 0 && errno == EINTR)
++                continue;
++            if (done <= 0)
++                return false;
++            buf->pos = 0;
++            buf->len = (Size)done;
++            avail = buf->len;
++        }
++        Size take = n < avail ? n : avail;
++        errno_t rc = memcpy_s(p, n, buf->data + buf->pos, take);
++        securec_check(rc, "", "");
++        buf->pos += take;
++        p += take;
++        n -= take;
++    }
++    return true;
++}
++
++static HeapTuple rowReceivePxTuple(RowScan* scan, Relation rel, bool allocateFresh)
++{
++    RowReply r;
++    if (!rowPxBufRead(scan->pxFd, scan->pxBuf, &r, sizeof(r)) || r.code != 0 || r.bytes > MAX_ROW)
++        ereport(ERROR, (errcode(ERRCODE_IO_ERROR), errmsg("DStore PX stream range scan read failed")));
++    if (!r.bytes) {
++        if (r.tid != scan->pxScanned || scan->pxBuf->pos != scan->pxBuf->len)
++            ereport(ERROR, (errcode(ERRCODE_IO_ERROR), errmsg("DStore PX stream range scan EOF mismatch")));
++        return NULL;
++    }
++    if (r.bytes < SizeofHeapTupleHeader || scan->pxScanned >= scan->pxUpperRows)
++        ereport(ERROR, (errcode(ERRCODE_IO_ERROR), errmsg("DStore PX stream range scan row bounds exceeded")));
++    HeapTuple t = NULL;
++    if (allocateFresh) {
++        t = (HeapTuple)MemoryContextAllocZero(scan->memory, HEAPTUPLESIZE + r.bytes);
++    } else {
++        if (scan->pxTuple == NULL || scan->pxTupleCap < r.bytes) {
++            uint32 cap = scan->pxTupleCap ? scan->pxTupleCap : 256U;
++            while (cap < r.bytes)
++                cap = (cap <= MAX_ROW / 2) ? (cap * 2) : MAX_ROW;
++            if (scan->pxTuple != NULL)
++                pfree(scan->pxTuple);
++            scan->pxTuple = (HeapTuple)MemoryContextAllocZero(scan->memory, HEAPTUPLESIZE + cap);
++            scan->pxTupleCap = cap;
++        } else {
++            errno_t zrc = memset_s(scan->pxTuple, HEAPTUPLESIZE, 0, HEAPTUPLESIZE);
++            securec_check(zrc, "", "");
++        }
++        t = scan->pxTuple;
++    }
++    t->t_data = (HeapTupleHeader)((char*)t + HEAPTUPLESIZE);
++    t->t_len = r.bytes;
++    t->tupTableType = HEAP_TUPLE;
++    if (!rowPxBufRead(scan->pxFd, scan->pxBuf, t->t_data, r.bytes) || t->t_data->t_hoff > r.bytes ||
++        HeapTupleHeaderGetNatts(t->t_data, RelationGetDescr(rel)) > (uint32)RelationGetDescr(rel)->natts)
++        ereport(ERROR, (errcode(ERRCODE_IO_ERROR), errmsg("DStore PX stream range scan tuple invalid")));
++    t->t_tableOid = RelationGetRelid(rel);
++    t->t_bucketId = RelationGetBktid(rel);
++    rowSetTid(&t->t_self, r.tid);
++    t->t_data->t_ctid = t->t_self;
++    t->t_data->t_infomask &= ~HEAP_XACT_MASK;
++    t->t_data->t_infomask |= HEAP_XMIN_COMMITTED | HEAP_XMAX_INVALID;
++    TransactionId writer = FrozenTransactionId;
++    if (HeapTupleHeaderGetRawCommandId(t->t_data) == ROW_MAGIC) {
++        errno_t rc = memcpy_s(&writer, sizeof(writer), t->t_data, sizeof(writer));
++        securec_check(rc, "", "");
++        t->t_xid_base = writer - FirstNormalTransactionId;
++    }
++    HeapTupleSetXmin(t, writer);
++    HeapTupleSetXmax(t, InvalidTransactionId);
++    HeapTupleHeaderSetCmin(t->t_data, 0);
++    ++scan->pxScanned;
++    return t;
++}
++
+ static HeapTuple rowNext(TableScanDesc desc, ScanDirection direction)
+ {
+     RowScan *scan = rowScan(desc);
+     if (!ScanDirectionIsForward(direction))
+         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("DStore row scan requires forward direction")));
++    if (scan->pxPlanNodeId > 0 && DstorePxStreamIsActive()) {
++        if (!scan->started) {
++            if (DstorePxStreamBeginScan(scan->pxPlanNodeId, desc->rs_rd->rd_node.dbNode,
++                                        desc->rs_rd->rd_node.relNode, &scan->pxFd, &scan->pxUpperRows)) {
++                scan->pxActive = true;
++                scan->pxEof = false;
++                scan->pxScanned = 0;
++                scan->pxBuf = (RowScanBuf*)MemoryContextAlloc(scan->memory, sizeof(RowScanBuf));
++                scan->pxBuf->pos = 0;
++                scan->pxBuf->len = 0;
++                if (scan->pxRewind) {
++                    MemoryContext old = MemoryContextSwitchTo(scan->memory);
++                    HeapTuple t;
++                    while ((t = rowReceivePxTuple(scan, desc->rs_rd, true)) != NULL)
++                        scan->tuples = lappend(scan->tuples, t);
++                    scan->pxEof = true;
++                    DstorePxStreamEndScan(scan->pxPlanNodeId, scan->pxScanned, true);
++                    pfree(scan->pxBuf);
++                    scan->pxBuf = NULL;
++                    scan->pxCached = true;
++                    scan->next = list_head(scan->tuples);
++                    scan->started = true;
++                    MemoryContextSwitchTo(old);
++                } else {
++                    scan->started = true;
++                }
++            }
++        }
++        if (scan->pxActive && !scan->pxCached) {
++            while (!scan->pxEof) {
++                HeapTuple t = rowReceivePxTuple(scan, desc->rs_rd, false);
++                if (t == NULL) {
++                    scan->pxEof = true;
++                    DstorePxStreamEndScan(scan->pxPlanNodeId, scan->pxScanned, true);
++                    return NULL;
++                }
++                bool valid = true;
++                if (desc->rs_nkeys) {
++                    HeapKeyTest(t, ((HeapScanDesc)desc)->rs_tupdesc, desc->rs_nkeys, desc->rs_key, valid);
++                }
++                if (valid) {
++                    ((HeapScanDesc)desc)->rs_ctup = *t;
++                    return t;
++                }
++            }
++            return NULL;
++        }
++    }
+     if (!scan->started) {
+         MemoryContext old = MemoryContextSwitchTo(scan->memory);
+         rowRequest(desc->rs_rd, SCAN, NULL, NULL);
++        RowState* state = findRowState();
++        rowCheck(state != NULL);
++        RowScanBuf* buf = (RowScanBuf*)palloc(sizeof(RowScanBuf));
++        buf->pos = 0;
++        buf->len = 0;
+         HeapTuple t;
+-        while ((t = rowReceive(desc->rs_rd)) != NULL)
++        while ((t = rowReceiveScan(*state, buf, desc->rs_rd)) != NULL)
+             scan->tuples = lappend(scan->tuples, t);
++        pfree(buf);
+         scan->next = list_head(scan->tuples);
+         scan->started = true;
+         MemoryContextSwitchTo(old);
 --- a/dstore_index.inc
 +++ b/dstore_index.inc
-@@ -15,5 +15,5 @@
+@@ -14,7 +14,7 @@
+ 
  static void indexCommand(Relation index, RowOp op, ItemPointer tid, int64 value, uint32 flags)
  {
 -    rowConnect();
 +    RowState& state = rowConnect();
      if (state.fresh)
          flags |= 0x80000000U;
-@@ -63,5 +63,5 @@
+     if (index->rd_index->indisunique)
+@@ -62,7 +62,7 @@
+     TableScanDesc scan = heap_beginscan(heap, GetLatestSnapshot(), 0, NULL);
      HeapTuple tup;
      while ((tup = heap_getnext(scan, ForwardScanDirection)) != NULL) {
 -        state.dirty = true;
 +        useRowState().dirty = true;
          keyChange(index, heap, tup, INDEX_ADD);
          result->heap_tuples++;
-@@ -124,5 +124,12 @@
+         result->index_tuples++;
+@@ -123,6 +123,13 @@
+         uint32 flags = 0;
          if (scan->numberOfKeys) {
              ScanKey k = scan->keyData;
 +            // A strict comparison against a NULL bind cannot match a row.

@@ -209,7 +209,9 @@ static void InitStreamThread()
         ExtractProduerSkewInfo();
         t_thrd.proc_cxt.PostInit->SetDatabaseAndUser(
             u_sess->stream_cxt.producer_obj->getDbName(), InvalidOid, u_sess->stream_cxt.producer_obj->getUserName());
-        repair_guc_variables();
+        if (KNL_UTILS_GUC_FIELD(&u_sess->utils_cxt, sync_guc_variables) != NULL) {
+            repair_guc_variables();
+        }
     }
     t_thrd.proc_cxt.PostInit->InitStreamWorker();
 
@@ -294,10 +296,14 @@ void ExtractProduerInfo()
     securec_check_ss(ret, "\0", "\0");
 
     /* Get the node group information */
-    t_thrd.wlm_cxt.thread_node_group = WLMGetNodeGroupFromHTAB(g_wlm_params->ngroup);
+    const char* ngroupName = (g_wlm_params->ngroup[0] != '\0') ? g_wlm_params->ngroup : "installation";
+    t_thrd.wlm_cxt.thread_node_group = WLMGetNodeGroupFromHTAB(ngroupName);
+    if (t_thrd.wlm_cxt.thread_node_group == NULL && strcmp(ngroupName, "installation") != 0) {
+        t_thrd.wlm_cxt.thread_node_group = WLMGetNodeGroupFromHTAB("installation");
+    }
     if (t_thrd.wlm_cxt.thread_node_group == NULL) {
         ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
-            errmsg("Can't get the %s logic cluster information by hash table.", g_wlm_params->ngroup)));
+            errmsg("Can't get the %s logic cluster information by hash table.", ngroupName)));
     }
     t_thrd.wlm_cxt.thread_climgr = &t_thrd.wlm_cxt.thread_node_group->climgr;
     t_thrd.wlm_cxt.thread_srvmgr = &t_thrd.wlm_cxt.thread_node_group->srvmgr;
@@ -328,7 +334,7 @@ void ExtractProduerInfo()
 
     /* stream workers share the same session memory entry as their parents */
     t_thrd.shemem_ptr_cxt.mySessionMemoryEntry = u_sess->stream_cxt.producer_obj->getSessionMemory();
-    if (t_thrd.proc != NULL) {
+    if (t_thrd.proc != NULL && t_thrd.shemem_ptr_cxt.mySessionMemoryEntry != NULL) {
         t_thrd.proc->sessMemorySessionid = u_sess->stream_cxt.producer_obj->getParentSessionid();
         Assert(t_thrd.proc->sessMemorySessionid == t_thrd.shemem_ptr_cxt.mySessionMemoryEntry->sessionid);
     }

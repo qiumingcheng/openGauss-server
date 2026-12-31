@@ -16,6 +16,7 @@
 #ifdef OG_DSTORE_MULTIWRITE_V3
 #include "executor/dstore_px_exec.h"
 #include "executor/dstore_px_join.h"
+#include "executor/dstore_px_stream.h"
 #endif
 #include "../../../../integration/dstore/row_protocol.h"
 #include "executor/node/nodeAnnIndexscan.h"
@@ -952,6 +953,10 @@ static void ExplainDstorePx(ExplainState* es, QueryDesc* desc)
     PlannedStmt* stmt = desc->plannedstmt;
     if (!stmt || stmt->commandType != CMD_SELECT || es->plan)
         return;
+    if (stmt->dstorePxEligible == 3) {
+        DstorePxStreamExplainFooter(es, desc);
+        return;
+    }
     if (stmt->dstorePxEligible == 2) {
         const char* extVal = GetConfigOption("dstore_px_ext_mode", true, false);
         if (extVal != NULL && strcmp(extVal, "on") == 0) {
@@ -1281,9 +1286,22 @@ void ExplainOnePlan(
     }
 
     /* Create textual dump of plan tree */
-    ExplainPrintPlan(es, queryDesc);
 #ifdef OG_DSTORE_MULTIWRITE_V3
+    DstorePxStreamExplainEnter(queryDesc->plannedstmt);
+    PG_TRY();
+    {
+        ExplainPrintPlan(es, queryDesc);
+    }
+    PG_CATCH();
+    {
+        DstorePxStreamExplainLeave();
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+    DstorePxStreamExplainLeave();
     ExplainDstorePx(es, queryDesc);
+#else
+    ExplainPrintPlan(es, queryDesc);
 #endif
 
     /* Print post-plan-tree explanation info, if there is any. */

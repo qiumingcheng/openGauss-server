@@ -50,6 +50,9 @@
 #include "access/ustore/knl_uscan.h"
 #include "optimizer/var.h"
 #include "optimizer/tlist.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_stream.h"
+#endif
 
 static TupleTableSlot* ExecSeqScan(PlanState* state);
 extern void StrategyGetRingPrefetchQuantityAndTrigger(BufferAccessStrategy strategy, int* quantity, int* trigger);
@@ -546,7 +549,29 @@ TableScanDesc BeginScanRelation(SeqScanState* node, Relation relation, Transacti
 
         current_scan_desc = UHeapBeginScan(relation, scanSnap, 0, NULL);
     } else {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+        if (node != NULL && node->ps.plan != NULL &&
+            (DstorePxStreamIsActive() ||
+             (node->ps.state != NULL && node->ps.state->es_plannedstmt != NULL &&
+              node->ps.state->es_plannedstmt->dstorePxEligible == 3))) {
+            DstorePxStreamSetCurrentScan(node->ps.plan->plan_node_id, (eflags & EXEC_FLAG_REWIND) != 0);
+            PG_TRY();
+            {
+                current_scan_desc = InitBeginScan(node, relation);
+            }
+            PG_CATCH();
+            {
+                DstorePxStreamSetCurrentScan(0, false);
+                PG_RE_THROW();
+            }
+            PG_END_TRY();
+            DstorePxStreamSetCurrentScan(0, false);
+        } else {
+            current_scan_desc = InitBeginScan(node, relation);
+        }
+#else
         current_scan_desc = InitBeginScan(node, relation);
+#endif
     }
 
     return current_scan_desc;

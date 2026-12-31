@@ -21,13 +21,32 @@ static void rowScanReset(TableScanDesc desc, bool release)
 {
     RowScan *scan = rowScan(desc);
     if (release) {
+        if (scan->pxActive && !scan->pxEof) {
+            DstorePxStreamEndScan(scan->pxPlanNodeId, scan->pxScanned, false);
+            scan->pxEof = true;
+        }
         MemoryContextDelete(scan->memory);
         return;
+    }
+    if (scan->pxCached) {
+        scan->next = list_head(scan->tuples);
+        return;
+    }
+    if (scan->pxActive && !scan->pxEof) {
+        DstorePxStreamEndScan(scan->pxPlanNodeId, scan->pxScanned, false);
+        scan->pxEof = true;
     }
     MemoryContextReset(scan->memory);
     scan->tuples = NIL;
     scan->next = NULL;
     scan->started = false;
+    scan->pxActive = false;
+    scan->pxEof = false;
+    scan->pxBuf = NULL;
+    scan->pxTuple = NULL;
+    scan->pxTupleCap = 0;
+    scan->pxFd = -1;
+    scan->pxScanned = 0;
 }
 
 /* The socket protocol checks latestRowCommit on every snapshot bind and

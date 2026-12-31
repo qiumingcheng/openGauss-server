@@ -24,15 +24,30 @@ constexpr uint32_t EXT_XCHG_DATA_MIN = 16;   // 16-byte XCHG_DATA_HDR
 constexpr uint32_t EXT_XCHG_EOS_BYTES = 36;  // inputKind:u8,src:u8,dst:u8,pad:u8 + 4*u64
 constexpr uint32_t EXT_CREDIT_BYTES = 12;    // targetLane:u16, inputKind:u8, pad:u8, consumedBytes:u64
 
+constexpr uint32_t EXT_STREAM_CHUNK_MIN = 8;   // seq:u32, totalChunks:u32 + payload
+constexpr uint32_t EXT_STREAM_READY_BYTES = 16; // nonce:u64, attachedLanes:u32, flags:u32
+constexpr uint32_t EXT_STREAM_DATA_MIN = 12;   // planNodeId:u32, targetSmp:u16, srcSmp:u16, flags:u16, count:u16
+constexpr uint32_t EXT_STREAM_EOS_BYTES = 12;  // planNodeId:u32, srcSmp:u16, targetSmp:u16, flags:u32
+constexpr uint32_t EXT_STREAM_STOP_BYTES = 12; // nonce:u64, reason:u32
+constexpr uint32_t EXT_STREAM_ERROR_MIN = 10;  // stage:u32, sqlerrcode:i32, msgLen:u16
+constexpr uint32_t EXT_STREAM_ERROR_MAX = 512;
+
 enum ExtKind : uint16_t {
     EXT_SHUFFLE_AGG = 1,
-    EXT_INNER_JOIN = 2
+    EXT_INNER_JOIN = 2,
+    EXT_STREAM_PLAN = 3
 };
 
 enum ExtOpcode : uint8_t {
     EXT_XCHG_DATA = 0x11,
     EXT_XCHG_EOS = 0x12,
-    EXT_XCHG_CREDIT = 0x13
+    EXT_XCHG_CREDIT = 0x13,
+    EXT_STREAM_PLAN_CHUNK = 0x21,
+    EXT_STREAM_READY = 0x22,
+    EXT_STREAM_DATA = 0x23,
+    EXT_STREAM_EOS = 0x24,
+    EXT_STREAM_STOP = 0x25,
+    EXT_STREAM_ERROR = 0x26
 };
 
 /* Symmetric across both QC and Participant for full-duplex exchange. */
@@ -41,8 +56,14 @@ inline DstorePxWire::Lane ExtStream(uint8_t op)
     switch (op) {
         case EXT_XCHG_DATA:
         case EXT_XCHG_EOS:
+        case EXT_STREAM_PLAN_CHUNK:
+        case EXT_STREAM_DATA:
+        case EXT_STREAM_EOS:
             return DstorePxWire::BULK;
         case EXT_XCHG_CREDIT:
+        case EXT_STREAM_READY:
+        case EXT_STREAM_STOP:
+        case EXT_STREAM_ERROR:
             return DstorePxWire::CONTROL;
         default:
             return DstorePxWire::LANES;
@@ -63,6 +84,18 @@ inline bool ExtTrialLength(uint8_t op, uint32_t length)
             return length == EXT_XCHG_EOS_BYTES;
         case EXT_XCHG_CREDIT:
             return length == EXT_CREDIT_BYTES;
+        case EXT_STREAM_PLAN_CHUNK:
+            return length >= EXT_STREAM_CHUNK_MIN && length <= EXT_BODY_LIMIT;
+        case EXT_STREAM_READY:
+            return length == EXT_STREAM_READY_BYTES;
+        case EXT_STREAM_DATA:
+            return length >= EXT_STREAM_DATA_MIN && length <= EXT_BODY_LIMIT;
+        case EXT_STREAM_EOS:
+            return length == EXT_STREAM_EOS_BYTES;
+        case EXT_STREAM_STOP:
+            return length == EXT_STREAM_STOP_BYTES;
+        case EXT_STREAM_ERROR:
+            return length >= EXT_STREAM_ERROR_MIN && length <= EXT_STREAM_ERROR_MAX;
         default:
             return false;
     }

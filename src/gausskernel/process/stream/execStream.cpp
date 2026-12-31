@@ -72,6 +72,9 @@
 #include "optimizer/nodegroups.h"
 #include "optimizer/dataskew.h"
 #include "instruments/instr_unique_sql.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_stream.h"
+#endif
 
 static TupleTableSlot* ExecStream(PlanState* state);
 static void CheckStreamMatchInfo(
@@ -270,6 +273,14 @@ const char* GetStreamTypeHybrid(Stream* node)
  */
 const char* GetStreamType(Stream* node)
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (DstorePxStreamExplainActive()) {
+        const char* pxLabel = DstorePxStreamFormatType(node);
+        if (pxLabel != NULL) {
+            return pxLabel;
+        }
+    }
+#endif
     Plan* stream_plan = (Plan*)node;
     const char* vector_tag = stream_plan->vec_output ? "Vector " : "";
     const char* stream_tag = NULL;
@@ -1206,6 +1217,55 @@ void BuildStreamFlow(PlannedStmt* plan)
     }
 }
 
+#ifdef OG_DSTORE_MULTIWRITE_V3
+/* Build a Peer-side StreamNodeGroup rooted at topGather with dummyThread=true
+ * so topGather spawns producers (feeding QC over PxStreamHub) without a local
+ * consumer, while every child Stream below topGather builds both consumers and
+ * producers cleanly. */
+void BuildStreamFlowForPxPeer(PlannedStmt* pstmt, Plan* topGather)
+{
+    Assert(pstmt != NULL && topGather != NULL && IsA(topGather, Stream));
+    if (u_sess->stream_cxt.stream_runtime_mem_cxt == NULL) {
+        InitStreamContext();
+    }
+    if (u_sess->stream_cxt.global_obj != NULL) {
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+            errmsg("DStore PX stream peer already has active StreamNodeGroup")));
+    }
+
+    AutoContextSwitch streamCxtGuard(u_sess->stream_cxt.stream_runtime_mem_cxt);
+    List* consumerList = NIL;
+    List* producerList = NIL;
+    List* subProducerList = NIL;
+    List* topConsumerList = NIL;
+    int threadNum = 0;
+
+    HOLD_INTERRUPTS();
+    u_sess->stream_cxt.global_obj = New(u_sess->stream_cxt.stream_runtime_mem_cxt) StreamNodeGroup();
+    u_sess->stream_cxt.global_obj->m_streamRuntimeContext = u_sess->stream_cxt.stream_runtime_mem_cxt;
+
+    StreamFlowCtl ctl;
+    ctl.pstmt = pstmt;
+    ctl.plan = topGather;
+    ctl.allConsumerList = &consumerList;
+    ctl.allProducerList = &producerList;
+    ctl.subProducerList = &subProducerList;
+    ctl.subConsumerList = &topConsumerList;
+    ctl.threadNum = &threadNum;
+    ctl.dummyThread = true;
+    ctl.cursorPstmt = NULL;
+    SetCheckInfo(&ctl.checkInfo, topGather);
+    ctl.checkInfo.parentProducerDop = ((Stream*)topGather)->smpDesc.consumerDop;
+
+    InitStreamFlow(&ctl);
+
+    u_sess->stream_cxt.global_obj->m_streamConsumerList = consumerList;
+    u_sess->stream_cxt.global_obj->m_streamProducerList = producerList;
+    u_sess->stream_cxt.global_obj->Init(threadNum);
+    RESUME_INTERRUPTS();
+}
+#endif
+
 void SetupStreamRuntime(StreamState* node)
 {
     StreamKey key;
@@ -1388,6 +1448,10 @@ void StartUpStreamInParallel(PlannedStmt* pstmt, EState* estate)
 
     /* Bind all lake inputs before StartupStreamThread can launch ANY worker. */
     LakePrepareStreamBindings(pstmt,estate,u_sess->stream_cxt.global_obj);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    /* Prepare distributed DStore PX stream hub and remote peer before spawning local workers. */
+    DstorePxStreamPrepare(pstmt, estate, u_sess->stream_cxt.global_obj);
+#endif
     const List *pairList = u_sess->stream_cxt.global_obj->getStreamPairList();
     bool need_save_undo = check_smp_dml(pstmt);
 
@@ -2287,6 +2351,16 @@ bool ScanStreamByLibcomm(StreamState* node)
 bool ScanMemoryStream(StreamState* node)
 {
     Assert(((Stream*)(node->ss.ps.plan))->sort == NULL);
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (DstorePxStreamIsGroupActive(u_sess->stream_cxt.global_obj)) {
+        if (DstorePxStreamRecvTuple(node)) {
+            return true;
+        }
+        StreamReportError(node);
+        node->need_fresh_data = false;
+        return false;
+    }
+#endif
     while (node->conn_count) {
         if (node->need_fresh_data) {
             if (gs_memory_recv(node)) {
@@ -2532,6 +2606,17 @@ void ExecEarlyDeinitConsumer(PlanState* node)
                     ((StreamState*)node)->receive_message = true;
                 }
             } else {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+                if (u_sess->stream_cxt.global_obj != NULL &&
+                    DstorePxStreamIsGroupActive(u_sess->stream_cxt.global_obj)) {
+                    if (StreamTopConsumerAmI()) {
+                        DstorePxStreamNotifyStop(u_sess->stream_cxt.global_obj);
+                    } else {
+                        DstorePxStreamCloseConsumerQueue(u_sess->stream_cxt.global_obj,
+                            (uint32_t)node->plan->plan_node_id, (uint32_t)u_sess->stream_cxt.smp_id);
+                    }
+                }
+#endif
                 ((StreamState*)node)->consumer->deInit();
             }
 
@@ -2578,6 +2663,17 @@ void ExecEarlyDeinitConsumer(PlanState* node)
 
 void ExecEndStream(StreamState* node)
 {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+    if (u_sess->stream_cxt.global_obj != NULL &&
+        DstorePxStreamIsGroupActive(u_sess->stream_cxt.global_obj)) {
+        if (StreamTopConsumerAmI()) {
+            DstorePxStreamNotifyStop(u_sess->stream_cxt.global_obj);
+        } else {
+            DstorePxStreamCloseConsumerQueue(u_sess->stream_cxt.global_obj,
+                (uint32_t)node->ss.ps.plan->plan_node_id, (uint32_t)u_sess->stream_cxt.smp_id);
+        }
+    }
+#endif
     if (IS_PGXC_DATANODE && node->consumer)
         node->consumer->deInit();
 #ifndef ENABLE_MULTIPLE_NODES

@@ -45,6 +45,9 @@
 #include "access/csnlog.h"
 #include "access/datavec/ivfflat.h"
 #include "access/heapam.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_stream.h"
+#endif
 #include "access/hio.h"
 #include "access/multixact.h"
 #include "access/relscan.h"
@@ -2003,13 +2006,21 @@ TableScanDesc heap_beginscan_internal(Relation relation, Snapshot snapshot, int 
      * allocate and initialize scan descriptor
      */
     if (OgDstore::rowTable(relation)) {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+        int pxPlanNodeId = 0;
+        bool pxRewind = false;
+        DstorePxStreamGetCurrentScan(&pxPlanNodeId, &pxRewind);
+        if ((parallel_scan && pxPlanNodeId <= 0) || (flags & (SO_TYPE_BITMAPSCAN | SO_TYPE_SAMPLESCAN)))
+            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("unsupported DStore row scan mode")));
+        scan = (HeapScanDesc)palloc0(sizeof(HeapScanDescData) + sizeof(OgDstore::RowScan));
+        OgDstore::RowScan* rscan = OgDstore::rowScan((TableScanDesc)scan);
+        rscan->memory = AllocSetContextCreate(CurrentMemoryContext, "DStore rows", ALLOCSET_DEFAULT_SIZES);
+        rscan->pxPlanNodeId = pxPlanNodeId;
+        rscan->pxRewind = pxRewind;
+#else
         if (parallel_scan || (flags & (SO_TYPE_BITMAPSCAN | SO_TYPE_SAMPLESCAN)))
             ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("unsupported DStore row scan mode")));
         scan = (HeapScanDesc)palloc0(sizeof(HeapScanDescData) + sizeof(OgDstore::RowScan));
-#ifdef OG_DSTORE_MULTIWRITE_V3
-        OgDstore::rowScan((TableScanDesc)scan)->memory =
-            AllocSetContextCreate(CurrentMemoryContext, "DStore rows", ALLOCSET_DEFAULT_SIZES);
-#else
         OgDstore::rowScan((TableScanDesc)scan)->cxt = CurrentMemoryContext;
 #endif
     } else {
@@ -10593,6 +10604,12 @@ void heap_init_parallel_seqscan(TableScanDesc sscan, int32 dop, ScanDirection di
     }
 
     if (dop > 1 && scan->rs_base.rs_rd && OgDstore::rowTable(scan->rs_base.rs_rd)) {
+#ifdef OG_DSTORE_MULTIWRITE_V3
+        if (OgDstore::rowScan(sscan)->pxPlanNodeId > 0) {
+            scan->dop = dop;
+            return;
+        }
+#endif
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("unsupported DStore row scan mode")));
     }
 

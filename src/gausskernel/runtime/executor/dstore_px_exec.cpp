@@ -34,6 +34,9 @@
 /* Optional PX-11 participant hook; weak so PX-10 links cleanly before PX-11. */
 extern bool PxExecuteRemoteJoin(PxComm* comm, uint64 execution, Oid relid,
     const DstorePx::Token& firstGrant, const uint8* extBody, uint32 extLen) __attribute__((weak));
+/* Optional PX-12 Native Streaming participant hook. */
+extern bool DstorePxStreamRunRemote(PxComm* comm, uint64_t execution, uint32_t firstRelid,
+    const DstorePx::Token& firstGrant, const uint8_t* extBody, uint32_t extLen) __attribute__((weak));
 
 namespace {
 namespace Wire = DstorePxWire;
@@ -661,6 +664,11 @@ void Remote(Run* r, uint64 execution)
         if (extKind == ExtWire::EXT_INNER_JOIN && PxExecuteRemoteJoin != NULL) {
             Require(PxExecuteRemoteJoin(&r->comm, execution, r->relid, r->grant, ptr + 4,
                 size - GRANT_BYTES - 4), "remote inner join");
+            return;
+        }
+        if (extKind == ExtWire::EXT_STREAM_PLAN && DstorePxStreamRunRemote != NULL) {
+            Require(DstorePxStreamRunRemote(&r->comm, execution, r->relid, r->grant, ptr + 4,
+                size - GRANT_BYTES - 4), "remote stream plan");
             return;
         }
         Require(false, "unsupported extended physical fragment");

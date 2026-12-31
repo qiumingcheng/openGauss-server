@@ -57,6 +57,9 @@
 #include "storage/buf/bufmgr.h"
 #include "utils/lsyscache.h"
 #include "../../../../integration/dstore/row_protocol.h"
+#ifdef OG_DSTORE_MULTIWRITE_V3
+#include "executor/dstore_px_stream.h"
+#endif
 #include "utils/selfuncs.h"
 #include "pgxc/pgxc.h"
 #ifdef ENABLE_HTAP
@@ -1376,9 +1379,19 @@ static void set_plain_rel_pathlist(PlannerInfo* root, RelOptInfo* rel, RangeTblE
             case REL_ROW_ORIENTED: {
                 Oid rel_spc = (rel->reltablespace != InvalidOid) ? rel->reltablespace
                                                                  : u_sess->proc_cxt.MyDatabaseTableSpace;
+#ifdef OG_DSTORE_MULTIWRITE_V3
+                const bool pxStreamForceScan = (rel_spc == OgDstore::ROW_SPACE &&
+                    DstorePxStreamForcePlanning() && (can_parallel || enable_parallel_seqscan));
+                if (!pxStreamForceScan)
+                    add_path(root, rel, create_seqscan_path(root, rel, required_outer));
+                if ((can_parallel || enable_parallel_seqscan) &&
+                    (rel_spc != OgDstore::ROW_SPACE || DstorePxStreamPlanningActive())) /* try add parallel path */
+                    add_path(root, rel, create_seqscan_path(root, rel, required_outer, u_sess->opt_cxt.query_dop));
+#else
                 add_path(root, rel, create_seqscan_path(root, rel, required_outer));
                 if ((can_parallel || enable_parallel_seqscan) && rel_spc != OgDstore::ROW_SPACE) /* try add parallel path */
                     add_path(root, rel, create_seqscan_path(root, rel, required_outer, u_sess->opt_cxt.query_dop));
+#endif
 #ifdef ENABLE_HTAP
                 try_add_imcstorescan_path(root, rel, rte, u_sess->opt_cxt.query_dop, can_parallel);
 #endif
