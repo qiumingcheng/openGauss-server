@@ -6298,8 +6298,18 @@ void WLMInitializeStatInfo(void)
     hash_ctl.dealloc = pfree;
     hash_ctl.num_partitions = NUM_SESSION_REALTIME_PARTITIONS;
 
+    /*
+     * Partitioned hash tables cannot split buckets. Finished statements
+     * accumulate until the next collector pass. Size the bucket array for
+     * the startup capacity, capped at 128 KiB of pointers on 64-bit builds.
+     * Records still grow on demand and obey the reloadable entry limit.
+     */
+    const Size maxCollectorBuckets = 16384;
+    const Size recordSize = IS_PGXC_DATANODE ? sizeof(WLMDNRealTimeInfoDetail) : sizeof(WLMDNodeInfo);
+    const Size capacity = (Size)u_sess->attr.attr_resource.session_statistics_memory * KBYTES / recordSize;
+    const long collectorBuckets = (long)Min(maxCollectorBuckets, Max((Size)WORKLOAD_STAT_HASH_SIZE, capacity));
     g_instance.wlm_cxt->stat_manager.collect_info_hashtbl = hash_create("wlm collector hash table",
-        WORKLOAD_STAT_HASH_SIZE,
+        collectorBuckets,
         &hash_ctl,
         HASH_ELEM | HASH_SHRCTX | HASH_FUNCTION | HASH_COMPARE | HASH_ALLOC | HASH_DEALLOC | HASH_PARTITION);
 
