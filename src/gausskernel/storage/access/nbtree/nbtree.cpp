@@ -23,7 +23,10 @@
 #include "access/relscan.h"
 #include "access/tableam.h"
 #include "access/xlog.h"
+#include "catalog/catalog.h"
 #include "catalog/index.h"
+#include "graph/graph_session_cache.h"
+#include "miscadmin.h"
 #include "commands/vacuum.h"
 #include "pgstat.h"
 #include "storage/buf/bufmgr.h"
@@ -531,6 +534,39 @@ Datum btbeginscan(PG_FUNCTION_ARGS)
     PG_RETURN_POINTER(scan);
 }
 
+/*
+ * The position arrays in BTScanOpaqueData are larger than an AllocSet
+ * chunk. Reuse just their storage for catalog probes in graph sessions.
+ * Keep ownership explicit: the session may start planning graphs between
+ * begin and end, and the ordinary caller context must never be reparented.
+ */
+struct BTCatalogWorkspace {
+    BTScanOpaqueData opaque;
+    MemoryContext owner;
+};
+
+static BTScanOpaque bt_acquire_workspace(Relation rel)
+{
+    BTCatalogWorkspace *ws;
+    MemoryContext target = CurrentMemoryContext;
+    if (u_sess == NULL || !IsNormalProcessingMode() || !u_sess->attr.attr_sql.enable_graph_btree ||
+        u_sess->opt_cxt.graph_opt_cxt == NULL || !IsCatalogRelation(rel) || u_sess->top_mem_cxt == NULL ||
+        target->is_shared || u_sess->top_mem_cxt->is_shared || target->session_id != u_sess->top_mem_cxt->session_id ||
+        target->type != u_sess->top_mem_cxt->type) {
+        ws = (BTCatalogWorkspace *)palloc(sizeof(BTCatalogWorkspace));
+        ws->owner = NULL;
+    } else {
+        ws = (BTCatalogWorkspace *)GgcSessionCatalogWorkspacePop(target);
+        if (ws == NULL) {
+            MemoryContext owner = AllocSetContextCreate(target,
+                "Catalog btree scan workspace", ALLOCSET_SMALL_SIZES);
+            ws = (BTCatalogWorkspace *)MemoryContextAlloc(owner, sizeof(BTCatalogWorkspace));
+            ws->owner = owner;
+        }
+    }
+    return &ws->opaque;
+}
+
 IndexScanDesc btbeginscan_internal(Relation rel, int nkeys, int norderbys)
 {
     IndexScanDesc scan;
@@ -543,7 +579,7 @@ IndexScanDesc btbeginscan_internal(Relation rel, int nkeys, int norderbys)
     scan = RelationGetIndexScan(rel, nkeys, norderbys);
 
     /* allocate private workspace */
-    so = (BTScanOpaque)palloc(sizeof(BTScanOpaqueData));
+    so = bt_acquire_workspace(rel);
     so->currPos.buf = so->markPos.buf = InvalidBuffer;
     if (scan->numberOfKeys > 0) {
         so->keyData = (ScanKey)palloc(scan->numberOfKeys * sizeof(ScanKeyData));
@@ -563,6 +599,8 @@ IndexScanDesc btbeginscan_internal(Relation rel, int nkeys, int norderbys)
     so->graph_routes = NULL;
     so->graph_route_enabled = false;
     so->graph_int8_enabled = false;
+    so->graph_l1_cache = NULL;
+    so->idx_nfilter_keys = 0;
 
     /*
      * We don't know yet whether the scan will be index-only, so we do not
@@ -697,7 +735,21 @@ void btendscan_internal(IndexScanDesc scan)
     FREE_POINTER(so->currTuples);
 
     /* so->markTuples should not be pfree'd, see btrescan */
-    pfree(so);    
+    BTCatalogWorkspace *ws = (BTCatalogWorkspace *)so;
+    scan->opaque = NULL;
+    if (ws->owner == NULL) {
+        pfree(ws);
+    } else {
+        /* Only the private block survives. Never retain keys, tuple buffers
+         * or live positions. An aborted scan dies with its caller context. */
+        so->arrayContext = NULL;
+        so->arrayKeys = NULL;
+        so->arrayKeyData = NULL;
+        so->markTuples = NULL;
+        if (!GgcSessionCatalogWorkspacePush(ws, ws->owner)) {
+            MemoryContextDelete(ws->owner);
+        }
+    }
 }
 
 /*

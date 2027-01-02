@@ -248,6 +248,7 @@ typedef struct GraphSessionOptState
     List *route_cardinalities;
     void *ubt_workspaces[GGC_UBT_WORKSPACE_CACHE_SIZE];
     int  ubt_num_workspaces;
+    void *catalog_workspace;
     void *ubt_l1_dirs[8];
     int  ubt_num_l1_dirs;
     const GgcGraphDiagnosticOps *diagnostic_ops;
@@ -314,6 +315,36 @@ GgcSessionUbtWorkspacePush(void *workspace, MemoryContext workspace_context)
         return false;
     MemoryContextSetParent(workspace_context, u_sess->top_mem_cxt);
     s->ubt_workspaces[s->ubt_num_workspaces++] = workspace;
+    return true;
+}
+
+/* The catalog workspace has no UBTree tuple storage or graph hints. */
+void *
+GgcSessionCatalogWorkspacePop(MemoryContext target)
+{
+    GraphSessionOptState *s = (GraphSessionOptState *) u_sess->opt_cxt.graph_opt_cxt;
+
+    if (s == NULL || s->catalog_workspace == NULL)
+        return NULL;
+    void *workspace = s->catalog_workspace;
+    MemoryContext context = GetMemoryChunkContext(workspace);
+    if (context->session_id != target->session_id || context->type != target->type)
+        return NULL;
+    s->catalog_workspace = NULL;
+    MemoryContextSetParent(context, target);
+    return workspace;
+}
+
+bool
+GgcSessionCatalogWorkspacePush(void *workspace, MemoryContext context)
+{
+    GraphSessionOptState *s = (GraphSessionOptState *) u_sess->opt_cxt.graph_opt_cxt;
+
+    if (s == NULL || s->catalog_workspace != NULL || u_sess->top_mem_cxt == NULL ||
+        context->type != u_sess->top_mem_cxt->type || context->session_id != u_sess->top_mem_cxt->session_id)
+        return false;
+    MemoryContextSetParent(context, u_sess->top_mem_cxt);
+    s->catalog_workspace = workspace;
     return true;
 }
 
