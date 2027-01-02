@@ -1075,11 +1075,88 @@ pgq_key_equality_constant(RestrictInfo *rinfo, Index rti, AttrNumber attno,
 }
 
 /*
- * An OUT lookup already enforces edge.src = input.id.  Thus a restriction
- * edge.src <op> K (including inequalities propagated by openGauss equivalence
- * classes) is redundant if the bound input enforces input.id <op> K.  Each
- * removed restriction must pass this narrow proof; never discard a
- * payload/destination predicate or a security condition here.
+ * Recognize only a plain native bigint key compared to a PARAM_EXTERN bigint
+ * parameter with openGauss's built-in int8eq operator from
+ * INTEGER_BTREE_FAM_OID.  Reject security-barrier/RLS quals, pseudoconstants,
+ * outer-join-delayed/nullable quals, OR clauses, casts/coercions, non-bigint
+ * types, non-equality or custom operators, and non-external parameters.
+ * Never fabricate constants, selectivity, or uniqueness from this match.
+ */
+static bool
+pgq_key_equality_extern_param(RestrictInfo *rinfo, Index rti, AttrNumber attno,
+							  Param **param_out)
+{
+	OpExpr	   *op;
+	Var		   *key;
+	Param	   *param;
+	Node	   *left;
+	Node	   *right;
+	Oid			expected_op;
+	Oid			function;
+
+	if (rinfo == NULL || attno <= 0 ||
+		rinfo->security_level != 0 || rinfo->pseudoconstant ||
+		rinfo->outerjoin_delayed || rinfo->orclause != NULL ||
+		!bms_is_empty(rinfo->outer_relids) ||
+		!bms_is_empty(rinfo->nullable_relids) ||
+		bms_num_members(rinfo->clause_relids) != 1 ||
+		!bms_is_member(rti, rinfo->clause_relids) ||
+		rinfo->clause == NULL || !IsA(rinfo->clause, OpExpr))
+		return false;
+	op = castNode(OpExpr, rinfo->clause);
+	if (list_length(op->args) != 2 || op->opresulttype != BOOLOID ||
+		op->opretset || OidIsValid(op->opcollid) || OidIsValid(op->inputcollid))
+		return false;
+	left = (Node *) linitial(op->args);
+	right = (Node *) lsecond(op->args);
+	if (IsA(left, Var) && IsA(right, Param))
+	{
+		key = castNode(Var, left);
+		param = castNode(Param, right);
+	}
+	else if (IsA(left, Param) && IsA(right, Var))
+	{
+		key = castNode(Var, right);
+		param = castNode(Param, left);
+	}
+	else
+		return false;
+	if (key->varno != rti || key->varattno != attno ||
+		key->varlevelsup != 0 || key->vartype != INT8OID ||
+		key->vartypmod != -1 || OidIsValid(key->varcollid))
+		return false;
+	if (param->paramkind != PARAM_EXTERN || param->paramid <= 0 ||
+		param->paramtype != INT8OID || param->paramtypmod != -1 ||
+		OidIsValid(param->paramcollid) ||
+		OidIsValid(param->tableOfIndexType) ||
+		OidIsValid(param->recordVarTypOid) ||
+		param->tableOfIndexTypeList != NIL ||
+		param->is_pkg_var || param->args != NIL)
+		return false;
+	expected_op = get_opfamily_member(INTEGER_BTREE_FAM_OID,
+		INT8OID, INT8OID, BTEqualStrategyNumber);
+	if (!OidIsValid(expected_op) || op->opno != expected_op ||
+		op->opno != INT8EQOID)
+		return false;
+	function = get_opcode(op->opno);
+	if (function != F_INT8EQ ||
+		(OidIsValid(op->opfuncid) && op->opfuncid != F_INT8EQ) ||
+		get_opfamily_proc(INTEGER_BTREE_FAM_OID, INT8OID, INT8OID,
+			BTORDER_PROC) != F_BTINT8CMP)
+		return false;
+	*param_out = param;
+	return true;
+}
+
+/*
+ * An OUT lookup already enforces edge.src = input.id (and IN enforces
+ * edge.dst = input.id).  Thus a restriction edge.<input_end> <op> K (or a
+ * native bigint built-in equality edge.<input_end> = $p propagated by
+ * openGauss equivalence classes) is redundant if the bound input already
+ * enforces input.id <op> K (or input.id = $p with the same PARAM_EXTERN).
+ * Each removed restriction must pass this narrow proof; never discard a
+ * payload/destination predicate, non-equality param filter, cast/custom op,
+ * or security condition here.
  * find_pgq_quals must also accept the exact topology before a path is added.
  */
 static List *
@@ -1090,29 +1167,67 @@ pgq_input_restrictions_remaining(PlannerInfo *root,
 	RelOptInfo *anchor_rel = root->simple_rel_array[anchor->fallback_rti];
 	RelOptInfo *edge_rel = root->simple_rel_array[edge->fallback_rti];
 	List *remaining = NIL;
+	AttrNumber input_attno;
 
-	if (direction == GGC_UNDIRECTED)
+	if (direction != GGC_OUT && direction != GGC_IN)
 		return list_copy(edge_rel->baserestrictinfo);
+	input_attno = direction == GGC_OUT ? edge->source_attnum :
+		edge->destination_attnum;
 	foreach_ptr(RestrictInfo, edge_qual, edge_rel->baserestrictinfo)
 	{
 		StrategyNumber edge_strat;
 		int64		edge_value;
+		Param	   *edge_param = NULL;
 		bool		implied = false;
 
 		if (pgq_key_comparison_constant(edge_qual, edge->fallback_rti,
-				direction == GGC_OUT ? edge->source_attnum : edge->destination_attnum,
-				&edge_strat, &edge_value))
-		foreach_ptr(RestrictInfo, anchor_qual, anchor_rel->baserestrictinfo)
+				input_attno, &edge_strat, &edge_value))
 		{
-			StrategyNumber anchor_strat;
-			int64		anchor_value;
-
-			if (pgq_key_comparison_constant(anchor_qual, anchor->fallback_rti,
-					anchor->identity_attnum, &anchor_strat, &anchor_value) &&
-				anchor_strat == edge_strat && anchor_value == edge_value)
+			foreach_ptr(RestrictInfo, anchor_qual, anchor_rel->baserestrictinfo)
 			{
-				implied = true;
-				break;
+				StrategyNumber anchor_strat;
+				int64		anchor_value;
+
+				if (pgq_key_comparison_constant(anchor_qual, anchor->fallback_rti,
+						anchor->identity_attnum, &anchor_strat, &anchor_value) &&
+					anchor_strat == edge_strat && anchor_value == edge_value)
+				{
+					implied = true;
+					break;
+				}
+			}
+		}
+		else if (!root->parse->hasRowSecurity &&
+				 anchor->entity_kind == GGC_VERTEX && edge->entity_kind == GGC_EDGE &&
+				 anchor->fallback_rti != edge->fallback_rti &&
+				 anchor_rel->reloptkind == RELOPT_BASEREL &&
+				 edge_rel->reloptkind == RELOPT_BASEREL &&
+				 pgq_key_equality_extern_param(edge_qual, edge->fallback_rti,
+					input_attno, &edge_param))
+		{
+			RangeTblEntry *a = planner_rt_fetch(anchor->fallback_rti, root);
+			RangeTblEntry *e = planner_rt_fetch(edge->fallback_rti, root);
+
+			if (a->rtekind != RTE_RELATION || e->rtekind != RTE_RELATION ||
+				a->security_barrier || e->security_barrier ||
+				a->securityQuals != NIL || e->securityQuals != NIL)
+			{
+				remaining = lappend(remaining, edge_qual);
+				continue;
+			}
+			foreach_ptr(RestrictInfo, anchor_qual, anchor_rel->baserestrictinfo)
+			{
+				Param	   *anchor_param = NULL;
+
+				if (pgq_key_equality_extern_param(anchor_qual,
+						anchor->fallback_rti, anchor->identity_attnum,
+						&anchor_param) &&
+					edge_param->paramid == anchor_param->paramid &&
+					edge_param->is_bind_param == anchor_param->is_bind_param)
+				{
+					implied = true;
+					break;
+				}
 			}
 		}
 		if (!implied)

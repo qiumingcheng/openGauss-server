@@ -4896,6 +4896,7 @@ endpoint_begin_delta(GgcFixedState *state, GgcFactorLayer *input,
  * sparse or unexpectedly large key spaces revert to point probes. */
 #define GGC_MASK_PAGES 512
 #define GGC_MASK_SCAN_LIMIT 262144
+#define GGC_MASK_VERTICES_PER_PARENT 64.0
 typedef struct GgcVertexPage
 {
 	uint64		tag;
@@ -5065,6 +5066,24 @@ admit_masked_key(GgcFixedState *state, GgcFactorLayer *output,
 
 static GgcVertexMask *build_vertex_mask(GgcFixedState *state, uint32 depth, uint32 parents, bool *failed);
 
+/* A rejected mid-hop scan must not drain the pending batch on every
+ * following edge. In a growing frontier the parent count can still increase:
+ * defer the one attempt until the scan passes its parent-size test. */
+static inline bool
+midhop_mask_ready(GgcFixedState *state, uint32 depth, GgcFactorLayer *input,
+                  GgcFactorLayer *output)
+{
+	if (depth == 0 || output->nodes < 512)
+		return false;
+	if (input != output)
+		return true;
+
+	GgcOwnedFixedStage *owned = state->stages[depth].vertex_owner;
+	return owned && owned->vertex_index_only &&
+		owned->vertex_relation->rd_rel->reltuples <=
+			Max(input->nodes, 2048U) * GGC_MASK_VERTICES_PER_PARENT;
+}
+
 typedef struct GgcEndpointBatchCtx
 {
 	GgcFixedState *state;
@@ -5073,6 +5092,7 @@ typedef struct GgcEndpointBatchCtx
 	GgcFactorLayer *output;
 	GgcVertexMask **mask_ptr;
 	bool	   *mask_failed_ptr;
+	bool		midhop_mask_attempted;
 	GgcPendingVertex *pending;
 	uint32	   *pending_count;
 	uint64		edges;
@@ -5099,11 +5119,13 @@ ubt_endpoint_emit(uint32 ki, int64 opp, int64 unused_v2, ItemPointer tid, void *
 		admit_masked_key(c->state, c->output, mask, opp);
 		return;
 	}
-	if (unlikely(!*c->mask_failed_ptr && c->depth > 0 &&
-				 c->output->nodes >= 512 && !c->state->factor_handles &&
+	if (unlikely(!*c->mask_failed_ptr && !c->midhop_mask_attempted &&
+				 midhop_mask_ready(c->state, c->depth, c->input, c->output) &&
+				 !c->state->factor_handles &&
 				 IsMVCCSnapshot(c->state->startup_snapshot) &&
 				 !IsolationIsSerializable()))
 	{
+		c->midhop_mask_attempted = true;
 		flush_pending_vertices(c->state, c->depth, c->output, c->pending, *c->pending_count);
 		*c->pending_count = 0;
 		mask = build_vertex_mask(c->state, c->depth, Max(c->input->nodes, 2048U), c->mask_failed_ptr);
@@ -5289,7 +5311,7 @@ build_vertex_mask(GgcFixedState *state, uint32 depth, uint32 parents, bool *fail
 		state->factor_peak > state->factor_capacity / 2)
 		return NULL;
 	vertices = owned->vertex_relation->rd_rel->reltuples;
-	if (vertices <= 0 || vertices > parents * 64.0 ||
+	if (vertices <= 0 || vertices > parents * GGC_MASK_VERTICES_PER_PARENT ||
 		vertices > GGC_MASK_SCAN_LIMIT || vertices > state->factor_capacity / 128)
 		return NULL;
 
@@ -6542,6 +6564,7 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 							ectx.output = output;
 							ectx.mask_ptr = &mask;
 							ectx.mask_failed_ptr = &mask_failed;
+							ectx.midhop_mask_attempted = false;
 							ectx.pending = pending;
 							ectx.pending_count = &pending_count;
 							ectx.edges = 0;

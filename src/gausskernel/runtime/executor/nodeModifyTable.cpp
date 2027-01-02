@@ -45,9 +45,11 @@
 #include "access/ustore/knl_uheap.h"
 #include "access/ustore/knl_utuple.h"
 #include "catalog/heap.h"
+#include "catalog/pg_am.h"
 #include "catalog/pg_attrdef.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_partition_fn.h"
+#include "catalog/pg_type.h"
 #include "catalog/storage_gtt.h"
 #include "commands/defrem.h"
 #include "commands/tablecmds.h"
@@ -77,6 +79,7 @@
 #include "storage/buf/bufmgr.h"
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/rel_gs.h"
@@ -3574,10 +3577,272 @@ static void ModifyTableFetchPlanSlot(TupleTableSlot*& planSlot, ProjectionInfo**
  *		if needed.
  * ----------------------------------------------------------------
  */
-static bool ExecCanUseUstoreBatchInsert(ModifyTableState *node, PlanState *subPlanState,
-    ResultRelInfo *result_rel_info, EState *estate, int resultRelationNum, bool use_heap_multi_insert)
+/* A primary-key conflict must stop evaluation in input order.  Admit only
+ * side-effect-free VALUES and a plain projection, never a parameterized rescan. */
+static bool ExecUstoreSimpleBatchValues(ModifyTableState *node, ValuesScanState *vstate, int natts)
 {
-    if (node->operation != CMD_INSERT || node->isReplace ||
+    ValuesScan *vplan = (ValuesScan *)vstate->ss.ps.plan;
+    if (vplan == NULL || !IsA(vplan, ValuesScan) ||
+        list_length(vplan->values_lists) != vstate->array_len) {
+        return false;
+    }
+    if (vstate->curr_idx != -1 || !ScanDirectionIsForward(node->ps.state->es_direction) ||
+        vstate->ss.isPartTbl || vstate->ss.is_scan_end ||
+        vstate->ss.ps.ps_vec_TupFromTlist || vstate->ss.ps.vectorized ||
+        vplan->scan.plan.vec_output ||
+        vplan->scan.plan.lefttree != NULL || vplan->scan.plan.righttree != NULL ||
+        vstate->ss.ps.lefttree != NULL || vstate->ss.ps.righttree != NULL ||
+        vplan->scan.plan.qual != NIL || vstate->ss.ps.qual != NIL ||
+        vplan->scan.plan.initPlan != NIL || vstate->ss.ps.initPlan != NIL ||
+        vstate->ss.ps.subPlan != NIL ||
+        node->ps.initPlan != NIL || node->ps.subPlan != NIL ||
+        node->ps.plan == NULL || node->ps.plan->initPlan != NIL ||
+        !bms_is_empty(vstate->ss.ps.chgParam) ||
+        (vstate->rowcontext != NULL && IS_ENABLE_RIGHT_REF(vstate->rowcontext->rightRefState)) ||
+        vstate->exprlists == NULL || vstate->exprstatelists == NULL) {
+        return false;
+    }
+
+    /* finalize_plan adds the ModifyTable EPQ parameter to every child scan,
+     * even a literal VALUES scan. No other parameter dependency is allowed. */
+    int epqParam = ((ModifyTable *)node->ps.plan)->epqParam;
+    int param;
+    if ((!bms_is_empty(vplan->scan.plan.extParam) &&
+            (!bms_get_singleton_member(vplan->scan.plan.extParam, &param) || param != epqParam)) ||
+        (!bms_is_empty(vplan->scan.plan.allParam) &&
+            (!bms_get_singleton_member(vplan->scan.plan.allParam, &param) || param != epqParam))) {
+        return false;
+    }
+
+    TupleDesc scanDesc = (vstate->ss.ss_ScanTupleSlot != NULL)
+        ? vstate->ss.ss_ScanTupleSlot->tts_tupleDescriptor : NULL;
+    TupleDesc resDesc = (vstate->ss.ps.ps_ResultTupleSlot != NULL)
+        ? vstate->ss.ps.ps_ResultTupleSlot->tts_tupleDescriptor : NULL;
+    if (scanDesc == NULL || scanDesc->natts <= 0 || resDesc == NULL || resDesc->natts != natts) {
+        return false;
+    }
+    int scan_natts = scanDesc->natts;
+    for (int a = 0; a < scan_natts; a++) {
+        Form_pg_attribute sattr = TupleDescAttr(scanDesc, a);
+        if (sattr->attisdropped || sattr->atttypid != INT8OID ||
+            sattr->atttypmod != -1 || !sattr->attbyval) {
+            return false;
+        }
+    }
+
+    if (list_length(vplan->scan.plan.targetlist) != natts) {
+        return false;
+    }
+    int tl_pos = 0;
+    ListCell *lc = NULL;
+    foreach (lc, vplan->scan.plan.targetlist) {
+        Node *item = (Node *)lfirst(lc);
+        if (item == NULL || !IsA(item, TargetEntry)) {
+            return false;
+        }
+        TargetEntry *tle = (TargetEntry *)item;
+        if (tle->resjunk || tle->resno != tl_pos + 1 || tle->expr == NULL) {
+            return false;
+        }
+        if (IsA(tle->expr, Var)) {
+            Var *var = (Var *)tle->expr;
+            if (var->varno != vplan->scan.scanrelid || var->varlevelsup != 0 ||
+                var->varattno <= 0 || var->varattno > scan_natts ||
+                var->vartype != INT8OID || var->vartypmod != -1) {
+                return false;
+            }
+        } else if (IsA(tle->expr, Const)) {
+            Const *c = (Const *)tle->expr;
+            if (c->constisnull || c->consttype != INT8OID || c->consttypmod != -1 ||
+                !c->constbyval || c->ismaxvalue) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        tl_pos++;
+    }
+
+    int nrows = vstate->array_len;
+    for (int r = 0; r < nrows; r++) {
+        if ((r & 1023) == 0) {
+            CHECK_FOR_INTERRUPTS();
+        }
+        if (vstate->exprstatelists[r] != NIL) {
+            return false;
+        }
+        List *exprs = vstate->exprlists[r];
+        if (list_length(exprs) != scan_natts) {
+            return false;
+        }
+        foreach (lc, exprs) {
+            Node *expr = (Node *)lfirst(lc);
+            if (expr == NULL || !IsA(expr, Const)) {
+                return false;
+            }
+            Const *c = (Const *)expr;
+            if (c->constisnull || c->consttype != INT8OID || c->consttypmod != -1 ||
+                !c->constbyval || c->ismaxvalue) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+/* Require a native immediate bigint RCR primary key and either graph_adj or
+ * an RCR index covering a second, non-primary-key column. */
+static bool ExecUstoreBatchGraphIndexes(ResultRelInfo *result_rel_info, int natts, int pk_idx)
+{
+    if (pk_idx < 0 || pk_idx >= result_rel_info->ri_NumIndices) {
+        return false;
+    }
+    Relation pkRel = result_rel_info->ri_IndexRelationDescs[pk_idx];
+    IndexInfo *pkInfo = result_rel_info->ri_IndexRelationInfo[pk_idx];
+    if (!pkRel->rd_index->indisprimary || !pkRel->rd_index->indisunique || !pkInfo->ii_Unique ||
+        !pkInfo->ii_ReadyForInserts ||
+        !pkRel->rd_index->indimmediate || !IndexIsValid(pkRel->rd_index) ||
+        pkRel->rd_index->indisexclusion ||
+        !RelationIsUBTree(pkRel) || UBTreeIndexIsPCRType(pkRel) ||
+        RELATION_IS_GLOBAL_TEMP(pkRel) || pkRel->rd_rel->relisshared ||
+        IndexRelationGetNumberOfAttributes(pkRel) != 1 || pkRel->rd_indnkeyatts != 1 ||
+        pkInfo->ii_NumIndexAttrs != 1 || pkInfo->ii_NumIndexKeyAttrs != 1) {
+        return false;
+    }
+    AttrNumber pk_attno = pkInfo->ii_KeyAttrNumbers[0];
+    if (pk_attno <= 0 || pk_attno > natts || pkRel->rd_index->indkey.values[0] != pk_attno) {
+        return false;
+    }
+    TupleDesc pkDesc = RelationGetDescr(pkRel);
+    if (pkDesc == NULL || pkDesc->natts != 1 || TupleDescAttr(pkDesc, 0)->atttypid != INT8OID ||
+        pkRel->rd_opcintype == NULL || pkRel->rd_opcintype[0] != INT8OID ||
+        pkRel->rd_indoption == NULL || (pkRel->rd_indoption[0] & INDOPTION_DESC) != 0) {
+        return false;
+    }
+    FmgrInfo *pk_ord = index_getprocinfo(pkRel, 1, (uint16)BTORDER_PROC);
+    if (pk_ord == NULL || pk_ord->fn_oid != F_BTINT8CMP) {
+        return false;
+    }
+
+    bool has_graph_access_index = false;
+    for (int i = 0; i < result_rel_info->ri_NumIndices; i++) {
+        if (i == pk_idx) {
+            continue;
+        }
+        Relation idxRel = result_rel_info->ri_IndexRelationDescs[i];
+        IndexInfo *idxInfo = result_rel_info->ri_IndexRelationInfo[i];
+        if (idxRel->rd_index->indisunique || idxRel->rd_index->indisprimary ||
+            idxRel->rd_index->indisexclusion || !IndexIsValid(idxRel->rd_index) || !idxInfo->ii_ReadyForInserts ||
+            RELATION_IS_GLOBAL_TEMP(idxRel) || idxRel->rd_rel->relisshared) {
+            return false;
+        }
+        int indnatts = idxInfo->ii_NumIndexAttrs;
+        if (indnatts <= 0 || indnatts > INDEX_MAX_KEYS ||
+            indnatts != IndexRelationGetNumberOfAttributes(idxRel)) {
+            return false;
+        }
+        TupleDesc idxDesc = RelationGetDescr(idxRel);
+        if (idxDesc == NULL || idxDesc->natts != indnatts) {
+            return false;
+        }
+        for (int a = 0; a < indnatts; a++) {
+            AttrNumber attno = idxInfo->ii_KeyAttrNumbers[a];
+            if (attno <= 0 || attno > natts ||
+                idxRel->rd_index->indkey.values[a] != attno ||
+                TupleDescAttr(idxDesc, a)->atttypid != INT8OID) {
+                return false;
+            }
+        }
+        if (idxRel->rd_rel->relam == GRAPHADJ_AM_OID) {
+            if (idxRel->rd_indnkeyatts != 2 || idxInfo->ii_NumIndexKeyAttrs != 2 || indnatts < 2) {
+                return false;
+            }
+            has_graph_access_index = true;
+        } else if (RelationIsUBTree(idxRel) && !UBTreeIndexIsPCRType(idxRel)) {
+            if (idxRel->rd_indnkeyatts != 1 || idxInfo->ii_NumIndexKeyAttrs != 1 ||
+                idxRel->rd_opcintype == NULL || idxRel->rd_opcintype[0] != INT8OID ||
+                idxRel->rd_indoption == NULL || (idxRel->rd_indoption[0] & INDOPTION_DESC) != 0) {
+                return false;
+            }
+            FmgrInfo *ord = index_getprocinfo(idxRel, 1, (uint16)BTORDER_PROC);
+            if (ord == NULL || ord->fn_oid != F_BTINT8CMP) {
+                return false;
+            }
+            AttrNumber key_attno = idxInfo->ii_KeyAttrNumbers[0];
+            if (key_attno != pk_attno) {
+                for (int a = 1; a < indnatts; a++) {
+                    AttrNumber inc_attno = idxInfo->ii_KeyAttrNumbers[a];
+                    if (inc_attno != key_attno && inc_attno != pk_attno) {
+                        has_graph_access_index = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    return has_graph_access_index;
+}
+
+static bool ExecCanUseUstoreBatchInsertPk(ModifyTableState *node, ValuesScanState *vstate,
+    ResultRelInfo *result_rel_info, EState *estate, Relation rel, int pk_idx)
+{
+    if (!u_sess->attr.attr_common.unique_checks || result_rel_info->ri_NumUnusableIndices != 0 ||
+        result_rel_info->ri_TrigDesc != NULL || result_rel_info->ri_FdwRoutine != NULL) {
+        return false;
+    }
+    if (RelationIsPartition(rel) || RELATION_HAS_BUCKET(rel) || RELATION_IS_GLOBAL_TEMP(rel) ||
+        rel->rd_rel->relisshared ||
+        RelationGetNamespace(rel) == PG_CATALOG_NAMESPACE ||
+        RelationGetNamespace(rel) == PG_TOAST_NAMESPACE ||
+        RelationInClusterResizing(rel)) {
+        return false;
+    }
+#ifdef ENABLE_HTAP
+    if (ExecNeedImcsWriteHook(result_rel_info, rel)) {
+        return false;
+    }
+#endif
+#ifdef ENABLE_MULTIPLE_NODES
+    if (IS_PGXC_COORDINATOR && estate->es_result_remoterel != NULL) {
+        return false;
+    }
+#endif
+    if (estate->es_output_cid != GetCurrentCommandId(false)) {
+        return false;
+    }
+    TupleDesc tupdesc = RelationGetDescr(rel);
+    if (tupdesc == NULL || tupdesc->natts <= 0) {
+        return false;
+    }
+    int natts = tupdesc->natts;
+    for (int a = 0; a < natts; a++) {
+        Form_pg_attribute attr = TupleDescAttr(tupdesc, a);
+        if (attr->attisdropped || attr->atttypid != INT8OID || !attr->attnotnull ||
+            attr->atttypmod != -1 || !attr->attbyval) {
+            return false;
+        }
+    }
+
+    return ExecUstoreBatchGraphIndexes(result_rel_info, natts, pk_idx) &&
+           ExecUstoreSimpleBatchValues(node, vstate, natts);
+}
+
+static bool ExecCanUseUstoreBatchInsert(ModifyTableState *node, PlanState *subPlanState,
+    ResultRelInfo *result_rel_info, EState *estate, int resultRelationNum, bool use_heap_multi_insert,
+    int *pk_idx_pos)
+{
+    *pk_idx_pos = -1;
+    if (node->operation != CMD_INSERT || !IsA(subPlanState, ValuesScanState)) {
+        return false;
+    }
+    ValuesScanState *vstate = (ValuesScanState *)subPlanState;
+    if (vstate->array_len < 2) {
+        return false;
+    }
+    if (node->isReplace ||
         (node->mt_upsert != NULL && node->mt_upsert->us_action != UPSERT_NONE) ||
         node->isinherit || resultRelationNum != 1 || node->mt_nplans != 1 ||
         node->mt_ProjInfos != NULL || use_heap_multi_insert || node->errorRel != NULL) {
@@ -3585,10 +3850,6 @@ static bool ExecCanUseUstoreBatchInsert(ModifyTableState *node, PlanState *subPl
     }
     if (estate->deleteLimitCount != 0 || estate->withLimitCount ||
         (estate->es_plannedstmt != NULL && estate->es_plannedstmt->hasIgnore)) {
-        return false;
-    }
-    if (!IsA(subPlanState, ValuesScanState) ||
-        list_length(((ValuesScan *)subPlanState->plan)->values_lists) < 2) {
         return false;
     }
     if (result_rel_info->ri_projectReturning != NULL || result_rel_info->ri_WithCheckOptions != NIL ||
@@ -3611,21 +3872,42 @@ static bool ExecCanUseUstoreBatchInsert(ModifyTableState *node, PlanState *subPl
     if (CheckPluginReplaceNull()) {
         return false;
     }
+    if (result_rel_info->ri_NumIndices > 0 &&
+        (result_rel_info->ri_IndexRelationDescs == NULL || result_rel_info->ri_IndexRelationInfo == NULL)) {
+        return false;
+    }
+
+    const int USTORE_BATCH_PK_MIN_ROWS = 16;
+    int pk_idx = -1;
     for (int i = 0; i < result_rel_info->ri_NumIndices; i++) {
         Relation idxRel = result_rel_info->ri_IndexRelationDescs[i];
         IndexInfo *idxInfo = result_rel_info->ri_IndexRelationInfo[i];
-        if (!IndexIsReady(idxRel->rd_index) ||
+        if (idxRel == NULL || idxInfo == NULL || idxRel->rd_index == NULL ||
+            !IndexIsReady(idxRel->rd_index) ||
             idxInfo->ii_Expressions != NIL || idxInfo->ii_Predicate != NIL ||
-            idxInfo->ii_ExclusionOps != NULL || RelationIsGlobalIndex(idxRel) ||
-            idxRel->rd_index->indisunique || idxRel->rd_index->indisprimary) {
+            idxInfo->ii_ExclusionOps != NULL || RelationIsGlobalIndex(idxRel)) {
             return false;
         }
+        if (idxRel->rd_index->indisunique || idxRel->rd_index->indisprimary) {
+            if (pk_idx >= 0 || !idxRel->rd_index->indisprimary ||
+                vstate->array_len < USTORE_BATCH_PK_MIN_ROWS) {
+                return false;
+            }
+            pk_idx = i;
+        }
     }
+    if (pk_idx < 0) {
+        return true;
+    }
+    if (!ExecCanUseUstoreBatchInsertPk(node, vstate, result_rel_info, estate, rel, pk_idx)) {
+        return false;
+    }
+    *pk_idx_pos = pk_idx;
     return true;
 }
 
 static void ExecUstoreBatchInsert(ModifyTableState *node, PlanState *subPlanState,
-    ResultRelInfo *result_rel_info, EState *estate, int hi_options)
+    ResultRelInfo *result_rel_info, EState *estate, int hi_options, int pk_idx)
 {
     const int BATCH_CAP = 128;
     Relation rel = result_rel_info->ri_RelationDesc;
@@ -3651,6 +3933,7 @@ static void ExecUstoreBatchInsert(ModifyTableState *node, PlanState *subPlanStat
 
     for (;;) {
         int nbatch = 0;
+        CHECK_FOR_INTERRUPTS();
         ResetPerTupleExprContext(estate);
         while (nbatch < BATCH_CAP) {
             t_thrd.xact_cxt.ActiveLobRelid = rel->rd_id;
@@ -3685,7 +3968,26 @@ static void ExecUstoreBatchInsert(ModifyTableState *node, PlanState *subPlanStat
             }
         }
 
+        /* Use the real TIDs in original row order for immediate uniqueness.
+         * The secondary loop must neither skip the check nor insert the PK twice. */
+        if (pk_idx >= 0) {
+            Relation pkRel = result_rel_info->ri_IndexRelationDescs[pk_idx];
+            IndexInfo *pkInfo = result_rel_info->ri_IndexRelationInfo[pk_idx];
+            AttrNumber pk_attno = pkInfo->ii_KeyAttrNumbers[0];
+            Assert(pkInfo->ii_NumIndexAttrs == 1 && pk_attno > 0 && pk_attno <= natts);
+            for (int r = 0; r < nbatch; r++) {
+                Datum *rv = batch_vals + (Size)r * (Size)natts;
+                bool *rn = batch_nulls + (Size)r * (Size)natts;
+                idx_vals[0] = rv[pk_attno - 1];
+                idx_nulls[0] = rn[pk_attno - 1];
+                (void)index_insert(pkRel, idx_vals, idx_nulls, &utuples[r]->ctid, rel, UNIQUE_CHECK_YES);
+            }
+        }
+
         for (int k = 0; k < num_indices; k++) {
+            if (k == pk_idx) {
+                continue;
+            }
             Relation idxRel = result_rel_info->ri_IndexRelationDescs[k];
             IndexInfo *idxInfo = result_rel_info->ri_IndexRelationInfo[k];
             int indnatts = idxInfo->ii_NumIndexAttrs;
@@ -3725,14 +4027,18 @@ static void ExecUstoreBatchInsert(ModifyTableState *node, PlanState *subPlanStat
             }
         }
 
+        if (node->canSetTag) {
+            estate->es_processed += (uint64)nbatch;
+            estate->es_lastoid = InvalidOid;
+            if (pk_idx >= 0) {
+                setLastTid(&utuples[nbatch - 1]->ctid);
+            }
+        }
+
         for (int r = 0; r < nbatch; r++) {
             UHeapFreeTuple(utuples[r]);
         }
 
-        if (node->canSetTag) {
-            estate->es_processed += (uint64)nbatch;
-            estate->es_lastoid = InvalidOid;
-        }
         if (nbatch < BATCH_CAP) {
             break;
         }
@@ -3900,9 +4206,10 @@ static TupleTableSlot* ExecModifyTable(PlanState* state)
         checkSequenceForReplace(estate->es_result_relation_info->ri_RelationDesc);
     }
 
+    int ustore_batch_pk_idx = -1;
     if (ExecCanUseUstoreBatchInsert(node, subPlanState, result_rel_info, estate,
-            resultRelationNum, use_heap_multi_insert)) {
-        ExecUstoreBatchInsert(node, subPlanState, result_rel_info, estate, hi_options);
+            resultRelationNum, use_heap_multi_insert, &ustore_batch_pk_idx)) {
+        ExecUstoreBatchInsert(node, subPlanState, result_rel_info, estate, hi_options, ustore_batch_pk_idx);
         record_first_time();
         estate->es_result_relation_info = saved_result_rel_info;
 #ifdef ENABLE_MULTIPLE_NODES
